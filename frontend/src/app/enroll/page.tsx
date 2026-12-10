@@ -1,11 +1,11 @@
 "use client";
 
 import {
-  Alert, App as AntApp, Button, Card, Col, Descriptions, Divider, Empty, Input, List,
-  Modal, Row, Select, Space, Spin, Steps, Table, Tag, Typography,
+  Alert, App as AntApp, Button, Col, Divider, Empty, Input, List,
+  Row, Space, Spin, Steps, Table, Tag, Typography,
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { apiErrorMessage, apiFetch, uploadToIntent } from "@/lib/api";
 import { useAuth } from "@/components/auth-provider";
@@ -107,12 +107,13 @@ const jsonFieldMap: Partial<Record<StepCode, { editor: string; payload: string }
 };
 
 export default function EnrollmentPage() {
-  const { account, loading: authLoading, selectedEnterpriseId } = useAuth();
+  const { account, loading: authLoading, selectedEnterpriseId, organizations } = useAuth();
   const { message } = AntApp.useApp();
   const router = useRouter();
   const [applications, setApplications] = useState<ApplicationSummary[]>([]);
   const [applicationsLoading, setApplicationsLoading] = useState(true);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedIdRef = useRef<string | null>(null);
   const [appState, setAppState] = useState<ApplicationState>({
     applicationId: null, detail: null, attachments: [], loading: false, error: "",
   });
@@ -168,6 +169,7 @@ export default function EnrollmentPage() {
   }
 
   async function selectApplication(applicationId: string) {
+    selectedIdRef.current = applicationId;
     setSelectedId(applicationId);
     setActiveStep("enterprise");
     setAppState({ applicationId, detail: null, attachments: [], loading: true, error: "" });
@@ -176,6 +178,7 @@ export default function EnrollmentPage() {
         apiFetch<ApplicationDetail>(`supplier-applications/${applicationId}`),
         apiFetch<{ items: Attachment[] }>(`supplier-applications/${applicationId}/attachments`),
       ]);
+      if (selectedIdRef.current !== applicationId) return;
       setAppState({ applicationId, detail, attachments: attachments.items || [], loading: false, error: "" });
       const next = stepItems.find((item) => detail.steps.find((step) => step.step_code === item.key)?.step_status !== "complete");
       const step = next?.key || "enterprise";
@@ -183,7 +186,9 @@ export default function EnrollmentPage() {
       const saved = detail.steps.find((item) => item.step_code === step);
       hydrateDraft(step, saved?.draft_payload || {});
     } catch (reason) {
-      setAppState({ applicationId, detail: null, attachments: [], loading: false, error: apiErrorMessage(reason) });
+      if (selectedIdRef.current === applicationId) {
+        setAppState({ applicationId, detail: null, attachments: [], loading: false, error: apiErrorMessage(reason) });
+      }
     }
   }
 
@@ -318,6 +323,8 @@ export default function EnrollmentPage() {
   }
 
   const selectedApplication = applications.find((item) => item.id === selectedId);
+  const currentOrganization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
+  const canCreate = !selectedEnterpriseId || ["owner", "admin", "editor"].includes(currentOrganization?.membership_role || "viewer");
   const currentStep = appState.detail?.steps.find((step) => step.step_code === activeStep);
   const editable = selectedApplication ? ["draft", "supplement_required"].includes(selectedApplication.status) : false;
   const completedCount = stepItems.filter((item) =>
@@ -348,7 +355,7 @@ export default function EnrollmentPage() {
             <Typography.Title level={2}>供应商入库申请</Typography.Title>
             <Typography.Paragraph>由企业自主申报主体、工厂、产品、设备、产能与质量资料。提交后由平台审核。</Typography.Paragraph>
           </div>
-          <Button type="primary" onClick={() => void createApplication()}>新建申请</Button>
+          <Button type="primary" disabled={!canCreate} onClick={() => void createApplication()}>新建申请</Button>
         </div>
         <Alert type="info" showIcon message="企业自主申报说明" description="NOMI 收集和管理企业提交的资料及附件，不代表平台已完成现场核验、认证或第三方检验。资料提交后将形成带版本号和 SHA-256 摘要的申请快照。" />
         <div className="content-panel enrollment-list">
@@ -362,7 +369,7 @@ export default function EnrollmentPage() {
               <div><strong>申请资料填写</strong><div className="page-note">{selectedId} · {selectedApplication?.status || "加载中"}</div></div>
               <Space>
                 <Button onClick={() => void openRevisions()}>修订历史</Button>
-                {editable && <Button type="primary" loading={saving} onClick={() => void submitApplication()}>提交申请</Button>}
+                {editable && <Button type="primary" disabled={completedCount !== stepItems.length} loading={saving} onClick={() => void submitApplication()}>提交申请</Button>}
               </Space>
             </div>
             {appState.error && <Alert type="error" showIcon message={appState.error} />}
