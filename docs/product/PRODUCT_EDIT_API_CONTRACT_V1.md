@@ -1,77 +1,74 @@
-# NOMI 产品目录编辑 API 契约草案 V1.0
+# NOMI 产品目录编辑 API 契约 V1.1
 
-- 依据：`backend/app/api/workbench_products.py` 与产品目录 SQL/migrations
-- 当前状态：设计草案，尚未实现
-- 目标：补齐产品创建后型号、规格、MOQ、价格阶梯的编辑闭环，避免 UI 出现无法保存的编辑控件。
+- 代码：`backend/app/api/workbench_product_configuration.py`
+- 数据表：product、product_factory_relation、product_model、product_variant、product_variant_specification、product_moq、product_price_tier
+- 状态：初版已实现；PostgreSQL 16 集成测试与 CI 验收中
+- 设计目标：创建后的产品型号、规格、MOQ、价格阶梯可完整维护；保持稳定 ID、租户隔离和并发保护。
 
 ## 1. 当前代码事实
 
-- `ProductCreate` 支持产品基础字段、factory_relations、models/variants/specifications、moqs、price_tiers。
-- `ProductUpdate` 只支持 enterprise_id、product_name、category_name、description、material、brand_name。
-- 当前 PUT 只更新 product 基础字段和分类关系。
-- 当前 PUT 不更新工厂关联、型号、variant、规格、MOQ、价格阶梯。
-- 产品详情 GET 可返回上述子对象和图片元数据。
-- 产品图片表存在，但当前没有图片写入 API。
+- 原 `POST /workbench/products` 支持嵌套创建工厂关联、型号、variant、规格、MOQ、价格阶梯。
+- 原 `PUT /workbench/products/{product_id}` 只更新产品基础字段和分类。
+- 产品详情 GET 返回 models、variants、specifications、moqs、price_tiers 和 images。
+- 新增两个完整配置写接口，避免一个巨型 PUT 混合结构数据与商业条款。
 
-因此，产品详情页可以展示已有子对象，但当前不能承诺这些子对象可编辑保存。
+## 2. 当前 API
 
-## 2. 推荐 API 设计
+| 方法 | 路径 | 职责 |
+|---|---|---|
+| PUT | `/workbench/products/{product_id}` | 产品基础字段和分类（原接口） |
+| PUT | `/workbench/products/{product_id}/structure` | 工厂关联、型号、variant、规格 |
+| PUT | `/workbench/products/{product_id}/commercial-terms` | MOQ、价格阶梯 |
 
-保留现有基础信息接口兼容：
-- `PUT /workbench/products/{product_id}`：继续负责基础字段与分类。
-- 新增 `PUT /workbench/products/{product_id}/configuration`：负责完整目录结构（工厂关联、型号、variant、规格、MOQ、价格阶梯）。
+两个新接口都必须提交：
+- enterprise_id：服务端校验当前账号 active membership 和产品归属。
+- expected_updated_at：来自产品详情 GET 的更新时间，必须带时区。
+- structure 还要求 factory_relations 至少一条；models 可为空。
+- commercial-terms 接收完整 moqs 与 price_tiers 目标集合。
 
-避免让现有基础 PUT 悄悄执行全量子对象删除/重建。
+## 3. 保存语义
 
-## 3. Configuration 请求契约
+### structure
+- 已有 model/variant 携带稳定 ID；新对象不传 ID，由服务端创建并返回新 ID。
+- 每个 variant 的 specifications 在事务内整体替换。
+- factory_relations 在事务内整体替换，factory 必须是该企业 active factory relation。
+- 未提交的 variant/model 视为待删除对象；如被 group_production、product_image、product_moq 或 product_price_tier 引用，则返回 409，不做物理删除。
+- 由于商业条款引用 model/variant，新增型号后如需绑定 MOQ/价格，先提交 structure 获取新 ID，再提交 commercial-terms。
+- 产品更新使用行锁和 expected_updated_at 比较；旧版本返回 409，不能静默覆盖。
 
-请求包含：
-- enterprise_id：必填；服务端校验 active membership 和 product 归属。
-- expected_updated_at 或 version：必填，用于防止旧页面覆盖新编辑。
-- factory_relations：完整目标集合。
-- models：完整目标集合；每个 model 可含 variants，每个 variant 可含 specifications。
-- moqs：完整目标集合，可按 model/variant ID 关联。
-- price_tiers：完整目标集合，可按 model/variant ID 关联。
+### commercial-terms
+- 每条已有 MOQ/price tier 携带自己的稳定 ID；新条目不传 ID。
+- 请求是完整目标集合：已有 ID 更新、新条目插入、未提交的旧条目删除。
+- model_id/variant_id 必须属于当前产品，variant 必须属于指定 model。
+- MOQ 数量必须大于零；价格数量、金额精度与币种受 Pydantic 和数据库约束。
+- 价格披露范围只能是 private/platform/selected_partners。
+- 更新也使用 expected_updated_at，避免覆盖并发修改。
 
-**建议采用显式稳定 ID，不使用创建接口中的数组 index 作为持久化引用。**
-- 已有子对象携带 id；新建对象 id 为空。
-- model_id/variant_id 引用必须属于当前 product。
-- 不接受客户端指定其他产品的子对象 ID。
-- 删除对象前检查 FK 引用；被拼单、图片、历史记录引用的对象不得物理删除，应使用业务归档/停用策略（若现有 schema 不支持，先评估 migration）。
+## 4. 前端交互要求
 
-## 4. 保存语义
+1. 先保存产品基础信息。
+2. 再保存工厂、型号、variant、规格；成功后使用响应返回的 model_id/variant_id 更新本地状态。
+3. 最后保存 MOQ 与价格阶梯，并引用稳定 ID。
+4. 任一请求返回 409，提示刷新和重新合并；不得自动用旧数据重试覆盖。
+5. 图片编辑控件仍保持禁用，直到独立产品媒体 API 完成。
+6. 未披露价格与无权限价格应分别呈现，不得把私有价格渲染到公共搜索结果。
 
-1. 采用单事务保存完整 configuration。
-2. 先锁定 product 行或执行 version compare-and-swap。
-3. expected version 不匹配返回 409 conflict，并返回最新 updated_at/version。
-4. 先校验所有 factory、model、variant、MOQ、price tier 关联，再写入。
-5. 对现有子对象按 ID 更新；新对象插入；未出现在目标集合中的对象仅在无引用且符合删除规则时处理。
-6. 不得简单 DELETE 全部子表后重建，因为拼单表、产品图片和其他业务记录可能持有外键。
-7. 对 price_tier 的披露范围保持 private/platform/selected_partners；不得在公开搜索结果泄露 private tier。
-8. MOQ 和价格阶梯数量必须大于 0；币种必须为三位大写代码；有效期起止合法。
-9. 每次保存写入可追踪变更事件（至少记录操作者、产品、时间和字段组）；不将敏感价格值写入不必要的日志。
+## 5. 测试要求
 
-## 5. 前端交互规则
+- editor 可编辑，viewer 无写权限。
+- 跨企业 product/model/variant/factory ID 拒绝。
+- 重复 model/variant/factory ID 拒绝。
+- variant 必须关联同产品 model。
+- 被拼单、图片、MOQ、价格阶梯引用的 model/variant 不可删除。
+- MOQ/price tier ID 不能跨产品更新。
+- 币种、数量、日期、披露范围校验。
+- 旧 expected_updated_at 返回 409。
+- 保存后 GET 返回完整嵌套配置。
+- 事务失败回滚，不产生半套结构。
 
-- 基础信息与目录配置分区编辑。
-- 型号/variant/规格使用嵌套编辑器；新增和删除有明确确认。
-- MOQ 可关联产品、型号或 variant；价格阶梯同理。
-- 未保存离开提示；409 冲突提示刷新/对比，不静默覆盖。
-- 目录编辑失败时保留本地草稿；服务端返回最新版本。
-- 产品图片编辑控件只有在媒体 API 完成后才启用。
-- 页面明确区分“未填写”“企业未披露”“无权限”，不把空数据当成零产能或零价格。
+## 6. 当前实现限制
 
-## 6. 必测用例
-
-- editor 可编辑；viewer 无写权限。
-- enterprise_id 与 product 不匹配拒绝。
-- 跨产品 model/variant 引用拒绝。
-- 同一 variant 不能关联到另一 model。
-- MOQ/price tier 数值与币种/日期校验。
-- 被 group_production 或 product_image 引用的 model/variant 删除受保护。
-- 两个编辑者同时保存，后提交的旧版本返回 409。
-- price tier private 信息不会进入未授权搜索/伙伴响应。
-- 保存后 GET 返回完整 configuration，刷新页面不丢失。
-- 保存失败事务回滚，不产生半套子对象。
-
-**交付门槛：后端 configuration API、迁移（如确有必要）、权限与并发测试、OpenAPI 契约和浏览器 E2E 全部通过后，才能将产品型号/规格/MOQ/价格阶梯编辑标记为可用。**
+- 产品图片上传/绑定/排序/主图仍没有写 API。
+- 结构和商业条款是两个有版本保护的保存阶段，前端需按顺序调用。
+- 目前尚无浏览器端产品配置编辑器和 E2E。
+- 产品图片表与 file_asset/file_asset_version 的统一关系仍待单独设计。
