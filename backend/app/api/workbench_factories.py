@@ -456,6 +456,7 @@ async def update_equipment(
         if facility.scalar_one_or_none() is None:
             raise HTTPException(status_code=422, detail="Facility does not belong to this factory")
 
+    await session.commit()
     async with session.begin():
         result = await session.execute(
             text(
@@ -562,6 +563,7 @@ async def update_capacity(
                 detail="Product must belong to this enterprise and be linked to this factory",
             )
 
+    await session.commit()
     async with session.begin():
         result = await session.execute(
             text(
