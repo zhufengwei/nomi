@@ -177,6 +177,15 @@ def test_group_production_end_to_end_lifecycle(monkeypatch) -> None:
             assert reached.status_code == 200
             assert reached.json()["status"] == "target_reached"
 
+            assert float(reached.json()["confirmed_quantity"]) == 100
+            buyer_detail = client.get(
+                f"/api/v1/workbench/group-productions/{group_id}",
+                params={"enterprise_id": str(buyer_enterprise)},
+                headers=buyer_headers,
+            )
+            assert buyer_detail.status_code == 200, buyer_detail.text
+            assert buyer_detail.json()["my_participation"]["participant_id"] == participant_id
+
             group_confirmed = client.post(
                 f"/api/v1/workbench/group-productions/{group_id}/confirm",
                 params={"enterprise_id": str(owner_enterprise)},
