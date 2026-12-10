@@ -82,6 +82,68 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
                     {"account_id": account_id, "enterprise_id": owner_enterprise},
                 )
 
+                owner_factory = connection.execute(
+                    text(
+                        """
+                        INSERT INTO factory_profile (profile_name)
+                        VALUES ('Owner Huzhou Factory')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                factory_ids.append(str(owner_factory))
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_factory_relation
+                            (enterprise_id, factory_profile_id, relation_type)
+                        VALUES (:enterprise_id, :factory_id, 'owner')
+                        """
+                    ),
+                    {"enterprise_id": owner_enterprise, "factory_id": owner_factory},
+                )
+                owner_facility = connection.execute(
+                    text(
+                        """
+                        INSERT INTO facility
+                            (facility_name, country_code, city, address_line)
+                        VALUES ('Owner Production Site', 'CN', 'Huzhou', 'Owner Factory Road')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                facility_ids.append(str(owner_facility))
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO factory_profile_facility
+                            (factory_profile_id, facility_id, relation_type)
+                        VALUES (:factory_id, :facility_id, 'production_site')
+                        """
+                    ),
+                    {"factory_id": owner_factory, "facility_id": owner_facility},
+                )
+                owner_product = connection.execute(
+                    text(
+                        """
+                        INSERT INTO product (enterprise_id, product_name)
+                        VALUES (:enterprise_id, 'Owner Precision Part')
+                        RETURNING id
+                        """
+                    ),
+                    {"enterprise_id": owner_enterprise},
+                ).scalar_one()
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO product_factory_relation
+                            (product_id, factory_profile_id, production_relation_type)
+                        VALUES (:product_id, :factory_id, 'self_manufactured')
+                        """
+                    ),
+                    {"product_id": owner_product, "factory_id": owner_factory},
+                )
+
                 listed_factory = connection.execute(
                     text(
                         """
@@ -211,6 +273,82 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
                 )
 
             headers = {"Authorization": "Bearer workbench-token"}
+            equipment_created = client.post(
+                f"/api/v1/workbench/factories/{owner_factory}/equipment",
+                headers=headers,
+                json={
+                    "enterprise_id": str(owner_enterprise),
+                    "equipment_category": "Machining",
+                    "equipment_name": "CNC lathe",
+                    "quantity": 2,
+                    "equipment_source": "owned",
+                    "equipment_status": "in_use",
+                    "facility_id": str(owner_facility),
+                },
+            )
+            assert equipment_created.status_code == 201, equipment_created.text
+            equipment_id = equipment_created.json()["equipment_id"]
+            equipment_updated = client.put(
+                f"/api/v1/workbench/factories/{owner_factory}/equipment/{equipment_id}",
+                headers=headers,
+                json={
+                    "enterprise_id": str(owner_enterprise),
+                    "equipment_category": "Precision machining",
+                    "equipment_name": "CNC lathe v2",
+                    "quantity": 3,
+                    "equipment_source": "owned",
+                    "equipment_status": "idle",
+                    "facility_id": str(owner_facility),
+                },
+            )
+            assert equipment_updated.status_code == 200, equipment_updated.text
+            assert equipment_updated.json()["equipment_name"] == "CNC lathe v2"
+            assert str(equipment_updated.json()["quantity"]) == "3"
+
+            capacity_created = client.post(
+                f"/api/v1/workbench/factories/{owner_factory}/capacity",
+                headers=headers,
+                json={
+                    "enterprise_id": str(owner_enterprise),
+                    "product_id": str(owner_product),
+                    "capacity_type": "normal",
+                    "quantity": 1000,
+                    "quantity_unit": "pcs",
+                    "period_type": "month",
+                    "statistic_date": "2026-12-10",
+                },
+            )
+            assert capacity_created.status_code == 201, capacity_created.text
+            capacity_id = capacity_created.json()["capacity_record_id"]
+            capacity_updated = client.put(
+                f"/api/v1/workbench/factories/{owner_factory}/capacity/{capacity_id}",
+                headers=headers,
+                json={
+                    "enterprise_id": str(owner_enterprise),
+                    "product_id": str(owner_product),
+                    "capacity_type": "actual_output",
+                    "quantity": 1250,
+                    "quantity_unit": "pcs",
+                    "period_type": "month",
+                    "statistic_date": "2026-12-10",
+                },
+            )
+            assert capacity_updated.status_code == 200, capacity_updated.text
+            assert str(capacity_updated.json()["quantity"]) == "1250"
+            assert capacity_updated.json()["capacity_type"] == "actual_output"
+
+            cross_tenant_equipment = client.put(
+                f"/api/v1/workbench/factories/{listed_factory}/equipment/{equipment_id}",
+                headers=headers,
+                json={
+                    "enterprise_id": str(owner_enterprise),
+                    "equipment_category": "Machining",
+                    "equipment_name": "Tampered",
+                    "quantity": 1,
+                },
+            )
+            assert cross_tenant_equipment.status_code == 404
+
             organizations = client.get("/api/v1/workbench/organizations", headers=headers)
             assert organizations.status_code == 200, organizations.text
             assert any(
@@ -401,6 +539,14 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
                         """
                     ),
                     {"ids": enterprise_ids},
+                )
+                connection.execute(
+                    text("DELETE FROM factory_equipment_profile WHERE factory_profile_id = ANY(CAST(:factory_ids AS uuid[]))"),
+                    {"factory_ids": factory_ids},
+                )
+                connection.execute(
+                    text("DELETE FROM factory_capacity_record WHERE factory_profile_id = ANY(CAST(:factory_ids AS uuid[]))"),
+                    {"factory_ids": factory_ids},
                 )
                 connection.execute(
                     text(
