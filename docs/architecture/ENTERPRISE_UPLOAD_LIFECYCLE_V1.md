@@ -2,7 +2,7 @@
 
 > Status: proposed design; not implementation approval.
 > Revision 2 adds the canonical owner, version scan-state ownership, relation uniqueness, caller matrix, migration reconciliation and test plan required by PR #8 review comments #7587910583 and #7587921453.
-> Branch baseline: `design/page-inventory-v1` at `622c9d1185d9fdf7a1bfebaa2e41bdbb9d362e97`.
+> Branch baseline: rebased onto `design/page-inventory-v1` at `9dc1aba` (includes PR #2 migrations 0015–0021, role separation and the compose CI fix). The previous divergence (ahead 4 / behind 11 at `9057a78`) is resolved; implementation must still not start from the old `622c9d1` base.
 > Related: Issue #7, PR #2, PR #6.
 > Scope: enterprise-owned uploads for product media and future enterprise file use cases.
 
@@ -214,7 +214,9 @@ This section is the concrete answer to review comments #7587910583 and #75879214
 - New nullable column `file_asset.owner_enterprise_id UUID` with FK to `enterprise(id) ON DELETE RESTRICT`.
 - Constraint: `ownership_scope = 'enterprise_owned'` requires `owner_enterprise_id IS NOT NULL`. `applicant_owned`, `operator_private`, `platform_managed` and `sourced_external` keep `owner_enterprise_id IS NULL` unless a future reviewed scope explicitly owns enterprise assets.
 - `enterprise_id` supplied in a session intent or legacy request is an **authorization context** checked against active membership at creation and consumption. It is persisted as the owner only when the upload completes and creates the asset/version; it is never inferred later from a request.
-- Owner is immutable after upload completion. Changing it requires a reviewed repair migration or a maintenance path protected by a GUC; no normal API sets it. This prevents a member of enterprise A from silently re-homing an asset by reusing an upload token or relation call.
+- Owner is written once, on INSERT, by the verified upload-completion path. Any later change—including assigning an owner to a row whose owner is still NULL—requires the NOLOGIN `nomi_maintenance` role; there is no session-settable GUC bypass. The runtime role is not a member of that role and cannot `SET ROLE` to it. This prevents a member of enterprise A from silently re-homing an asset by reusing an upload token or relation call.
+- The database-level enforcement for first assignment is privilege separation, not a trigger heuristic: the runtime role has no direct INSERT privilege on `file_asset` / `file_asset_version`. Upload completion calls a SECURITY DEFINER function owned by the migration role, with a fixed `search_path`, that validates the session token hash, enterprise context, object/checksum and clean-scan prerequisites before inserting the asset with its owner. The trigger above blocks every UPDATE owner change, including NULL → enterprise.
+- Applicant-owned assets keep `owner_enterprise_id IS NULL`; no session may later promote them to enterprise-owned outside the same controlled completion path.
 - Owner reads (list/detail/version/content/download/mutation) use `fa.owner_enterprise_id = :enterprise_id` as the primary owner path. `supplier_application_attachment`, `file_asset_relation`, factory cooperation and product relations remain **additional shared-access paths**, never substitutes for the owner identity. A missing attachment therefore cannot hide an owner's own asset.
 - `file_asset` creation must set the owner in the same transaction as the version and any attachment projection. If a completion path cannot resolve exactly one owner, it fails instead of writing a null owner.
 
@@ -319,6 +321,10 @@ Rollback: migrations are forward-only. Application rollback keeps the additive s
 SQL-level:
 
 - owner required for `enterprise_owned`; null owner rejected; owner immutable;
+- ordinary runtime role executes `SET LOCAL nomi.allow_asset_owner_change = 'on'` (or `set_config`) and still cannot change a non-null owner;
+- ordinary runtime role cannot assign an owner to a row whose owner is NULL;
+- ordinary runtime role has no direct INSERT on `file_asset` / `file_asset_version`; the SECURITY DEFINER completion function rejects a missing/expired/foreign session token;
+- the NOLOGIN `nomi_maintenance` role can perform the reviewed owner repair, and the positive path succeeds;
 - canonical scan state mapping CHECK; clean/infected/unavailable transitions; one row per version;
 - session job with NULL attachment accepted; duplicate `(version, attempt)` rejected; composite attachment job still enforced;
 - direct duplicate `file_asset_relation` insert rejected by each partial unique index;
