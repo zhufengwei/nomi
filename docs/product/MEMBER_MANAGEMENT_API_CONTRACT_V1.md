@@ -23,7 +23,8 @@
 | GET | `/workbench/member-invitations` | 当前账号待处理邀请 |
 | POST | `/workbench/member-invitations/{membership_id}/accept` | 接受 |
 | POST | `/workbench/member-invitations/{membership_id}/decline` | 拒绝 |
-| PATCH | `/workbench/members/{membership_id}?enterprise_id=...` | 修改角色/状态 |\n| POST | `/workbench/members/invitations/{membership_id}/revoke?enterprise_id=...` | 管理员撤销待处理邀请 |
+| PATCH | `/workbench/members/{membership_id}?enterprise_id=...` | 修改角色/状态 |
+| POST | `/workbench/members/invitations/{membership_id}/revoke?enterprise_id=...` | 管理员撤销待处理邀请 |
 
 ## 3. 权限矩阵
 
@@ -47,7 +48,8 @@
 - 邀请账号必须通过验证邮箱匹配，不接受客户端提供 user_account_id。
 - 同一账号同一企业不能重复拥有 active membership；重复待处理邀请返回 409。
 - 邀请创建在事务内锁定目标 user_account 并再次检查 active/pending 状态，避免并发重复邀请。
-- 企业成员修改/邀请/撤销在事务内先锁定 enterprise 行并重新校验操作者角色，再锁定 membership/user_account 行；避免并发降级造成零 owner 或过期管理员权限继续执行。\n- 角色/状态修改锁定 membership 行；最后 owner 检查在同一事务内执行。
+- 企业成员修改/邀请/撤销在事务内先锁定 enterprise 行并重新校验操作者角色，再锁定 membership/user_account 行；避免并发降级造成零 owner 或过期管理员权限继续执行。
+- 角色/状态修改锁定 membership 行；最后 owner 检查在同一事务内执行。
 - 角色、状态和接受/拒绝结果由数据库现有 check constraints 限制。
 
 ## 5. 已知限制与后续
