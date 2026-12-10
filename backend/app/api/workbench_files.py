@@ -194,10 +194,13 @@ async def _require_latest_clean_file(
     session: AsyncSession,
     asset_id: UUID,
     enterprise_id: UUID,
+    *,
+    for_update: bool = False,
 ) -> dict[str, Any]:
+    lock = "FOR UPDATE OF a" if for_update else ""
     result = await session.execute(
         text(
-            """
+            f"""
             SELECT fav.id, fav.version_no
             FROM file_asset_version fav
             JOIN supplier_application_attachment a
@@ -211,6 +214,7 @@ async def _require_latest_clean_file(
               AND a.deleted_at IS NULL
             ORDER BY fav.version_no DESC
             LIMIT 1
+            {lock}
             """
         ),
         {"asset_id": asset_id, "enterprise_id": enterprise_id},
@@ -424,7 +428,9 @@ async def create_file_relation(
     async with session.begin():
         await _require_writer(session, account["id"], payload.enterprise_id)
         await _get_enterprise_asset(session, asset_id, payload.enterprise_id)
-        await _require_latest_clean_file(session, asset_id, payload.enterprise_id)
+        await _require_latest_clean_file(
+            session, asset_id, payload.enterprise_id, for_update=True
+        )
         if payload.relation_type == "factory_document":
             target = await session.execute(
                 text(
