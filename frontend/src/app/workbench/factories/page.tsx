@@ -80,6 +80,7 @@ export default function FactoriesPage() {
   const [state, setState] = useState<FactoryState>({ enterpriseId: null, items: [], error: "" });
   const [selectedFactory, setSelectedFactory] = useState<{ enterpriseId: string; factoryId: string } | null>(null);
   const [createFactoryOpen, setCreateFactoryOpen] = useState(false);
+  const [factoryContextEnterpriseId, setFactoryContextEnterpriseId] = useState<string | null>(null);
   const [factoryBusy, setFactoryBusy] = useState(false);
   const [factoryDraft, setFactoryDraft] = useState<FactoryDraft>({
     profile_name: "", profile_description: "", relation_type: "owner", facility_name: "",
@@ -87,12 +88,15 @@ export default function FactoriesPage() {
     address_line: "", postal_code: "", production_status: "unknown", facility_relation_type: "production_site",
   });
   const [equipmentOpen, setEquipmentOpen] = useState(false);
+  const [equipmentContextEnterpriseId, setEquipmentContextEnterpriseId] = useState<string | null>(null);
   const [equipmentBusy, setEquipmentBusy] = useState(false);
   const [equipmentDraft, setEquipmentDraft] = useState<EquipmentDraft>({
     equipment_category: "", equipment_name: "", brand: "", model: "", quantity: "1",
     equipment_source: "unknown", equipment_status: "unknown", notes: "",
   });
   const [capacityOpen, setCapacityOpen] = useState(false);
+  const [capacityContextEnterpriseId, setCapacityContextEnterpriseId] = useState<string | null>(null);
+  const [capacityContextFactoryId, setCapacityContextFactoryId] = useState<string | null>(null);
   const [capacityBusy, setCapacityBusy] = useState(false);
   const [capacityProducts, setCapacityProducts] = useState<ProductOption[]>([]);
   const [capacityDraft, setCapacityDraft] = useState<CapacityDraft>({
@@ -133,7 +137,7 @@ export default function FactoriesPage() {
   }
 
   async function createFactory() {
-    if (!selectedEnterpriseId || !factoryDraft.profile_name.trim() || !factoryDraft.city.trim() || !factoryDraft.address_line.trim()) {
+    if (!selectedEnterpriseId || factoryContextEnterpriseId !== selectedEnterpriseId || !factoryDraft.profile_name.trim() || !factoryDraft.city.trim() || !factoryDraft.address_line.trim()) {
       message.warning("请填写工厂名称、城市和详细地址");
       return;
     }
@@ -153,6 +157,7 @@ export default function FactoriesPage() {
         }),
       });
       setCreateFactoryOpen(false);
+      setFactoryContextEnterpriseId(null);
       await loadFactories(selectedEnterpriseId);
       await openFactory(result.factory_id);
       message.success("工厂档案已创建");
@@ -168,11 +173,12 @@ export default function FactoriesPage() {
       equipment_category: "", equipment_name: "", brand: "", model: "", quantity: "1",
       equipment_source: "unknown", equipment_status: "unknown", facility_id: undefined, notes: "",
     });
+    setEquipmentContextEnterpriseId(selectedEnterpriseId);
     setEquipmentOpen(true);
   }
 
   async function createEquipment() {
-    if (!selectedEnterpriseId || !selectedFactory || selectedFactory.enterpriseId !== selectedEnterpriseId
+    if (!selectedEnterpriseId || equipmentContextEnterpriseId !== selectedEnterpriseId || !selectedFactory || selectedFactory.enterpriseId !== selectedEnterpriseId
       || !equipmentDraft.equipment_category.trim() || !equipmentDraft.equipment_name.trim()
       || !equipmentDraft.quantity.trim() || Number(equipmentDraft.quantity) <= 0) {
       message.warning("请填写设备类别、设备名称和大于零的数量");
@@ -195,6 +201,7 @@ export default function FactoriesPage() {
         }),
       });
       setEquipmentOpen(false);
+      setEquipmentContextEnterpriseId(null);
       await openFactory(selectedFactory.factoryId);
       await loadFactories(selectedEnterpriseId);
       message.success("设备登记已保存");
@@ -211,6 +218,9 @@ export default function FactoriesPage() {
       capacity_type: "normal", quantity: "", quantity_unit: "件", period_type: "month",
       period_start: "", period_end: "", statistic_date: new Date().toISOString().slice(0, 10),
     });
+    setCapacityContextEnterpriseId(selectedEnterpriseId);
+    setCapacityContextFactoryId(selectedFactory.factoryId);
+    setCapacityProducts([]);
     setCapacityOpen(true);
     try {
       const result = await apiFetch<{ items: ProductOption[] }>(`workbench/products?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`);
@@ -221,7 +231,7 @@ export default function FactoriesPage() {
   }
 
   async function createCapacity() {
-    if (!selectedEnterpriseId || !selectedFactory || selectedFactory.enterpriseId !== selectedEnterpriseId
+    if (!selectedEnterpriseId || capacityContextEnterpriseId !== selectedEnterpriseId || capacityContextFactoryId !== selectedFactory?.factoryId || !selectedFactory || selectedFactory.enterpriseId !== selectedEnterpriseId
       || !capacityDraft.quantity.trim() || Number(capacityDraft.quantity) < 0 || !capacityDraft.quantity_unit.trim()
       || !capacityDraft.statistic_date) {
       message.warning("请填写产能数量、单位和统计日期");
@@ -248,6 +258,8 @@ export default function FactoriesPage() {
         }),
       });
       setCapacityOpen(false);
+      setCapacityContextEnterpriseId(null);
+      setCapacityContextFactoryId(null);
       await openFactory(selectedFactory.factoryId);
       await loadFactories(selectedEnterpriseId);
       message.success("产能记录已保存");
@@ -322,7 +334,7 @@ export default function FactoriesPage() {
           <Typography.Title level={2}>工厂档案</Typography.Title>
           <Typography.Paragraph>查看当前企业关联的工厂、生产地点、设备登记与企业申报的产能记录。</Typography.Paragraph>
         </div>
-        {canWrite && <Button type="primary" onClick={() => setCreateFactoryOpen(true)}>新增工厂</Button>}
+        {canWrite && <Button type="primary" onClick={() => { setFactoryContextEnterpriseId(selectedEnterpriseId); setCreateFactoryOpen(true); }}>新增工厂</Button>}
       </div>
       {error && <Alert className="page-error" type="error" showIcon message={error} />}
       <div className="content-panel">
@@ -365,7 +377,7 @@ export default function FactoriesPage() {
           </>
         ) : null}
       </Drawer>
-      <Modal title="新增工厂档案" open={createFactoryOpen} onCancel={() => setCreateFactoryOpen(false)} onOk={() => void createFactory()} confirmLoading={factoryBusy} okText="创建工厂" width={760}>
+      <Modal title="新增工厂档案" open={createFactoryOpen && factoryContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setCreateFactoryOpen(false); setFactoryContextEnterpriseId(null); }} onOk={() => void createFactory()} confirmLoading={factoryBusy} okText="创建工厂" width={760}>
         <div className="invite-field"><Typography.Text strong>工厂名称</Typography.Text><Input value={factoryDraft.profile_name} onChange={(event) => updateFactoryDraft({ profile_name: event.target.value })} maxLength={240} /></div>
         <div className="invite-field"><Typography.Text strong>工厂简介</Typography.Text><Input.TextArea rows={2} value={factoryDraft.profile_description} onChange={(event) => updateFactoryDraft({ profile_description: event.target.value })} /></div>
         <div className="form-grid-two">
@@ -384,7 +396,7 @@ export default function FactoriesPage() {
           <div className="invite-field"><Typography.Text strong>地点关系</Typography.Text><Select style={{ width: "100%" }} value={factoryDraft.facility_relation_type} onChange={(value) => updateFactoryDraft({ facility_relation_type: value })} options={[{ value: "production_site", label: "生产场所" }, { value: "branch", label: "分支机构" }, { value: "workshop", label: "车间" }, { value: "shared_site", label: "共享场地" }, { value: "other", label: "其他" }]} /></div>
         </div>
       </Modal>
-      <Modal title="新增设备登记" open={equipmentOpen} onCancel={() => setEquipmentOpen(false)} onOk={() => void createEquipment()} confirmLoading={equipmentBusy} okText="保存设备">
+      <Modal title="新增设备登记" open={equipmentOpen && equipmentContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setEquipmentOpen(false); setEquipmentContextEnterpriseId(null); }} onOk={() => void createEquipment()} confirmLoading={equipmentBusy} okText="保存设备">
         <div className="form-grid-two">
           <div className="invite-field"><Typography.Text strong>设备类别</Typography.Text><Input value={equipmentDraft.equipment_category} onChange={(event) => setEquipmentDraft((v) => ({ ...v, equipment_category: event.target.value }))} maxLength={120} /></div>
           <div className="invite-field"><Typography.Text strong>设备名称</Typography.Text><Input value={equipmentDraft.equipment_name} onChange={(event) => setEquipmentDraft((v) => ({ ...v, equipment_name: event.target.value }))} maxLength={200} /></div>
@@ -398,7 +410,7 @@ export default function FactoriesPage() {
         <div className="invite-field"><Typography.Text strong>备注</Typography.Text><Input.TextArea rows={2} value={equipmentDraft.notes} onChange={(event) => setEquipmentDraft((v) => ({ ...v, notes: event.target.value }))} /></div>
         <Typography.Paragraph className="page-note">仅登记设备资料，不采集购买年份，也不会据此自动推算产能。</Typography.Paragraph>
       </Modal>
-      <Modal title="新增产能记录" open={capacityOpen} onCancel={() => setCapacityOpen(false)} onOk={() => void createCapacity()} confirmLoading={capacityBusy} okText="保存记录">
+      <Modal title="新增产能记录" open={capacityOpen && capacityContextEnterpriseId === selectedEnterpriseId && capacityContextFactoryId === selectedFactory?.factoryId} onCancel={() => { setCapacityOpen(false); setCapacityContextEnterpriseId(null); setCapacityContextFactoryId(null); }} onOk={() => void createCapacity()} confirmLoading={capacityBusy} okText="保存记录">
         <div className="form-grid-two">
           <div className="invite-field"><Typography.Text strong>关联产品（可选）</Typography.Text><Select allowClear style={{ width: "100%" }} value={capacityDraft.product_id} onChange={(value) => setCapacityDraft((v) => ({ ...v, product_id: value }))} options={capacityProducts.map((item) => ({ value: item.product_id, label: item.product_name }))} /></div>
           <div className="invite-field"><Typography.Text strong>记录类型</Typography.Text><Select style={{ width: "100%" }} value={capacityDraft.capacity_type} onChange={(value) => setCapacityDraft((v) => ({ ...v, capacity_type: value }))} options={[{ value: "normal", label: "常规产能" }, { value: "actual_output", label: "实际产量" }]} /></div>
