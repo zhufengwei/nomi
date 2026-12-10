@@ -147,6 +147,22 @@ export function WorkbenchShell({ children }: { children: React.ReactNode }) {
     loading,
     logout,
   } = useAuth();
+  const [platformReviewAccess, setPlatformReviewAccess] = useState(false);
+  const [platformAccessChecked, setPlatformAccessChecked] = useState(false);
+
+  useEffect(() => {
+    if (loading || !account) {
+      setPlatformReviewAccess(false);
+      setPlatformAccessChecked(!loading);
+      return;
+    }
+    let active = true;
+    apiFetch("platform/supplier-applications?limit=1")
+      .then(() => { if (active) setPlatformReviewAccess(true); })
+      .catch(() => { if (active) setPlatformReviewAccess(false); })
+      .finally(() => { if (active) setPlatformAccessChecked(true); });
+    return () => { active = false; };
+  }, [account, loading]);
 
   useEffect(() => {
     if (!loading && !account) router.replace("/login");
@@ -165,7 +181,21 @@ export function WorkbenchShell({ children }: { children: React.ReactNode }) {
     return <div className="auth-screen"><Spin size="large" /></div>;
   }
 
-  if (!organizations.length) return <NoOrganizationPanel />;
+  if (!organizations.length) {
+    if (!platformAccessChecked) return <div className="auth-screen"><Spin size="large" /></div>;
+    if (platformReviewAccess) return (
+      <div className="auth-screen">
+        <section className="auth-panel">
+          <div className="auth-logo">NOMI</div>
+          <Typography.Title level={3}>平台运营工作台</Typography.Title>
+          <Typography.Paragraph type="secondary">当前账号拥有平台审核访问权限，无需加入企业即可处理入库申请。</Typography.Paragraph>
+          <Button type="primary" block onClick={() => router.push("/platform/review")}>进入供应商入库审核</Button>
+          <Button type="text" onClick={() => void handleLogout()}>退出登录</Button>
+        </section>
+      </div>
+    );
+    return <NoOrganizationPanel />;
+  }
 
   const accountLabel = account.display_name || account.email || "企业用户";
   const organization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
@@ -185,7 +215,7 @@ export function WorkbenchShell({ children }: { children: React.ReactNode }) {
           theme="dark"
           mode="inline"
           selectedKeys={[pathname]}
-          items={navigation}
+          items={platformReviewAccess ? [...navigation, { key: "/platform/review", icon: <UnorderedListOutlined />, label: "平台入库审核" }] : navigation}
           onClick={({ key }) => router.push(key)}
           className="workbench-menu"
         />
