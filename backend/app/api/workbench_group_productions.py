@@ -970,6 +970,143 @@ async def create_group_order(
 
 
 
+@router.post("/{group_id}/orders/{order_id}/confirm")
+async def confirm_group_order(
+    group_id: UUID,
+    order_id: UUID,
+    enterprise_id: UUID,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    await _require_writer(session, account["id"], enterprise_id)
+    await session.commit()
+    async with session.begin():
+        await _require_writer(session, account["id"], enterprise_id)
+        result = await session.execute(
+            text(
+                """
+                SELECT o.id, o.buyer_enterprise_id, o.order_status, gp.status AS group_status
+                FROM group_production_order o
+                JOIN group_production gp ON gp.id = o.group_production_id
+                WHERE o.id = :order_id AND o.group_production_id = :group_id
+                FOR UPDATE OF gp, o
+                """
+            ),
+            {"order_id": order_id, "group_id": group_id},
+        )
+        order = result.mappings().one_or_none()
+        if order is None or str(order["buyer_enterprise_id"]) != str(enterprise_id):
+            raise HTTPException(status_code=404, detail="Order not found")
+        if order["order_status"] != "pending_confirmation":
+            raise HTTPException(status_code=409, detail="Only pending orders can be confirmed")
+        if order["group_status"] not in {"target_reached", "confirmed", "in_production"}:
+            raise HTTPException(status_code=409, detail="Group production is not in an order-confirmable state")
+        updated = await session.execute(
+            text(
+                """
+                UPDATE group_production_order
+                SET order_status = 'confirmed', updated_at = now()
+                WHERE id = :order_id
+                RETURNING id::text AS order_id, order_status, updated_at
+                """
+            ),
+            {"order_id": order_id},
+        )
+        return dict(updated.mappings().one())
+
+
+@router.post("/{group_id}/orders/{order_id}/cancel")
+async def cancel_pending_group_order(
+    group_id: UUID,
+    order_id: UUID,
+    enterprise_id: UUID,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    await _require_writer(session, account["id"], enterprise_id)
+    await session.commit()
+    async with session.begin():
+        await _require_writer(session, account["id"], enterprise_id)
+        result = await session.execute(
+            text(
+                """
+                SELECT o.id, o.buyer_enterprise_id, o.order_status, gp.enterprise_id
+                FROM group_production_order o
+                JOIN group_production gp ON gp.id = o.group_production_id
+                WHERE o.id = :order_id AND o.group_production_id = :group_id
+                FOR UPDATE OF gp, o
+                """
+            ),
+            {"order_id": order_id, "group_id": group_id},
+        )
+        order = result.mappings().one_or_none()
+        if order is None or str(enterprise_id) not in {
+            str(order["buyer_enterprise_id"]), str(order["enterprise_id"])
+        }:
+            raise HTTPException(status_code=404, detail="Order not found")
+        if order["order_status"] != "pending_confirmation":
+            raise HTTPException(status_code=409, detail="Only pending orders can be cancelled")
+        updated = await session.execute(
+            text(
+                """
+                UPDATE group_production_order
+                SET order_status = 'cancelled', updated_at = now()
+                WHERE id = :order_id
+                RETURNING id::text AS order_id, order_status, updated_at
+                """
+            ),
+            {"order_id": order_id},
+        )
+        return dict(updated.mappings().one())
+
+
+@router.post("/{group_id}/orders/{order_id}/complete")
+async def complete_group_order(
+    group_id: UUID,
+    order_id: UUID,
+    enterprise_id: UUID,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    await _require_owner_writer(session, account["id"], group_id, enterprise_id)
+    await session.commit()
+    async with session.begin():
+        await _require_writer(session, account["id"], enterprise_id)
+        result = await session.execute(
+            text(
+                """
+                SELECT o.id, o.order_status, gp.status AS group_status
+                FROM group_production_order o
+                JOIN group_production gp ON gp.id = o.group_production_id
+                WHERE o.id = :order_id
+                  AND o.group_production_id = :group_id
+                  AND gp.enterprise_id = :enterprise_id
+                FOR UPDATE OF gp, o
+                """
+            ),
+            {"order_id": order_id, "group_id": group_id, "enterprise_id": enterprise_id},
+        )
+        order = result.mappings().one_or_none()
+        if order is None:
+            raise HTTPException(status_code=404, detail="Order not found")
+        if order["order_status"] != "confirmed":
+            raise HTTPException(status_code=409, detail="Only confirmed orders can be completed")
+        if order["group_status"] not in {"in_production", "completed"}:
+            raise HTTPException(status_code=409, detail="Group production must be in production or completed")
+        updated = await session.execute(
+            text(
+                """
+                UPDATE group_production_order
+                SET order_status = 'completed', updated_at = now()
+                WHERE id = :order_id
+                RETURNING id::text AS order_id, order_status, updated_at
+                """
+            ),
+            {"order_id": order_id},
+        )
+        return dict(updated.mappings().one())
+
+
 async def _transition_group_status(
     group_id: UUID,
     enterprise_id: UUID,
