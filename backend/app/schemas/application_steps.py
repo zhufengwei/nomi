@@ -35,7 +35,7 @@ def _required_text(item: dict[str, Any], *keys: str) -> bool:
 
 def _validate_date(value: Any, field_name: str) -> date:
     if not isinstance(value, str):
-        raise ValueError(f"{field_name} must be an ISO date")
+        raise ValueError(f"{field_name} must be an ISO date")  # noqa: TRY004
     try:
         return date.fromisoformat(value)
     except ValueError as exc:
@@ -93,7 +93,7 @@ def validate_completed_step(step_code: str, payload: dict[str, Any]) -> None:
             raise ValueError("products: add at least one product")
         for index, item in enumerate(items, start=1):
             if not isinstance(item, dict):
-                raise ValueError("products: each product must be an object")
+                raise ValueError("products: each product must be an object")  # noqa: TRY004
             if not _required_text(item, "product_name", "name", "title"):
                 raise ValueError(f"products: item {index} requires a product name")
             if not _required_text(item, "production_factory_name", "actual_factory_name", "factory_name"):
@@ -109,7 +109,7 @@ def validate_completed_step(step_code: str, payload: dict[str, Any]) -> None:
         if _has_items(equipment):
             for index, item in enumerate(equipment, start=1):
                 if not isinstance(item, dict):
-                    raise ValueError("equipment_capacity: each equipment entry must be an object")
+                    raise ValueError("equipment_capacity: each equipment entry must be an object")  # noqa: TRY004
                 if not _required_text(item, "equipment_name", "name"):
                     raise ValueError(f"equipment_capacity: equipment item {index} requires a name")
                 if not _has_text(item.get("equipment_category")):
@@ -125,7 +125,7 @@ def validate_completed_step(step_code: str, payload: dict[str, Any]) -> None:
         if _has_items(capacity_records):
             for index, item in enumerate(capacity_records, start=1):
                 if not isinstance(item, dict):
-                    raise ValueError("equipment_capacity: each capacity record must be an object")
+                    raise ValueError("equipment_capacity: each capacity record must be an object")  # noqa: TRY004
                 quantity = _number(item.get("quantity"))
                 if quantity is None or quantity < 0:
                     raise ValueError(f"equipment_capacity: capacity record {index} quantity must be zero or greater")
