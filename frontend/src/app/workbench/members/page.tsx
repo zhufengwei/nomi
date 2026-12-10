@@ -1,6 +1,6 @@
 "use client";
 
-import { App as AntApp, Alert, Button, Input, Modal, Select, Space, Table, Tag, Typography } from "antd";
+import { App as AntApp, Alert, Button, Input, Modal, Select, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useEffect, useState } from "react";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
@@ -156,9 +156,9 @@ export default function MembersPage() {
         <div className="invite-field">
           <Typography.Text strong>成员角色</Typography.Text>
           <Select
-            block
+            style={{ width: "100%" }}
             value={inviteRole}
-            onChange={setInviteRole}
+            onChange={(value) => setInviteRole(value as InviteRole)}
             options={[
               ...(actorRole === "owner" ? [{ value: "admin", label: "管理员" }] : []),
               { value: "editor", label: "编辑者" },
