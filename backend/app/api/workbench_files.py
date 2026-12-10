@@ -103,7 +103,7 @@ async def _get_enterprise_asset(
     result = await session.execute(
         text(
             """
-            SELECT fa.id::text AS file_asset_id, fa.storage_key, fa.original_name,
+            SELECT fa.id::text AS file_asset_id, fa.original_name,
                    fa.mime_type, fa.byte_size, fa.sha256, fa.visibility,
                    fa.created_at, fa.archived_at
             FROM file_asset fa
