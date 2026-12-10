@@ -61,7 +61,7 @@ An earlier database-schema run failed because the workflow referenced old `docs/
 3. Complete browser-level end-to-end testing and a deployment rehearsal.
 4. Replace the placeholder marketing contact address before public launch.
 5. Run a disposable PostgreSQL 16 backup/restore drill. The scripts currently cover PostgreSQL only, not private object storage.
-6. Review the final migration PR and merge to `main`; do not treat the merge as permission to deploy.
+6. Source migration PR #1 was squash-merged into `main` at `6034b5217ebe723e37bad8488f01f4b6c9991471`. Do not treat the merge as permission to deploy.
 
 ## Repository safety
 
