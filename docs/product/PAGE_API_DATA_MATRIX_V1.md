@@ -141,7 +141,7 @@
 4. 设计阶段允许标注“接口待开发”，正式前端上线前必须补齐并测试；不允许使用假数据模拟已完成业务。
 
 
-## 7. 2026-12-10 后端源码对账补充
+## 7. 2026-12-10 后端源码与迁移对账补充
 
 详见 `API_PAGE_COVERAGE_AUDIT_V1.md`。本轮静态代码审计确认：
 - 产品创建模型已包含型号、variant、灵活规格属性、MOQ 型号/规格关联和价格阶梯；产品更新模型目前只包含产品基础字段，不能据此认为子对象完整可编辑。
@@ -153,3 +153,10 @@
 - 平台审核事件会写入 `platform_audit_event`；当前路由盘点未发现审计检索端点。
 
 上述为源码静态审计结论，不代表真实环境已联调或浏览器验收。
+
+
+数据库迁移补充对账：
+- `group_production`、`group_production_participant`、`group_production_order`、`group_production_progress` 已在 0013 migration 建表；状态值必须按数据库 check constraint。
+- `file_asset`、`file_asset_version`、`file_asset_relation` 已在初始 SQL 建表；当前缺通用 API。
+- `product_image` 已建表并由 GET 读取；写接口缺失，且与 file_asset/version 的统一关联需设计。
+- `enterprise_membership` 已有成员角色和状态字段；缺成员管理路由与邀请 token 生命周期。
