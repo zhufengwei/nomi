@@ -63,7 +63,7 @@
 | WB-06~07 | 产品详情、型号规格 | `GET /workbench/products/{id}` | product model/variant/specification/MOQ/price tier | 后端请求模型已支持型号、variant、灵活规格、MOQ 与价格阶梯；需继续核对 GET 响应及 PUT 更新是否完整覆盖这些子对象 |
 | WB-08~09 | 合作消息收件箱/详情 | `GET /workbench/messages`、`GET /{conversation_id}` | conversation、message | API 已有 |
 | WB-10 | 发起合作请求 | `POST /workbench/messages` | conversation、participant、message | API 已有；真实接收方权限、去重和业务关联需 E2E 验证 |
-| WB-11~13 | 生产拼单 | 当前 API router 未注册拼单业务端点 | group production migrations / participant / demand records | **缺失**：数据库迁移不等于 API 已完成，页面先做规格，不做假交互 |
+| WB-11~13 | 生产拼单 | 当前 API router 未注册拼单业务端点 | 0013 已创建 group_production、participant、order、progress 四张表 | **缺失**：复用现有表开发 API/状态机/权限，不重复建表 |
 | WB-14~15 | 工厂档案 | `GET/POST /workbench/factories`、`GET /{factory_id}` | factory_profile、facility、enterprise | API 已有 |
 | WB-16 | 设备登记 | `GET/POST /workbench/factories/{factory_id}/equipment` | equipment | API 已有；设备字段保持精简，不采集购买年份 |
 | WB-17 | 产能申报 | `GET/POST /workbench/factories/{factory_id}/capacity` | factory capacity declarations | API 已有；企业自述，不自动推算 |
@@ -96,7 +96,7 @@
 |---|---|---|---|
 | P0 | OIDC provider/callback 未配置 | AUTH、所有受保护页面 | 先确定身份提供方并完成登录回调和会话测试 |
 | P0 | 可信扫描器未配置 | ENR-08、ADM-04、WB 文件中心 | 未 clean 一律禁止下载；unavailable 不得视为 clean |
-| P1 | 拼单 API 未见注册 | WB-11~13 | 设计页面规格后，补齐生命周期/参与方/独立承诺 API |
+| P1 | 拼单 API 未见注册；0013 数据表已存在 | WB-11~13 | 复用现有四张表，补齐生命周期/参与方/独立订单/进度 API |
 | P1 | 组织成员管理 API 未见 | WB-22~24 | 先定义邀请、成员状态、角色变更和审计规则 |
 | P1 | 通用企业文件中心 API 未见 | WB-20~21 | 定义文件归属、授权、版本、扫描和下载范围 |
 | P1 | 企业搜索详情 API 不完整 | WB-03 | 明确可见字段、详情权限、产品和工厂关联数据 |
