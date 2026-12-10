@@ -160,7 +160,7 @@
 - 企业自述产能不是平台校准产能。
 - 消息中的拼单邀请不是拼单订单。
 - 产品型号/规格/MOQ 的后端能力已存在；新增 structure 与 commercial-terms 写 API，待 CI/集成验收，不应重复造字段模型。
-- 申请附件不是通用文件中心。
+- 申请附件是当前通用文件中心与产品媒体复用的底层上传/扫描链路；文件中心仍缺独立上传意图和同一资产新版本替换。
 - 平台角色 assignment 不是企业成员角色。
 - 有 audit event 写入，不等于有审计查询页面/API。
 - 本文只基于源码审计，仍需 CI、数据库迁移与浏览器 E2E 验证。
@@ -182,17 +182,22 @@
 
 ## 8. 产品图片字段补充
 
-产品详情 SQL 会读取 `product_image` 元数据；现已新增独立 `workbench_product_media.py`，支持 upload-intent（依赖申请附件）、clean 文件绑定、列表、主图/排序、解绑和私有内容读取。产品创建请求仍不直接接收 images 字段。
-- 图片上传必须先经过同企业申请附件安全扫描，clean/available 后才能绑定；不能直接传 storage_key 或永久公开 URL。
-- 文件上传意图目前绑定供应商申请上下文，不应直接复用为产品媒体上传而绕过对象归属校验。
-- 需要独立定义产品媒体上传意图、绑定/解绑、排序、主图、型号/variant 关联和扫描状态校验。
+产品详情 SQL 读取 `product_image` 元数据；独立 `workbench_product_media.py` 已支持：
+- upload-intent：复用同企业 supplier_application 附件上传链路，step_code 固定 products。
+- 绑定：只允许 enterprise_owned 且 attachment_status=available、scan_status=clean、未删除的 file_asset_version。
+- 列表、caption/sort_order/is_primary 更新、解绑。
+- 受控私有内容读取：每次检查企业 membership、产品归属和 clean 状态，不暴露 storage_key 或永久公开 URL。
+- 通过 file_asset_relation 建立 product_image 业务关联；删除图片只解除关系，不删除文件资产。
 
+限制：产品图片上传仍依赖同企业 supplier_application；统一文件中心后续需解耦上传入口。生产对象存储、scanner provider 生产凭据/回调和浏览器 E2E 未完成。
 
 ## 9. 数据库迁移复核修正
 
 详见 `DATABASE_SCHEMA_PAGE_AUDIT_V1.md`：
-- 0013 migration 已建立拼单主档、参与意向、独立订单、生产进度四表；当前已补独立 FastAPI router 初版，仍需 CI、PostgreSQL 端到端、并发与租户隔离验收。
-- file_asset、file_asset_version、file_asset_relation 已在初始 SQL 存在；缺的是通用业务 API 与统一授权/扫描链路。
-- product_image 已存在且 GET 返回图片元数据，但未见写接口，且与 file_asset/version 仍是双轨关系。
-- enterprise_membership 已有成员关系结构；成员管理 API 初版已实现，邀请仅限现有已验证账号，未提供外部邮件投递。
-- ProductUpdate 当前只覆盖基础字段，未覆盖 models/variants/specifications/moqs/price_tiers。
+- 0013 migration 已建立拼单四表；开发分支已实现拼单 API 初版。
+- file_asset/file_asset_version/file_asset_relation 已存在；文件中心 API 初版已实现，上传仍复用 supplier_application，版本替换和生产存储待完成。
+- product_image 已有媒体写 API，storage_key 对接 file_asset_version，并通过 file_asset_relation 建立产品关系；尚未增加直接 FK，旧图片迁移待完成。
+- enterprise_membership 已有成员管理 API 初版，站内邀请仅限已注册且邮箱已验证账号。
+- ProductCreate 与 ProductUpdate 的子对象能力差异已通过 structure/commercial-terms 两个 API 初版补齐；浏览器 E2E 待完成。
+- file_asset ownership_scope 由 Alembic 0014 增加 applicant_owned；企业申请附件使用 enterprise_owned。
+
