@@ -525,6 +525,82 @@ async def list_capacity(
     return {"items": [dict(row) for row in result.mappings().all()]}
 
 
+@router.put("/{factory_id}/capacity/{capacity_record_id}")
+async def update_capacity(
+    factory_id: UUID,
+    capacity_record_id: UUID,
+    payload: CapacityUpdate,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    await _require_writer(session, account["id"], payload.enterprise_id)
+    await _require_factory_access(session, payload.enterprise_id, factory_id)
+    if payload.period_start and payload.period_end and payload.period_end < payload.period_start:
+        raise HTTPException(status_code=422, detail="period_end cannot precede period_start")
+    if payload.product_id is not None:
+        product = await session.execute(
+            text(
+                """
+                SELECT 1
+                FROM product_factory_relation pfr
+                JOIN product p ON p.id = pfr.product_id
+                WHERE pfr.factory_profile_id = :factory_id
+                  AND pfr.product_id = :product_id
+                  AND pfr.relation_status = 'active'
+                  AND p.enterprise_id = :enterprise_id
+                """
+            ),
+            {
+                "factory_id": factory_id,
+                "product_id": payload.product_id,
+                "enterprise_id": payload.enterprise_id,
+            },
+        )
+        if product.scalar_one_or_none() is None:
+            raise HTTPException(
+                status_code=422,
+                detail="Product must belong to this enterprise and be linked to this factory",
+            )
+
+    async with session.begin():
+        result = await session.execute(
+            text(
+                """
+                UPDATE factory_capacity_record
+                SET product_id = :product_id,
+                    capacity_type = :capacity_type,
+                    quantity = :quantity,
+                    quantity_unit = :quantity_unit,
+                    period_type = :period_type,
+                    period_start = :period_start,
+                    period_end = :period_end,
+                    statistic_date = :statistic_date
+                WHERE id = :capacity_record_id
+                  AND factory_profile_id = :factory_id
+                RETURNING id::text AS capacity_record_id, product_id::text AS product_id,
+                          capacity_type, quantity, quantity_unit, period_type,
+                          period_start, period_end, statistic_date, created_at
+                """
+            ),
+            {
+                "capacity_record_id": capacity_record_id,
+                "factory_id": factory_id,
+                "product_id": payload.product_id,
+                "capacity_type": payload.capacity_type,
+                "quantity": payload.quantity,
+                "quantity_unit": payload.quantity_unit.strip(),
+                "period_type": payload.period_type,
+                "period_start": payload.period_start,
+                "period_end": payload.period_end,
+                "statistic_date": payload.statistic_date,
+            },
+        )
+        capacity = result.mappings().one_or_none()
+        if capacity is None:
+            raise HTTPException(status_code=404, detail="Capacity record not found")
+    return dict(capacity)
+
+
 @router.post("/{factory_id}/capacity", status_code=status.HTTP_201_CREATED)
 async def create_capacity(
     factory_id: UUID,
