@@ -67,7 +67,10 @@ export default function ProductsPage() {
   const [selectedProductEnterpriseId, setSelectedProductEnterpriseId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [createLoading, setCreateLoading] = useState(false);
-  const [factories, setFactories] = useState<FactoryOption[]>([]);
+  const [factoriesState, setFactoriesState] = useState<{ enterpriseId: string | null; items: FactoryOption[] }>({ enterpriseId: null, items: [] });
+  const factories = factoriesState.enterpriseId === selectedEnterpriseId ? factoriesState.items : [];
+  const [createContextEnterpriseId, setCreateContextEnterpriseId] = useState<string | null>(null);
+  const [editContextEnterpriseId, setEditContextEnterpriseId] = useState<string | null>(null);
   const [createName, setCreateName] = useState("");
   const [createCategory, setCreateCategory] = useState("");
   const [createMaterial, setCreateMaterial] = useState("");
@@ -102,19 +105,22 @@ export default function ProductsPage() {
 
   async function openCreateProduct() {
     if (!selectedEnterpriseId) return;
+    const enterpriseId = selectedEnterpriseId;
+    setCreateContextEnterpriseId(enterpriseId);
+    setFactoriesState({ enterpriseId, items: [] });
     setCreateOpen(true);
     try {
       const result = await apiFetch<{ items: FactoryOption[] }>(
-        `workbench/factories?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`,
+        `workbench/factories?enterprise_id=${encodeURIComponent(enterpriseId)}`,
       );
-      setFactories(result.items || []);
+      setFactoriesState((current) => current.enterpriseId === enterpriseId ? { enterpriseId, items: result.items || [] } : current);
     } catch (reason) {
       message.error(apiErrorMessage(reason));
     }
   }
 
   async function createProduct() {
-    if (!selectedEnterpriseId || !createName.trim() || !createFactoryId) {
+    if (!selectedEnterpriseId || createContextEnterpriseId !== selectedEnterpriseId || !createName.trim() || !createFactoryId) {
       message.warning("请填写产品名称并选择实际生产工厂");
       return;
     }
@@ -133,6 +139,7 @@ export default function ProductsPage() {
         }),
       });
       setCreateOpen(false);
+      setCreateContextEnterpriseId(null);
       setCreateName("");
       setCreateCategory("");
       setCreateMaterial("");
@@ -151,6 +158,7 @@ export default function ProductsPage() {
 
   function startEditBasics() {
     if (!detail) return;
+    setEditContextEnterpriseId(selectedEnterpriseId);
     setEditName(detail.product_name);
     setEditCategory(detail.categories[0]?.category_name || "");
     setEditMaterial(detail.material || "");
@@ -160,7 +168,7 @@ export default function ProductsPage() {
   }
 
   async function saveProductBasics() {
-    if (!selectedEnterpriseId || !detail || !editName.trim()) {
+    if (!selectedEnterpriseId || editContextEnterpriseId !== selectedEnterpriseId || !detail || !editName.trim()) {
       message.warning("产品名称不能为空");
       return;
     }
@@ -178,6 +186,7 @@ export default function ProductsPage() {
         }),
       });
       setEditOpen(false);
+      setEditContextEnterpriseId(null);
       await loadProducts(selectedEnterpriseId);
       await openProduct(detail.product_id);
       message.success("产品基本资料已更新");
@@ -326,7 +335,7 @@ export default function ProductsPage() {
           </Space>
         ) : null}
       </Drawer>
-      <Modal title="新建产品档案" open={createOpen} onCancel={() => setCreateOpen(false)} onOk={() => void createProduct()} confirmLoading={createLoading} okText="创建产品" width={620}>
+      <Modal title="新建产品档案" open={createOpen && createContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setCreateOpen(false); setCreateContextEnterpriseId(null); }} onOk={() => void createProduct()} confirmLoading={createLoading} okText="创建产品" width={620}>
         <div className="invite-field"><Typography.Text strong>产品名称</Typography.Text><Input value={createName} onChange={(event) => setCreateName(event.target.value)} maxLength={300} /></div>
         <div className="form-grid-two">
           <div className="invite-field"><Typography.Text strong>分类</Typography.Text><Input value={createCategory} onChange={(event) => setCreateCategory(event.target.value)} maxLength={160} /></div>
@@ -337,7 +346,7 @@ export default function ProductsPage() {
         <div className="invite-field"><Typography.Text strong>产品描述</Typography.Text><Input.TextArea rows={3} value={createDescription} onChange={(event) => setCreateDescription(event.target.value)} /></div>
         <Typography.Paragraph className="page-note">新产品必须关联当前企业已登记的实际生产工厂。型号、规格、MOQ 和价格阶梯可在后续配置阶段补充。</Typography.Paragraph>
       </Modal>
-      <Modal title="编辑产品基本资料" open={editOpen} onCancel={() => setEditOpen(false)} onOk={() => void saveProductBasics()} confirmLoading={editLoading} okText="保存">
+      <Modal title="编辑产品基本资料" open={editOpen && editContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setEditOpen(false); setEditContextEnterpriseId(null); }} onOk={() => void saveProductBasics()} confirmLoading={editLoading} okText="保存">
         <div className="invite-field"><Typography.Text strong>产品名称</Typography.Text><Input value={editName} onChange={(event) => setEditName(event.target.value)} maxLength={300} /></div>
         <div className="form-grid-two">
           <div className="invite-field"><Typography.Text strong>分类</Typography.Text><Input value={editCategory} onChange={(event) => setEditCategory(event.target.value)} maxLength={160} /></div>
