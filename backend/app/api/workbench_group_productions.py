@@ -1,5 +1,5 @@
 import json
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -615,7 +615,7 @@ async def create_participation(
         raise HTTPException(status_code=422, detail="The initiating enterprise cannot join its own group")
     if group["status"] != "open":
         raise HTTPException(status_code=409, detail="Group production is not accepting participants")
-    if group["cutoff_at"] is not None and group["cutoff_at"] <= datetime.now(timezone.utc):
+    if group["cutoff_at"] is not None and group["cutoff_at"] <= datetime.now(UTC):
         raise HTTPException(status_code=409, detail="Group production cutoff has passed")
     if payload.quantity_unit != group["quantity_unit"]:
         raise HTTPException(status_code=422, detail="quantity_unit must match the group production unit")
@@ -939,7 +939,6 @@ async def create_group_order(
             "visibility_scope": participant["visibility_scope"],
             "buyer_enterprise_id": str(participant["buyer_enterprise_id"]),
             "quantity": str(payload.order_quantity),
-            "quantity_unit": participant["quantity_unit"],
         }
         result = await session.execute(
             text(
