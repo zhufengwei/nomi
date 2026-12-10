@@ -5,7 +5,7 @@ import {
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useEffect, useState } from "react";
-import { apiErrorMessage, apiFetch, uploadToIntent } from "@/lib/api";
+import { ApiError, apiErrorMessage, apiFetch, uploadToIntent } from "@/lib/api";
 import { useAuth } from "@/components/auth-provider";
 
 interface ProductRow {
@@ -548,11 +548,17 @@ export default function ProductsPage() {
         setImageContextEnterpriseId(null);
         await openProduct(detail.product_id);
         message.success("产品图片已添加");
-      } catch {
-        setPendingImage(pending);
-        setImageModalOpen(false);
-        setImageContextEnterpriseId(null);
-        message.info("图片已上传，当前扫描状态可能尚未 clean；扫描通过后可在详情中重试绑定。");
+      } catch (reason) {
+        if (reason instanceof ApiError && reason.status === 409
+          && typeof reason.detail === "string"
+          && reason.detail.includes("clean scan")) {
+          setPendingImage(pending);
+          setImageModalOpen(false);
+          setImageContextEnterpriseId(null);
+          message.info("图片已上传，但尚未满足安全扫描绑定条件。请检查企业文件中心的扫描状态，满足条件后可重试绑定。");
+        } else {
+          message.error(apiErrorMessage(reason));
+        }
       }
     } catch (reason) {
       message.error(apiErrorMessage(reason));
