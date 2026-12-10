@@ -113,3 +113,8 @@ a { color: inherit; text-decoration: none; }
   .platform-page { padding: 18px 14px 32px; }
   .platform-header { flex-direction: column; }
 }
+
+.partner-detail-content { display: flex; flex-direction: column; gap: 18px; }
+.partner-detail-content section { padding-top: 2px; }
+.partner-detail-content .ant-typography { margin-bottom: 10px; }
+.tag-line { display: flex; flex-wrap: wrap; gap: 6px; }
