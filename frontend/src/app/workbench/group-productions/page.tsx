@@ -233,6 +233,16 @@ export default function GroupProductionsPage() {
     setCreateContextEnterpriseId(enterpriseId);
     setProductsState({ enterpriseId, items: [] });
     setSelectedProductId(undefined);
+    setFactoryId(undefined);
+    setModelId(undefined);
+    setVariantId(undefined);
+    setGroupTitle("");
+    setTargetQuantity(null);
+    setMinimumQuantity(null);
+    setQuantityUnit("pieces");
+    setCutoffAt(null);
+    setDeliveryDate(null);
+    setNotes("");
     setProductDetailState({ productId: null, detail: null });
     setCreateOpen(true);
     setProductLoading(true);
