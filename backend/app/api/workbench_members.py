@@ -374,11 +374,11 @@ async def update_enterprise_member(
                 SET membership_role = :membership_role,
                     membership_status = :membership_status,
                     joined_at = CASE
-                        WHEN :membership_status = 'active' THEN COALESCE(joined_at, now())
+                        WHEN CAST(:membership_status AS varchar) = 'active' THEN COALESCE(joined_at, now())
                         ELSE joined_at
                     END,
                     ended_at = CASE
-                        WHEN :membership_status = 'active' THEN NULL
+                        WHEN CAST(:membership_status AS varchar) = 'active' THEN NULL
                         ELSE now()
                     END
                 WHERE id = :membership_id
