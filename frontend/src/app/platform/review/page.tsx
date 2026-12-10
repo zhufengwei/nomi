@@ -88,8 +88,14 @@ export default function PlatformReviewPage() {
   }, []);
 
   useEffect(() => {
-    if (!authLoading && account) void loadQueue();
-  }, [authLoading, account, loadQueue]);
+    if (authLoading || !account) return;
+    let active = true;
+    apiFetch<{ items: QueueItem[] }>("platform/supplier-applications?limit=100&offset=0")
+      .then((result) => { if (active) setItems(result.items || []); })
+      .catch((reason: unknown) => { if (active) { setError(apiErrorMessage(reason)); setItems([]); } })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [authLoading, account]);
 
   async function openDetail(applicationId: string) {
     setSelectedId(applicationId);
