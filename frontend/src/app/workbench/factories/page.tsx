@@ -41,6 +41,7 @@ interface FactoryRow {
 }
 interface EquipmentRow {
   equipment_id: string;
+  facility_id?: string | null;
   equipment_category: string;
   equipment_name: string;
   brand?: string | null;
@@ -52,6 +53,7 @@ interface EquipmentRow {
 }
 interface CapacityRow {
   capacity_record_id: string;
+  product_id?: string | null;
   product_name?: string | null;
   capacity_type: string;
   quantity: string | number;
@@ -88,6 +90,7 @@ export default function FactoriesPage() {
     address_line: "", postal_code: "", production_status: "unknown", facility_relation_type: "production_site",
   });
   const [equipmentOpen, setEquipmentOpen] = useState(false);
+  const [editingEquipmentId, setEditingEquipmentId] = useState<string | null>(null);
   const [equipmentContextEnterpriseId, setEquipmentContextEnterpriseId] = useState<string | null>(null);
   const [equipmentBusy, setEquipmentBusy] = useState(false);
   const [equipmentDraft, setEquipmentDraft] = useState<EquipmentDraft>({
@@ -95,6 +98,7 @@ export default function FactoriesPage() {
     equipment_source: "unknown", equipment_status: "unknown", notes: "",
   });
   const [capacityOpen, setCapacityOpen] = useState(false);
+  const [editingCapacityId, setEditingCapacityId] = useState<string | null>(null);
   const [capacityContextEnterpriseId, setCapacityContextEnterpriseId] = useState<string | null>(null);
   const [capacityContextFactoryId, setCapacityContextFactoryId] = useState<string | null>(null);
   const [capacityBusy, setCapacityBusy] = useState(false);
@@ -169,6 +173,7 @@ export default function FactoriesPage() {
   }
 
   function openEquipmentCreate() {
+    setEditingEquipmentId(null);
     setEquipmentDraft({
       equipment_category: "", equipment_name: "", brand: "", model: "", quantity: "1",
       equipment_source: "unknown", equipment_status: "unknown", facility_id: undefined, notes: "",
@@ -177,7 +182,25 @@ export default function FactoriesPage() {
     setEquipmentOpen(true);
   }
 
-  async function createEquipment() {
+  function openEquipmentEdit(row: EquipmentRow) {
+    if (!selectedEnterpriseId || !selectedFactory || selectedFactory.enterpriseId !== selectedEnterpriseId) return;
+    setEditingEquipmentId(row.equipment_id);
+    setEquipmentDraft({
+      equipment_category: row.equipment_category,
+      equipment_name: row.equipment_name,
+      brand: row.brand || "",
+      model: row.model || "",
+      quantity: String(row.quantity),
+      equipment_source: row.equipment_source,
+      equipment_status: row.equipment_status,
+      facility_id: row.facility_id || undefined,
+      notes: row.notes || "",
+    });
+    setEquipmentContextEnterpriseId(selectedEnterpriseId);
+    setEquipmentOpen(true);
+  }
+
+  async function saveEquipment() {
     if (!selectedEnterpriseId || equipmentContextEnterpriseId !== selectedEnterpriseId || !selectedFactory || selectedFactory.enterpriseId !== selectedEnterpriseId
       || !equipmentDraft.equipment_category.trim() || !equipmentDraft.equipment_name.trim()
       || !equipmentDraft.quantity.trim() || Number(equipmentDraft.quantity) <= 0) {
@@ -186,8 +209,8 @@ export default function FactoriesPage() {
     }
     setEquipmentBusy(true);
     try {
-      await apiFetch(`workbench/factories/${selectedFactory.factoryId}/equipment`, {
-        method: "POST",
+      await apiFetch(`workbench/factories/${selectedFactory.factoryId}/equipment${editingEquipmentId ? `/${editingEquipmentId}` : ""}`, {
+        method: editingEquipmentId ? "PUT" : "POST",
         body: JSON.stringify({
           enterprise_id: selectedEnterpriseId,
           ...equipmentDraft,
@@ -204,7 +227,8 @@ export default function FactoriesPage() {
       setEquipmentContextEnterpriseId(null);
       await openFactory(selectedFactory.factoryId);
       await loadFactories(selectedEnterpriseId);
-      message.success("设备登记已保存");
+      setEditingEquipmentId(null);
+      message.success(editingEquipmentId ? "设备资料已更新" : "设备登记已保存");
     } catch (reason) {
       message.error(apiErrorMessage(reason));
     } finally {
@@ -212,8 +236,14 @@ export default function FactoriesPage() {
     }
   }
 
+  async function loadCapacityProducts(enterpriseId: string, factoryId: string) {
+    const result = await apiFetch<{ items: ProductOption[] }>(`workbench/products?enterprise_id=${encodeURIComponent(enterpriseId)}`);
+    setCapacityProducts((result.items || []).filter((item) => item.factories?.some((factory) => factory.factory_id === factoryId)));
+  }
+
   async function openCapacityCreate() {
     if (!selectedEnterpriseId || !selectedFactory || selectedFactory.enterpriseId !== selectedEnterpriseId) return;
+    setEditingCapacityId(null);
     setCapacityDraft({
       capacity_type: "normal", quantity: "", quantity_unit: "件", period_type: "month",
       period_start: "", period_end: "", statistic_date: new Date().toISOString().slice(0, 10),
@@ -223,14 +253,37 @@ export default function FactoriesPage() {
     setCapacityProducts([]);
     setCapacityOpen(true);
     try {
-      const result = await apiFetch<{ items: ProductOption[] }>(`workbench/products?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`);
-      setCapacityProducts((result.items || []).filter((item) => item.factories?.some((factory) => factory.factory_id === selectedFactory.factoryId)));
+      await loadCapacityProducts(selectedEnterpriseId, selectedFactory.factoryId);
     } catch (reason) {
       message.error(apiErrorMessage(reason));
     }
   }
 
-  async function createCapacity() {
+  async function openCapacityEdit(row: CapacityRow) {
+    if (!selectedEnterpriseId || !selectedFactory || selectedFactory.enterpriseId !== selectedEnterpriseId) return;
+    setEditingCapacityId(row.capacity_record_id);
+    setCapacityDraft({
+      product_id: row.product_id || undefined,
+      capacity_type: row.capacity_type,
+      quantity: String(row.quantity),
+      quantity_unit: row.quantity_unit,
+      period_type: row.period_type,
+      period_start: row.period_start?.slice(0, 10) || "",
+      period_end: row.period_end?.slice(0, 10) || "",
+      statistic_date: row.statistic_date?.slice(0, 10) || "",
+    });
+    setCapacityContextEnterpriseId(selectedEnterpriseId);
+    setCapacityContextFactoryId(selectedFactory.factoryId);
+    setCapacityProducts([]);
+    setCapacityOpen(true);
+    try {
+      await loadCapacityProducts(selectedEnterpriseId, selectedFactory.factoryId);
+    } catch (reason) {
+      message.error(apiErrorMessage(reason));
+    }
+  }
+
+  async function saveCapacity() {
     if (!selectedEnterpriseId || capacityContextEnterpriseId !== selectedEnterpriseId || capacityContextFactoryId !== selectedFactory?.factoryId || !selectedFactory || selectedFactory.enterpriseId !== selectedEnterpriseId
       || !capacityDraft.quantity.trim() || Number(capacityDraft.quantity) < 0 || !capacityDraft.quantity_unit.trim()
       || !capacityDraft.statistic_date) {
@@ -243,8 +296,8 @@ export default function FactoriesPage() {
     }
     setCapacityBusy(true);
     try {
-      await apiFetch(`workbench/factories/${selectedFactory.factoryId}/capacity`, {
-        method: "POST",
+      await apiFetch(`workbench/factories/${selectedFactory.factoryId}/capacity${editingCapacityId ? `/${editingCapacityId}` : ""}`, {
+        method: editingCapacityId ? "PUT" : "POST",
         body: JSON.stringify({
           enterprise_id: selectedEnterpriseId,
           product_id: capacityDraft.product_id || null,
@@ -262,7 +315,8 @@ export default function FactoriesPage() {
       setCapacityContextFactoryId(null);
       await openFactory(selectedFactory.factoryId);
       await loadFactories(selectedEnterpriseId);
-      message.success("产能记录已保存");
+      setEditingCapacityId(null);
+      message.success(editingCapacityId ? "产能记录已更新" : "产能记录已保存");
     } catch (reason) {
       message.error(apiErrorMessage(reason));
     } finally {
@@ -317,6 +371,7 @@ export default function FactoriesPage() {
     { title: "品牌/型号", key: "model", render: (_, row) => [row.brand, row.model].filter(Boolean).join(" / ") || "—" },
     { title: "数量", dataIndex: "quantity", key: "quantity" },
     { title: "使用状态", dataIndex: "equipment_status", key: "equipment_status" },
+    { title: "操作", key: "action", render: (_, row) => canWrite ? <Button type="link" onClick={() => openEquipmentEdit(row)}>编辑</Button> : "—" },
   ];
 
   const capacityColumns: ColumnsType<CapacityRow> = [
@@ -325,6 +380,7 @@ export default function FactoriesPage() {
     { title: "数量", key: "quantity", render: (_, row) => `${row.quantity} ${row.quantity_unit}` },
     { title: "周期", dataIndex: "period_type", key: "period_type" },
     { title: "统计日期", dataIndex: "statistic_date", key: "statistic_date" },
+    { title: "操作", key: "action", render: (_, row) => canWrite ? <Button type="link" onClick={() => void openCapacityEdit(row)}>编辑</Button> : "—" },
   ];
 
   return (
@@ -396,7 +452,7 @@ export default function FactoriesPage() {
           <div className="invite-field"><Typography.Text strong>地点关系</Typography.Text><Select style={{ width: "100%" }} value={factoryDraft.facility_relation_type} onChange={(value) => updateFactoryDraft({ facility_relation_type: value })} options={[{ value: "production_site", label: "生产场所" }, { value: "branch", label: "分支机构" }, { value: "workshop", label: "车间" }, { value: "shared_site", label: "共享场地" }, { value: "other", label: "其他" }]} /></div>
         </div>
       </Modal>
-      <Modal title="新增设备登记" open={equipmentOpen && equipmentContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setEquipmentOpen(false); setEquipmentContextEnterpriseId(null); }} onOk={() => void createEquipment()} confirmLoading={equipmentBusy} okText="保存设备">
+      <Modal title={editingEquipmentId ? "编辑设备登记" : "新增设备登记"} open={equipmentOpen && equipmentContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setEquipmentOpen(false); setEquipmentContextEnterpriseId(null); }} onOk={() => void saveEquipment()} confirmLoading={equipmentBusy} okText="保存设备">
         <div className="form-grid-two">
           <div className="invite-field"><Typography.Text strong>设备类别</Typography.Text><Input value={equipmentDraft.equipment_category} onChange={(event) => setEquipmentDraft((v) => ({ ...v, equipment_category: event.target.value }))} maxLength={120} /></div>
           <div className="invite-field"><Typography.Text strong>设备名称</Typography.Text><Input value={equipmentDraft.equipment_name} onChange={(event) => setEquipmentDraft((v) => ({ ...v, equipment_name: event.target.value }))} maxLength={200} /></div>
@@ -410,7 +466,7 @@ export default function FactoriesPage() {
         <div className="invite-field"><Typography.Text strong>备注</Typography.Text><Input.TextArea rows={2} value={equipmentDraft.notes} onChange={(event) => setEquipmentDraft((v) => ({ ...v, notes: event.target.value }))} /></div>
         <Typography.Paragraph className="page-note">仅登记设备资料，不采集购买年份，也不会据此自动推算产能。</Typography.Paragraph>
       </Modal>
-      <Modal title="新增产能记录" open={capacityOpen && capacityContextEnterpriseId === selectedEnterpriseId && capacityContextFactoryId === selectedFactory?.factoryId} onCancel={() => { setCapacityOpen(false); setCapacityContextEnterpriseId(null); setCapacityContextFactoryId(null); }} onOk={() => void createCapacity()} confirmLoading={capacityBusy} okText="保存记录">
+      <Modal title={editingCapacityId ? "编辑产能记录" : "新增产能记录"} open={capacityOpen && capacityContextEnterpriseId === selectedEnterpriseId && capacityContextFactoryId === selectedFactory?.factoryId} onCancel={() => { setCapacityOpen(false); setCapacityContextEnterpriseId(null); setCapacityContextFactoryId(null); }} onOk={() => void saveCapacity()} confirmLoading={capacityBusy} okText="保存记录">
         <div className="form-grid-two">
           <div className="invite-field"><Typography.Text strong>关联产品（可选）</Typography.Text><Select allowClear style={{ width: "100%" }} value={capacityDraft.product_id} onChange={(value) => setCapacityDraft((v) => ({ ...v, product_id: value }))} options={capacityProducts.map((item) => ({ value: item.product_id, label: item.product_name }))} /></div>
           <div className="invite-field"><Typography.Text strong>记录类型</Typography.Text><Select style={{ width: "100%" }} value={capacityDraft.capacity_type} onChange={(value) => setCapacityDraft((v) => ({ ...v, capacity_type: value }))} options={[{ value: "normal", label: "常规产能" }, { value: "actual_output", label: "实际产量" }]} /></div>
