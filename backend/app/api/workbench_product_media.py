@@ -281,8 +281,8 @@ async def bind_product_image(
             for_update=True,
         )
         duplicate = await session.execute(
-            text("SELECT 1 FROM product_image WHERE storage_key = :storage_key"),
-            {"storage_key": asset["storage_key"]},
+            text("SELECT 1 FROM product_image WHERE file_asset_id = :file_asset_id"),
+            {"file_asset_id": payload.file_asset_id},
         )
         if duplicate.scalar_one_or_none() is not None:
             raise HTTPException(status_code=409, detail="This image asset is already attached to a product")
@@ -295,11 +295,15 @@ async def bind_product_image(
             text(
                 """
                 INSERT INTO product_image
-                    (product_id, model_id, variant_id, storage_key, original_filename,
-                     mime_type, size_bytes, checksum_sha256, caption, sort_order, is_primary)
+                    (product_id, enterprise_id, model_id, variant_id,
+                     file_asset_id, file_asset_version_id, storage_key,
+                     original_filename, mime_type, size_bytes, checksum_sha256,
+                     caption, sort_order, is_primary)
                 VALUES
-                    (:product_id, :model_id, :variant_id, :storage_key, :filename,
-                     :mime_type, :size_bytes, :sha256, :caption, :sort_order, :is_primary)
+                    (:product_id, :enterprise_id, :model_id, :variant_id,
+                     :file_asset_id, :file_asset_version_id, :storage_key,
+                     :filename, :mime_type, :size_bytes, :sha256,
+                     :caption, :sort_order, :is_primary)
                 RETURNING id::text AS image_id, product_id::text AS product_id,
                           model_id::text AS model_id, variant_id::text AS variant_id,
                           original_filename, mime_type, size_bytes, checksum_sha256,
@@ -308,8 +312,11 @@ async def bind_product_image(
             ),
             {
                 "product_id": product_id,
+                "enterprise_id": payload.enterprise_id,
                 "model_id": payload.model_id,
                 "variant_id": payload.variant_id,
+                "file_asset_id": payload.file_asset_id,
+                "file_asset_version_id": payload.file_asset_version_id,
                 "storage_key": asset["storage_key"],
                 "filename": asset["original_name"],
                 "mime_type": asset["detected_mime_type"],
@@ -367,9 +374,12 @@ async def list_product_images(
                    pi.sort_order, pi.is_primary, pi.created_at,
                    fa.id::text AS file_asset_id, fav.id::text AS file_asset_version_id
             FROM product_image pi
-            JOIN file_asset_version fav ON fav.storage_key = pi.storage_key
-            JOIN file_asset fa ON fa.id = fav.file_asset_id
+            JOIN file_asset_version fav
+              ON fav.id = pi.file_asset_version_id
+             AND fav.file_asset_id = pi.file_asset_id
+            JOIN file_asset fa ON fa.id = pi.file_asset_id
             WHERE pi.product_id = :product_id
+              AND pi.enterprise_id = :enterprise_id
               AND fa.ownership_scope = 'enterprise_owned'
               AND fa.archived_at IS NULL
               AND (:is_manager OR fa.visibility <> 'restricted')
@@ -455,11 +465,17 @@ async def delete_product_image(
             text(
                 """
                 DELETE FROM product_image
-                WHERE id = :image_id AND product_id = :product_id
-                RETURNING storage_key
+                WHERE id = :image_id
+                  AND product_id = :product_id
+                  AND enterprise_id = :enterprise_id
+                RETURNING file_asset_id
                 """
             ),
-            {"image_id": image_id, "product_id": product_id},
+            {
+                "image_id": image_id,
+                "product_id": product_id,
+                "enterprise_id": enterprise_id,
+            },
         )
         row = result.mappings().one_or_none()
         if row is None:
@@ -470,12 +486,13 @@ async def delete_product_image(
                 DELETE FROM file_asset_relation
                 WHERE product_id = :product_id
                   AND relation_type = 'product_image'
-                  AND file_asset_id = (
-                      SELECT file_asset_id FROM file_asset_version WHERE storage_key = :storage_key
-                  )
+                  AND file_asset_id = :file_asset_id
                 """
             ),
-            {"product_id": product_id, "storage_key": row["storage_key"]},
+            {
+                "product_id": product_id,
+                "file_asset_id": row["file_asset_id"],
+            },
         )
         return {"image_id": str(image_id), "unbound": True}
 
@@ -492,12 +509,15 @@ async def download_product_image(
     result = await session.execute(
         text(
             """
-            SELECT pi.storage_key, pi.original_filename, pi.mime_type, fa.visibility
+            SELECT fav.storage_key, pi.original_filename, pi.mime_type, fa.visibility
             FROM product_image pi
             JOIN product p ON p.id = pi.product_id AND p.enterprise_id = :enterprise_id
-            JOIN file_asset_version fav ON fav.storage_key = pi.storage_key
-            JOIN file_asset fa ON fa.id = fav.file_asset_id
+            JOIN file_asset_version fav
+              ON fav.id = pi.file_asset_version_id
+             AND fav.file_asset_id = pi.file_asset_id
+            JOIN file_asset fa ON fa.id = pi.file_asset_id
             WHERE pi.id = :image_id AND pi.product_id = :product_id
+              AND pi.enterprise_id = :enterprise_id
               AND fa.ownership_scope = 'enterprise_owned'
               AND fa.archived_at IS NULL
               AND EXISTS (

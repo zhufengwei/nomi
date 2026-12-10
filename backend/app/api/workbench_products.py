@@ -632,15 +632,37 @@ async def get_product(
     images = await session.execute(
         text(
             """
-            SELECT id::text AS image_id, model_id::text AS model_id,
-                   variant_id::text AS variant_id, original_filename, mime_type,
-                   size_bytes, checksum_sha256, caption, sort_order, is_primary
-            FROM product_image
-            WHERE product_id = :product_id
-            ORDER BY sort_order, created_at
+            SELECT pi.id::text AS image_id, pi.model_id::text AS model_id,
+                   pi.variant_id::text AS variant_id,
+                   pi.file_asset_id::text AS file_asset_id,
+                   pi.file_asset_version_id::text AS file_asset_version_id,
+                   pi.original_filename, pi.mime_type,
+                   pi.size_bytes, pi.checksum_sha256, pi.caption,
+                   pi.sort_order, pi.is_primary
+            FROM product_image pi
+            JOIN file_asset fa ON fa.id = pi.file_asset_id
+            JOIN file_asset_version fav
+              ON fav.id = pi.file_asset_version_id
+             AND fav.file_asset_id = pi.file_asset_id
+            WHERE pi.product_id = :product_id
+              AND pi.enterprise_id = :enterprise_id
+              AND fa.ownership_scope = 'enterprise_owned'
+              AND fa.archived_at IS NULL
+              AND EXISTS (
+                  SELECT 1
+                  FROM supplier_application_attachment a
+                  JOIN supplier_application sa ON sa.id = a.application_id
+                  WHERE a.file_asset_id = fa.id
+                    AND a.file_asset_version_id = fav.id
+                    AND sa.enterprise_id = :enterprise_id
+                    AND a.attachment_status = 'available'
+                    AND a.scan_status = 'clean'
+                    AND a.deleted_at IS NULL
+              )
+            ORDER BY pi.sort_order, pi.created_at
             """
         ),
-        {"product_id": product_id},
+        {"product_id": product_id, "enterprise_id": enterprise_id},
     )
     data["images"] = [dict(row) for row in images.mappings().all()]
     return data

@@ -2,6 +2,7 @@
 
 - 代码：`backend/app/api/workbench_product_media.py`
 - 复用：`file_asset`、`file_asset_version`、`file_asset_relation`、`supplier_application_attachment`、`product_image`
+- 身份约束：`backend/alembic/versions/0021_product_image_asset.py`；预检 `backend/scripts/audit_product_image_assets.sql`
 - 状态：初版实现；PostgreSQL 16 CI 与媒体集成测试待验收
 - 安全原则：只有同企业、已完成扫描且状态为 clean/available 的图片文件才能绑定和提供内容；不公开永久对象存储地址。
 
@@ -11,7 +12,7 @@
 1. 产品图片上传意图必须引用同一企业的 supplier_application。
 2. 产品 API 复用供应商申请附件上传意图和私有存储上传接口，固定 step_code=products，并限制 image/jpeg、image/png。
 3. 上传后由既有附件扫描链路处理；扫描完成前不可绑定为产品图片。
-4. 扫描 clean 且 attachment_status=available 后，产品 API 将 file_asset_version.storage_key 绑定到 product_image，并新增 file_asset_relation(relation_type='product_image')。
+4. 扫描 clean 且 attachment_status=available 后，产品 API 将 enterprise_id、file_asset_id、file_asset_version_id 及展示元数据持久化到 product_image，并新增 file_asset_relation(relation_type='product_image')。
 5. 文件仍由 file_asset/file_asset_version 管理；删除产品图片只解除业务绑定，不删除文件资产或申请原始附件。
 
 **限制**：产品必须关联一个企业自己的可编辑供应商申请，才能通过此上传流程取得图片文件。未来统一文件中心上线后，应将上传意图从申请上下文解耦。
@@ -53,9 +54,19 @@
 - 已通过 Alembic 0014 扩展 file_asset ownership_scope check；原有其他 scope 保持不变。
 - 这项修正让申请附件的数据库约束与上传代码一致，产品图片只接受 enterprise_owned 资产。
 
-## 6. 已知限制
+## 6. 数据库身份约束（0021）
+
+- `product_image` 新增 `enterprise_id`、`file_asset_id`、`file_asset_version_id`，三者 NOT NULL。
+- 复合外键 `(product_id, enterprise_id)` → `product(id, enterprise_id)`：图片不能挂到其他企业的产品。
+- 复合外键 `(file_asset_version_id, file_asset_id)` → `file_asset_version(id, file_asset_id)`：版本必须属于同一文件资产。
+- 触发器 `nomi_validate_product_image_asset()` 在 INSERT/UPDATE 时要求：资产为 enterprise_owned 且未归档、附件与图片同一企业、`attachment_status='available'`、`scan_status='clean'`、未删除、检测 MIME 为 JPEG/PNG。
+- 历史数据由 0021 按 storage_key 回填；无法唯一匹配或不属于 clean 企业附件时迁移失败，不静默改写。预检脚本列出 blocker。
+- 重复绑定检查改为按 `file_asset_id`，不再依赖 storage_key 文本。
+
+## 7. 已知限制
 
 - 当前产品图片上传依赖企业供应商申请；尚未实现脱离申请的通用企业上传意图。
+- 产品图片仍是企业登录后才能读取的私有内容；本次未引入公共/未认证渲染或 CDN 派生产物，公开产品图需另设媒体发布策略。
 - 不提供 GIF、SVG、WebP 或视频；一期只允许 JPEG/PNG。
 - 生产对象存储仍未配置；当前使用私有本地存储抽象，生产部署前需配置受控对象存储。
 - scanner provider 的生产凭据与回调部署仍需单独完成；未扫描文件不可绑定。
