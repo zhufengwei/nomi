@@ -510,7 +510,7 @@ export default function GroupProductionsPage() {
       <Modal title="记录生产进度" open={progressOpen} onCancel={() => setProgressOpen(false)} onOk={() => void submitProgress()} confirmLoading={busy} okText="保存进度">
         <div className="invite-field">
           <Typography.Text strong>进度阶段</Typography.Text>
-          <Select block value={progressCode} options={progressOptions} onChange={setProgressCode} />
+          <Select style={{ width: "100%" }} value={progressCode} options={progressOptions} onChange={setProgressCode} />
         </div>
         <div className="invite-field">
           <Typography.Text strong>已完成数量（可选）</Typography.Text>
