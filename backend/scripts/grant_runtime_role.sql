@@ -1,12 +1,227 @@
 -- Grant the minimum runtime privileges after schema creation.
 --
--- Run as the database owner or migration role:
+-- Run as the database owner or migration role, after migrations:
 --   psql -v ON_ERROR_STOP=1 -d "$POSTGRES_DB" -f backend/scripts/grant_runtime_role.sql
 --
 -- The runtime role satisfies every NOMI requirement:
 --   NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
 -- and is never the owner of a schema, table, sequence or function.
+--
+-- Strategy (CLAUDE-PR6-RUNTIME-ACL-HARDENING-001):
+--   * SELECT on every current table; reads are not the privilege boundary.
+--   * INSERT/UPDATE/DELETE only on non-protected business tables, granted per
+--     object in a loop. TRUNCATE is never granted.
+--   * Protected tables get explicit minimum grants:
+--       file_asset                       SELECT + UPDATE(visibility)
+--       file_asset_version               SELECT
+--       supplier_attachment_scan_job     SELECT; legacy INSERT/UPDATE only
+--                                        before the upload-lifecycle schema
+--       platform_audit_event             SELECT + INSERT (append-only)
+--       file_asset_version_scan_state    SELECT
+--       enterprise_upload_session        SELECT + INSERT + UPDATE(revoked_at)
+--       scan_job_dispatch_proof          none
+--       maintenance_authorization        none
+--       maintenance_exception_approval   none
+--   * Sequences: USAGE, SELECT.
+--
+-- Re-running this script is safe: it revokes the protected surface first and
+-- never restores protected DML. Once the upload-lifecycle schema exists
+-- (file_asset_version_scan_state or enterprise_upload_session), runtime job
+-- INSERT/UPDATE is no longer granted; job creation/claim/verdict go through the
+-- controlled SECURITY DEFINER functions instead.
 
 GRANT USAGE ON SCHEMA public TO nomi_runtime;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO nomi_runtime;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO nomi_runtime;
+REVOKE TRUNCATE ON ALL TABLES IN SCHEMA public FROM nomi_runtime;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO nomi_runtime;
+
+-- Remove every legacy grant on the protected surface before re-granting.
+DO $$
+DECLARE
+    protected_table text;
+BEGIN
+    FOREACH protected_table IN ARRAY ARRAY[
+        'file_asset',
+        'file_asset_version',
+        'supplier_attachment_scan_job',
+        'platform_audit_event',
+        'file_asset_version_scan_state',
+        'enterprise_upload_session',
+        'scan_job_dispatch_proof',
+        'maintenance_authorization',
+        'maintenance_exception_approval'
+    ]
+    LOOP
+        IF to_regclass('public.' || protected_table) IS NOT NULL THEN
+            EXECUTE format(
+                'REVOKE ALL ON TABLE public.%I FROM nomi_runtime',
+                protected_table);
+        END IF;
+    END LOOP;
+END;
+$$;
+
+-- Per-object business DML. Protected tables are excluded by name.
+DO $$
+DECLARE
+    business_table record;
+BEGIN
+    FOR business_table IN
+        SELECT tablename
+        FROM pg_tables
+        WHERE schemaname = 'public'
+          AND tablename <> ALL (ARRAY[
+              'file_asset',
+              'file_asset_version',
+              'supplier_attachment_scan_job',
+              'platform_audit_event',
+              'file_asset_version_scan_state',
+              'enterprise_upload_session',
+              'scan_job_dispatch_proof',
+              'maintenance_authorization',
+              'maintenance_exception_approval'
+          ])
+    LOOP
+        EXECUTE format(
+            'GRANT INSERT, UPDATE, DELETE ON TABLE public.%I TO nomi_runtime',
+            business_table.tablename);
+    END LOOP;
+END;
+$$;
+
+-- Explicit minimum grants for protected tables that exist in this schema.
+DO $$
+BEGIN
+    IF to_regclass('public.file_asset') IS NOT NULL THEN
+        EXECUTE 'GRANT SELECT ON TABLE public.file_asset TO nomi_runtime';
+        EXECUTE 'GRANT UPDATE (visibility) ON TABLE public.file_asset TO nomi_runtime';
+    END IF;
+
+    IF to_regclass('public.file_asset_version') IS NOT NULL THEN
+        EXECUTE 'GRANT SELECT ON TABLE public.file_asset_version TO nomi_runtime';
+    END IF;
+
+    IF to_regclass('public.platform_audit_event') IS NOT NULL THEN
+        EXECUTE 'GRANT SELECT, INSERT ON TABLE public.platform_audit_event TO nomi_runtime';
+    END IF;
+
+    IF to_regclass('public.supplier_attachment_scan_job') IS NOT NULL THEN
+        EXECUTE 'GRANT SELECT ON TABLE public.supplier_attachment_scan_job TO nomi_runtime';
+
+        -- Legacy compatibility window: before the PR #8 upload-lifecycle
+        -- schema, the current API still enqueues/claims/callbacks by writing
+        -- the job row directly. DELETE and TRUNCATE remain denied.
+        IF to_regclass('public.file_asset_version_scan_state') IS NULL
+           AND to_regclass('public.enterprise_upload_session') IS NULL
+        THEN
+            EXECUTE 'GRANT INSERT, UPDATE ON TABLE public.supplier_attachment_scan_job TO nomi_runtime';
+        END IF;
+    END IF;
+
+    IF to_regclass('public.file_asset_version_scan_state') IS NOT NULL THEN
+        EXECUTE 'GRANT SELECT ON TABLE public.file_asset_version_scan_state TO nomi_runtime';
+    END IF;
+
+    IF to_regclass('public.enterprise_upload_session') IS NOT NULL THEN
+        EXECUTE 'GRANT SELECT, INSERT ON TABLE public.enterprise_upload_session TO nomi_runtime';
+        EXECUTE 'GRANT UPDATE (revoked_at) ON TABLE public.enterprise_upload_session TO nomi_runtime';
+    END IF;
+END;
+$$;
+
+-- Fail the script if the protected surface was re-opened. In the legacy window
+-- the job INSERT/UPDATE grants are expected; everything else is not.
+DO $$
+DECLARE
+    hardened boolean := to_regclass('public.file_asset_version_scan_state') IS NOT NULL
+                         OR to_regclass('public.enterprise_upload_session') IS NOT NULL;
+    bad_column text;
+BEGIN
+    IF to_regclass('public.file_asset') IS NOT NULL THEN
+        IF has_table_privilege('nomi_runtime', 'file_asset', 'INSERT')
+           OR has_table_privilege('nomi_runtime', 'file_asset', 'DELETE')
+           OR has_table_privilege('nomi_runtime', 'file_asset', 'TRUNCATE')
+        THEN
+            RAISE EXCEPTION 'runtime has protected file_asset DML';
+        END IF;
+        SELECT c.column_name INTO bad_column
+        FROM information_schema.columns c
+        WHERE c.table_schema = 'public'
+          AND c.table_name = 'file_asset'
+          AND c.column_name <> 'visibility'
+          AND has_column_privilege('nomi_runtime', 'file_asset', c.column_name, 'UPDATE')
+        LIMIT 1;
+        IF bad_column IS NOT NULL THEN
+            RAISE EXCEPTION 'runtime can UPDATE file_asset.%', bad_column;
+        END IF;
+        IF NOT has_column_privilege('nomi_runtime', 'file_asset', 'visibility', 'UPDATE') THEN
+            RAISE EXCEPTION 'runtime lost file_asset visibility UPDATE';
+        END IF;
+    END IF;
+
+    IF to_regclass('public.file_asset_version') IS NOT NULL
+       AND (has_table_privilege('nomi_runtime', 'file_asset_version', 'INSERT')
+            OR has_table_privilege('nomi_runtime', 'file_asset_version', 'UPDATE')
+            OR has_table_privilege('nomi_runtime', 'file_asset_version', 'DELETE')
+            OR has_table_privilege('nomi_runtime', 'file_asset_version', 'TRUNCATE'))
+    THEN
+        RAISE EXCEPTION 'runtime has file_asset_version DML';
+    END IF;
+
+    IF to_regclass('public.platform_audit_event') IS NOT NULL
+       AND (has_table_privilege('nomi_runtime', 'platform_audit_event', 'UPDATE')
+            OR has_table_privilege('nomi_runtime', 'platform_audit_event', 'DELETE')
+            OR has_table_privilege('nomi_runtime', 'platform_audit_event', 'TRUNCATE'))
+    THEN
+        RAISE EXCEPTION 'runtime can mutate the audit table';
+    END IF;
+
+    IF to_regclass('public.supplier_attachment_scan_job') IS NOT NULL
+       AND (has_table_privilege('nomi_runtime', 'supplier_attachment_scan_job', 'DELETE')
+            OR has_table_privilege('nomi_runtime', 'supplier_attachment_scan_job', 'TRUNCATE'))
+    THEN
+        RAISE EXCEPTION 'runtime can delete or truncate scan jobs';
+    END IF;
+
+    IF hardened
+       AND to_regclass('public.supplier_attachment_scan_job') IS NOT NULL
+       AND (has_table_privilege('nomi_runtime', 'supplier_attachment_scan_job', 'INSERT')
+            OR has_table_privilege('nomi_runtime', 'supplier_attachment_scan_job', 'UPDATE'))
+    THEN
+        RAISE EXCEPTION 'hardened schema still grants runtime scan-job DML';
+    END IF;
+
+    IF to_regclass('public.file_asset_version_scan_state') IS NOT NULL
+       AND NOT has_table_privilege('nomi_runtime', 'file_asset_version_scan_state', 'SELECT')
+    THEN
+        RAISE EXCEPTION 'runtime cannot read canonical scan state';
+    END IF;
+
+    IF to_regclass('public.scan_job_dispatch_proof') IS NOT NULL
+       AND (has_table_privilege('nomi_runtime', 'scan_job_dispatch_proof', 'SELECT')
+            OR has_table_privilege('nomi_runtime', 'scan_job_dispatch_proof', 'INSERT')
+            OR has_table_privilege('nomi_runtime', 'scan_job_dispatch_proof', 'UPDATE')
+            OR has_table_privilege('nomi_runtime', 'scan_job_dispatch_proof', 'DELETE'))
+    THEN
+        RAISE EXCEPTION 'runtime can access dispatch proof rows';
+    END IF;
+
+    IF to_regclass('public.maintenance_authorization') IS NOT NULL
+       AND (has_table_privilege('nomi_runtime', 'maintenance_authorization', 'SELECT')
+            OR has_table_privilege('nomi_runtime', 'maintenance_authorization', 'INSERT')
+            OR has_table_privilege('nomi_runtime', 'maintenance_authorization', 'UPDATE')
+            OR has_table_privilege('nomi_runtime', 'maintenance_authorization', 'DELETE'))
+    THEN
+        RAISE EXCEPTION 'runtime can access maintenance authorization rows';
+    END IF;
+
+    IF to_regclass('public.maintenance_exception_approval') IS NOT NULL
+       AND (has_table_privilege('nomi_runtime', 'maintenance_exception_approval', 'SELECT')
+            OR has_table_privilege('nomi_runtime', 'maintenance_exception_approval', 'INSERT')
+            OR has_table_privilege('nomi_runtime', 'maintenance_exception_approval', 'UPDATE')
+            OR has_table_privilege('nomi_runtime', 'maintenance_exception_approval', 'DELETE'))
+    THEN
+        RAISE EXCEPTION 'runtime can access exception approval rows';
+    END IF;
+END;
+$$;

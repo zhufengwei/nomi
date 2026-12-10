@@ -63,9 +63,13 @@ GRANT USAGE, CREATE ON SCHEMA public TO :"migration_user";
 GRANT USAGE ON SCHEMA public TO :"runtime_user";
 
 -- Objects created by future migrations remain reachable by the runtime role,
--- but the runtime role never owns them.
+-- but the runtime role never owns them. Default table DML is intentionally NOT
+-- granted here: grant_runtime_role.sql grants it per object after migrations,
+-- so protected tables cannot be re-opened by a blanket default.
 ALTER DEFAULT PRIVILEGES FOR ROLE :"migration_user" IN SCHEMA public
-    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO :"runtime_user";
+    REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLES FROM :"runtime_user";
+ALTER DEFAULT PRIVILEGES FOR ROLE :"migration_user" IN SCHEMA public
+    GRANT SELECT ON TABLES TO :"runtime_user";
 ALTER DEFAULT PRIVILEGES FOR ROLE :"migration_user" IN SCHEMA public
     GRANT USAGE, SELECT ON SEQUENCES TO :"runtime_user";
 SQL

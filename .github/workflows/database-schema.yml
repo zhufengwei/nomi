@@ -180,5 +180,43 @@ jobs:
             IF has_schema_privilege('nomi_runtime', 'public', 'CREATE') THEN
               RAISE EXCEPTION 'runtime role must not create objects in public';
             END IF;
+
+            IF has_table_privilege('nomi_runtime', 'file_asset', 'INSERT')
+               OR has_table_privilege('nomi_runtime', 'file_asset', 'DELETE')
+               OR has_table_privilege('nomi_runtime', 'file_asset', 'TRUNCATE')
+               OR NOT has_column_privilege('nomi_runtime', 'file_asset', 'visibility', 'UPDATE')
+            THEN
+              RAISE EXCEPTION 'runtime file_asset grants are not minimal';
+            END IF;
+
+            IF has_table_privilege('nomi_runtime', 'file_asset_version', 'INSERT')
+               OR has_table_privilege('nomi_runtime', 'file_asset_version', 'UPDATE')
+               OR has_table_privilege('nomi_runtime', 'file_asset_version', 'DELETE')
+               OR has_table_privilege('nomi_runtime', 'file_asset_version', 'TRUNCATE')
+            THEN
+              RAISE EXCEPTION 'runtime has file_asset_version DML';
+            END IF;
+
+            IF NOT has_table_privilege('nomi_runtime', 'platform_audit_event', 'INSERT')
+               OR has_table_privilege('nomi_runtime', 'platform_audit_event', 'UPDATE')
+               OR has_table_privilege('nomi_runtime', 'platform_audit_event', 'DELETE')
+               OR has_table_privilege('nomi_runtime', 'platform_audit_event', 'TRUNCATE')
+            THEN
+              RAISE EXCEPTION 'runtime audit grants must be append-only';
+            END IF;
+
+            IF EXISTS (
+              SELECT 1
+              FROM pg_default_acl d
+              JOIN pg_roles owner ON owner.oid = d.defaclrole
+              CROSS JOIN LATERAL aclexplode(d.defaclacl) a
+              JOIN pg_roles grantee ON grantee.oid = a.grantee
+              WHERE owner.rolname = 'nomi_migration'
+                AND d.defaclobjtype = 'r'
+                AND grantee.rolname = 'nomi_runtime'
+                AND a.privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE')
+            ) THEN
+              RAISE EXCEPTION 'default ACL still grants runtime table DML';
+            END IF;
           END $$;
           SQL
