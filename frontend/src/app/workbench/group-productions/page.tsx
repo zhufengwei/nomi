@@ -582,11 +582,11 @@ export default function GroupProductionsPage() {
                 renderItem={(order) => (
                   <List.Item
                     actions={[
-                      ...(order.order_status === "pending_confirmation" && order.buyer_enterprise_id === selectedEnterpriseId ? [
+                      ...(canWrite && order.order_status === "pending_confirmation" && order.buyer_enterprise_id === selectedEnterpriseId ? [
                         <Button key="confirm" type="link" loading={busy} onClick={() => void orderAction(order.order_id, "confirm")}>确认订单</Button>,
                         <Button key="cancel" type="link" danger loading={busy} onClick={() => void orderAction(order.order_id, "cancel")}>取消</Button>,
                       ] : []),
-                      ...(isOwner && order.order_status === "confirmed" && ["in_production", "completed"].includes(detail.status)
+                      ...(isOwner && canWrite && order.order_status === "confirmed" && ["in_production", "completed"].includes(detail.status)
                         ? [<Button key="complete" type="link" loading={busy} onClick={() => void orderAction(order.order_id, "complete")}>标记订单完成</Button>]
                         : []),
                     ]}
