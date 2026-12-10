@@ -407,13 +407,13 @@ Removing `application_id` or relaxing one JOIN would leave four independent atta
   - upload completion calls `nomi_complete_upload_session(...)`, a `SECURITY DEFINER` function owned by the migration role with a fixed `search_path`;
   - the function validates the session token hash, active writer membership, enterprise context, object checksum, scan prerequisites and target ownership before inserting;
   - `nomi_maintenance` is `NOLOGIN`, is not granted to `nomi_runtime`, and runtime cannot `SET ROLE` to it;
-  - the owner-immutability trigger checks only `current_user = 'nomi_maintenance'`. It must **not** accept `current_setting('is_superuser') = 'on'` as a runtime bypass.
-- Existing PR #2 triggers `0018`/`0019`/`0020` currently include a `current_setting('is_superuser') = 'on'` branch. A future forward migration replaces that branch with the exact maintenance role; superuser repairs use `SET ROLE nomi_maintenance` or an audited maintenance procedure. This is a design requirement, not implemented in PR #6.
+  - the owner-immutability trigger accepts a write only when `current_user = 'nomi_migration'` (the SECURITY DEFINER completion/repair owner). It must **not** accept `current_setting('is_superuser') = 'on'` as a runtime bypass, and `nomi_maintenance` is no longer accepted as a direct writer.
+- Existing PR #2 triggers `0018`/`0019`/`0020` currently include a `current_setting('is_superuser') = 'on'` branch. A future forward migration replaces that branch with the exact migration owner; superuser repairs go through the audited repair functions (E.9), not direct DML. This is a design requirement, not implemented in PR #6.
 - Owner reads use `fa.owner_enterprise_id`; attachments, `file_asset_relation`, factory relations and cooperation are additional shared-access paths only.
 - Backfill: exactly one distinct candidate owner is required. Zero or multiple candidates block the migration with row-level output; the migration never picks one silently. Candidate sources: attachment→application, explicit enterprise relation, factory relation→active enterprise, product relation→product enterprise, and `product_image.enterprise_id` when present.
 - Rollout ordering: deploy `nomi_complete_upload_session()` and switch every upload writer to it **before** revoking direct runtime `INSERT`/`UPDATE` privileges. The revoke and the code cutover ship in the same release (or a short dual-compatible window where runtime keeps only the function grant). A migration that revokes first would break the current upload API; this ordering is a hard gate.
 
-**Revision 4 addition:** the owner guard now has a `BEFORE INSERT` branch (INSERT is accepted only from the migration/maintenance roles, i.e. through the SECURITY DEFINER function), and the completion function has a complete PL/pgSQL body with session lock, token/expiry/revocation/consumed checks, membership and intent validation, owner/version/state/job inserts and atomic session consumption. See §11.1 and DDL draft PART E.4.
+**Revision 4 addition:** the owner guard now has a `BEFORE INSERT` branch (INSERT is accepted only from the SECURITY DEFINER owner `nomi_migration`, i.e. through the completion or repair function), and the completion function has a complete PL/pgSQL body with session lock, token/expiry/revocation/consumed checks, membership and intent validation, owner/version/state/job inserts and atomic session consumption. See §11.1 and DDL draft PART E.4.
 
 ### 10.4 Canonical version metadata and immutability
 
@@ -564,10 +564,11 @@ Until a worker and provider are deployed and this gate passes, the status is **W
 | File visibility update | `PATCH .../visibility` | same | owner/admin | none | permanent |
 | Shared reader | `SHARED_FILE_READER_SQL` (`workbench_files.py:91-122`) | owner from `fa.owner_enterprise_id` + active factory/cooperation | owner enterprise + reader relation | canonical state for content | permanent |
 | Platform review attachment read | platform application/review endpoints | same; scan verdict via canonical join | platform review scope | canonical state + legacy projection | keep |
-| Scan enqueue | `enqueue_scan_job` | version subject; attachment optional | n/a | version digest | dual-compatible |
-| Scan claim/lease | `claim_scan_jobs` | same, version jobs included | n/a | job/lease | dual-compatible |
-| Scan callback | `scanner_callbacks.py` | attachment optional; version mandatory | n/a | canonical state + projection | dual-compatible |
-| Retry/reconcile | `scan_jobs.py`, maintenance | bounded retry + orphan reconciliation | n/a | canonical state | new |
+| Scan enqueue | `enqueue_scan_job` (direct runtime INSERT today) | `nomi_enqueue_scan_job(uuid, uuid, text, integer)`; runtime has EXECUTE only | n/a | version digest + version-scoped idempotency | dual-compatible |
+| Scan claim/lease | `claim_scan_jobs` as runtime UPDATE | `nomi_claim_scan_jobs(integer)` as `nomi_scanner`; returns one-time nonce | n/a | job/lease + dispatch proof | new service identity required |
+| Scan callback | `scanner_callbacks.py` writes as runtime | trusted callback service as `nomi_scanner`; `nomi_apply_scan_verdict(..., nonce)` | n/a | proof nonce + canonical state + projection | dual-compatible until stage 3 |
+| Scan dispatch failure | runtime UPDATE to `error` | `nomi_fail_scan_dispatch(job, nonce, code)` as `nomi_scanner` | n/a | proof nonce | new |
+| Retry/reconcile | `scan_jobs.py`, maintenance | bounded retry; G.4 proof/lease drift review; audited repair functions | n/a | canonical state + proof table | new |
 | Product-image DB validation | `0021` trigger | replacement trigger on canonical state | asset owner equality | canonical clean/available | replace additively |
 
 ### 10.11 Migration sequence after `0024` (illustrative numbers; design only)
@@ -785,17 +786,17 @@ CREATE UNIQUE INDEX uq_supplier_scan_job_active_version_provider
 
 **Two job types.** Session-only jobs have `attachment_id IS NULL`; legacy jobs still carry the attachment and the composite FK. Both share the same version FK, digest-equality trigger and active-job index. The design does not add a second queue or a parallel worker. **Callback contract:** `ScannerCallback.attachment_id` is optional — NULL for a session-only job, and equal to the job value when present; it is not part of job identity or the idempotency key. The legacy handler must stop requiring it. The projection is derived from `file_asset_version_id`, not from the callback attachment.
 
-**Claim/lease.** Existing `FOR UPDATE SKIP LOCKED` claim, 15–900 s lease, bounded dispatch attempts and expired-lease reclaim are reused unchanged; the active-job index guarantees two workers cannot create two live jobs for one version.
+**Claim/lease.** Claim is a controlled `SECURITY DEFINER` function, not a runtime `UPDATE`: `nomi_claim_scan_jobs` (EXECUTE only `nomi_scanner`) uses `FOR UPDATE SKIP LOCKED`, a 15-minute lease, bounded dispatch attempts, expired-lease reclaim and a fresh one-time nonce per claim (see §11.18). The active-job index guarantees two workers cannot create two live jobs for one version.
 
-**Single canonical writer (closes M2-1 and Doubao R2).** `nomi_apply_scan_verdict(...)` is the only writer of `file_asset_version_scan_state` and of the legacy attachment projection. It is `SECURITY DEFINER`, owned by the migration role, `PUBLIC` revoked, `EXECUTE` granted to runtime. It:
+**Single canonical writer (closes M2-1 and Doubao R2).** `nomi_apply_scan_verdict(...)` is the only writer of `file_asset_version_scan_state` and of the legacy attachment projection. It is `SECURITY DEFINER`, owned by the migration role, `PUBLIC` and runtime revoked, `EXECUTE` granted only to `nomi_scanner`, and it requires the one-time dispatch nonce. It:
 
-1. locks the job and validates provider, `submitted` status and a live lease;
+1. requires `session_user='nomi_scanner'`, locks the job, validates provider, `submitted` status, a live lease, an active unexpired dispatch proof and the nonce hash;
 2. treats an exact `(event_id, body_sha256)` replay as idempotent and raises on the same event with different evidence or on a second terminal event; an event id already used by another job raises SQLSTATE `23505`, which the API maps to `409` (the unique constraint is the concurrency arbiter), never an unhandled 500;
 3. requires `job.object_sha256 = version.sha256 = callback.object_sha256`;
-4. makes `infected` terminal for the automated lifecycle (a later non-malicious verdict raises unless maintenance repairs it);
+4. makes `infected` terminal for the automated lifecycle (a later non-malicious verdict raises unless a reviewed repair clears it);
 5. updates the job, the canonical state and the legacy projection in one transaction. Projection rules: `malicious` quarantines every non-deleted attachment of the version; `clean`/`error` updates only `pending_validation` and `legacy_unverified` rows; `available`/`rejected`/`deleted` history is not rewritten by the function and needs a reviewed repair.
 
-The scanner service is external and holds no database write role; it only submits signed verdicts. Because the callback transaction is the durable write, no outbox is required for the canonical row; a failed callback is retried with the same event id and is rejected as a conflicting replay only if its evidence changed. Runtime loses direct `UPDATE` on `file_asset_version_scan_state`. Its job-table column grant remains for claim/lease/dispatch, but E.5a (`trg_guard_scan_job_terminal_state`) rejects any runtime write of `clean`/`infected` status, `clean`/`malicious` verdict, or callback evidence, and rejects any update to a job whose OLD row is already terminal clean/infected (no downgrade to error/queued/submitted). Only the SECURITY DEFINER function (current_user = migration role) may write those. Dispatch recovery may still set `queued`/`submitted`/`error` without a verdict. **Residual:** a compromised runtime can still mark a live job `error` (delivery DoS) but cannot approve or downgrade content; moving claim/lease into a separate worker role or controlled function is a future hardening step.
+The external provider holds no database credential. A separate trusted callback service holds the `nomi_scanner` credential, verifies the provider signature/MAC, and calls the verdict function with the nonce from its claim; the API runtime never receives that credential. Because the callback transaction is the durable write, no outbox is required for the canonical row; a failed callback is retried with a new claim after the proof is consumed or the lease expires. Runtime has **no** INSERT/UPDATE/DELETE on the job table: enqueue is a controlled function, claim/lease/verdict/failure are scanner-only functions, and E.5a/E.5b repeat the denial. **Residual:** a holder of the scanner credential is the scanner at the DB layer; containment is secret management, not SQL (§11.18).
 
 ### 11.4 P1-D — the DDL is a single ordered document
 
@@ -834,6 +835,10 @@ The bootstrap schema already has `UNIQUE (file_asset_id, version_no)` on `file_a
 | ChatGPT REV5 P2: maintenance authorization path undefined | DDL PART A A.2, PART F; §11.16 | **DESIGN CLOSED**; NOT RUN |
 | ChatGPT REV5-002 P1: maintenance membership without object/audit privileges | DDL F.2, E.8; §11.16 | **DESIGN CLOSED**; NOT RUN |
 | ChatGPT REV5-002 P2: terminal downgrade / `revoked_at` reversibility | DDL E.5a, E.3a; §11.15 | **DESIGN CLOSED**; NOT RUN |
+| REV5-003 S1: runtime could INSERT/UPDATE/DELETE scan jobs | DDL E.5c–E.5e, E.5b, F.1, F.4; §11.17–§11.19 | **DESIGN CLOSED**; NOT RUN |
+| REV5-003 S2: runtime could forge submitted/lease/verdict | DDL C.5a–C.5b, E.5/E.5d/E.5e, PART A, F.3/F.4; §11.18 | **DESIGN CLOSED**; NOT RUN |
+| REV5-003 S3: maintenance direct DML bypassed audit | DDL E.8, E.9a–E.9d, F.2/F.4; §11.16 | **DESIGN CLOSED**; NOT RUN |
+| REV5-003 S4: audit lacked operator identity/window/ticket | DDL C.5c–C.5d, E.8/E.9; §11.16 | **DESIGN CLOSED**; NOT RUN |
 | P1-C active job uniqueness / idempotency / callback | DDL C.5, E.5; §11.3 | **DESIGN CLOSED**; NOT RUN |
 | P1-D duplicate/deprecated DDL | DDL rewrite; §11.4 | **CLOSED** (static) |
 | P2-E policy key | DDL C.4; §11.5 | **DESIGN CLOSED**; NOT RUN |
@@ -869,8 +874,21 @@ These rows extend §10.13; none has been executed.
 | Role | runtime member of maintenance / maintenance LOGIN / runtime superuser | PART A raises before DDL |
 | Role | operator without membership / with time-bound grant / after revoke | direct access denied / `SET ROLE` works and audit row written / denied again |
 | Role | runtime executes `SET ROLE nomi_maintenance` | denied |
-| Role | maintenance owner update, version delete, scan-state repair | allowed only on granted tables/columns; other DML denied |
-| Role | maintenance audit via E.8 / direct INSERT / UPDATE / DELETE on `platform_audit_event` | function succeeds / denied / denied / denied |
+| Role | maintenance direct owner update / version delete / scan-state update | **denied** (no table or column grant; trigger allows only `nomi_migration`) |
+| Role | maintenance repair function without authorization window / revoked window / wrong ticket | 42501; no row changed |
+| Role | maintenance repair with a valid window and a stale expected owner/state | succeeds and writes audit / raises, no change |
+| Role | audit insert forced to fail (revoke helper from owner? trigger on audit) | repair DML rolls back with it |
+| Role | maintenance calls `nomi_write_maintenance_audit` directly | denied (EXECUTE revoked from every role) |
+| Job | runtime direct INSERT / UPDATE / DELETE / TRUNCATE on `supplier_attachment_scan_job` | **denied**; F.4 aborts migration if any grant returns |
+| Job | runtime INSERT after the grant is deliberately restored | E.5b raises 42501; no row |
+| Job | runtime DELETE after the grant is deliberately restored | E.5b raises 42501; row remains |
+| Job | runtime UPDATE to submitted/lease/verdict after the grant is restored | E.5a/E.5b/E.5d design: only owner functions write; terminal/callback guarded |
+| Job | scanner claim → verdict with the returned nonce | succeeds once |
+| Job | verdict without nonce / wrong nonce / after proof consumed or invalidated | 42501; job unchanged |
+| Job | claim twice: second claim invalidates the first proof | first nonce fails; second works |
+| Job | failed dispatch (`nomi_fail_scan_dispatch`) | job error, nonce consumed, next claim works |
+| Job | runtime EXECUTE on claim/verdict/fail | denied |
+| Role | maintenance audit via E.8 helper / direct INSERT / UPDATE / DELETE on `platform_audit_event` | function not callable / denied / denied / denied |
 | Session | runtime sets `revoked_at` NULL→timestamp / timestamp→NULL / timestamp→different timestamp | first succeeds; last two raise |
 | Session | create with foreign membership, foreign product, model of another product, variant of another model | trigger / composite FK rejects |
 | Session | update purpose/product/model/variant/token/intent after insert | trigger rejects; only revoked_at/consumed fields move |
@@ -893,7 +911,7 @@ These rows extend §10.13; none has been executed.
 
 ### 11.11 Revision 4 status
 
-Revision 4 closes the listed blockers at the design and DDL level only. `CLAUDE-PR8-REV4-BACKFILL-REPAIR-001` replaced the invalid `unavailable` mapping in D.3 and added B.9–B.11. `CLAUDE-PR8-REV4-P1-REPAIR-002` removed the migration role's unexecutable REVOKE, added the session purpose/target binding with three validation points, closed the P2 compatibility set, and defined the maintenance operator authorization path. The REV5-002 follow-up adds the maintenance object privileges and audit writer (F.2/E.8) and blocks terminal-job downgrade and reversible session revocation. Both changed design documents only. Implementation remains **BLOCKED**: no DDL or migration has been executed, no scanner worker/provider exists, and every test in §10.13 and §11.10 — including the repair rows — is **NOT RUN**. Passing static review is not implementation or acceptance.
+Revision 4 closes the listed blockers at the design and DDL level only. `CLAUDE-PR8-REV4-BACKFILL-REPAIR-001` replaced the invalid `unavailable` mapping in D.3 and added B.9–B.11. `CLAUDE-PR8-REV4-P1-REPAIR-002` removed the migration role's unexecutable REVOKE, added the session purpose/target binding with three validation points, closed the P2 compatibility set, and defined the maintenance operator authorization path. The REV5-002 follow-up added maintenance object privileges and an audit writer (F.2/E.8) and blocked terminal-job downgrade and reversible session revocation. `CLAUDE-PR8-REV5-SECURITY-REPAIR-003` then removed all runtime job DML (E.5c–E.5e, F.1, F.4), introduced the independent `nomi_scanner` principal with a one-time dispatch proof and nonce-bound verdict (C.5a–C.5b, E.5, §11.18), replaced the maintenance direct DML and free audit writer with three audited repair functions (E.8–E.9d, §11.16), and added the full privilege/ownership matrix and negative tests (§11.17, §11.19). All changes are design documents only. Implementation remains **BLOCKED**: no DDL or migration has been executed, no scanner worker/provider exists, and every test in §10.13, §11.10 and §11.19 — including the repair rows — is **NOT RUN**. Passing static review is not implementation or acceptance.
 
 **Status:** DESIGN REVIEW READY — implementation BLOCKED; all tests NOT RUN.
 
@@ -909,7 +927,8 @@ Required bootstrap effect (run once by a superuser or authorized role administra
 CREATE ROLE nomi_migration   LOGIN NOCREATEROLE;
 CREATE ROLE nomi_runtime     LOGIN NOCREATEROLE;
 CREATE ROLE nomi_maintenance NOLOGIN;
-CREATE ROLE nomi_operator    LOGIN NOCREATEROLE NOSUPERUSER;
+CREATE ROLE nomi_scanner     LOGIN NOCREATEROLE NOSUPERUSER;  -- trusted callback service
+CREATE ROLE nomi_operator    LOGIN NOCREATEROLE NOSUPERUSER;  -- human break-glass
 -- Only when a prior grant exists; an administrator, never the migration:
 REVOKE nomi_maintenance FROM nomi_runtime;
 -- Time-bound, administrator-issued break-glass grant (never by the migration):
@@ -923,9 +942,19 @@ Privilege matrix:
 | `nomi_migration` | yes | no | no | schema objects, SECURITY DEFINER functions | Alembic / DDL |
 | `nomi_runtime` | yes | no | no | nothing | FastAPI |
 | `nomi_maintenance` | no | no | n/a | nothing | audited `SET ROLE` only |
+| `nomi_scanner` | yes | no | no | nothing | trusted scanner dispatcher/callback service |
 | `nomi_operator` | yes | no | time-bound, admin-granted | nothing | human break-glass |
 
-PART A assertions (all fail-closed, before any DDL): all three roles exist; runtime is not a member of maintenance; maintenance is NOLOGIN; runtime is not superuser. If a role is missing or the membership is wrong, the migration stops and the runbook directs the administrator to fix the bootstrap; it does not self-repair.
+PART A assertions (all fail-closed, before any DDL): all five roles exist; runtime is not a member of maintenance or scanner; scanner is not a member of runtime/maintenance; maintenance is NOLOGIN and scanner is LOGIN; runtime/scanner/operator are not superuser and have no CREATEROLE. If a role is missing or the topology is wrong, the migration stops and the runbook directs the administrator to fix the bootstrap; it does not self-repair.
+
+**Who grants/revokes membership and the window.** Only a database administrator or role administrator with CREATEROLE/ADMIN OPTION (the deployment runbook identity, never `nomi_migration`, never the API, never a repair function) does all of the following:
+
+1. `GRANT nomi_maintenance TO nomi_operator;` for the incident window;
+2. `INSERT INTO maintenance_authorization (operator_role, ticket_ref, reason, window_start, window_end, granted_by_role) VALUES ('nomi_operator', :ticket, :reason, now(), now() + interval '2 hours', session_user);`
+3. after the window, `UPDATE maintenance_authorization SET revoked_at = now()` and `REVOKE nomi_maintenance FROM nomi_operator;`
+4. verify in `pg_auth_members` that the membership is gone and that an expired/revoked window makes the repair functions raise 42501.
+
+The window row is the database record the repair functions check; membership without an active window fails, and a window without membership fails at `SET ROLE`. Neither the API nor the scanner can create either.
 
 **Residual:** role bootstrap is an external prerequisite; this design provides the required effect and assertion, not a production credential process. The migration role name remains a template constant (`NOMI_MIGRATION_USER`).
 
@@ -935,16 +964,16 @@ A single migration cannot both install the guards/revokes and keep the legacy ru
 
 | Stage | Objects enabled | Code state | Failure if applied early |
 |---|---|---|---|
-| 1 | session table, canonical state, completion/verdict functions, additive columns, PART F grants for new objects | legacy upload and callback still run as `nomi_runtime` | none |
-| 2 | API creates sessions, calls `nomi_complete_upload_session`; product image binds the returned target; callback handler calls `nomi_apply_scan_verdict` | new writers live; legacy rows still readable | session path unused |
-| 3 | `trg_guard_file_asset_owner`, `trg_guard_scan_job_terminal_state`, PART F revokes | legacy inserts/callback no longer used | E.1/E.5a make legacy path 500; revokes make it 42501 |
+| 1 | session table, canonical state, dispatch proof, authorization table, completion/enqueue/claim/verdict/repair functions, additive columns, PART F grants for new objects | legacy upload and callback still run as `nomi_runtime` | none |
+| 2 | API creates sessions and calls `nomi_complete_upload_session` / `nomi_enqueue_scan_job`; the trusted scanner service connects as `nomi_scanner`, claims with `nomi_claim_scan_jobs` and applies verdicts with the returned nonce; product image binds the returned target | new writers live; legacy rows still readable | session/scanner path unused |
+| 3 | `trg_guard_file_asset_owner`, `trg_guard_scan_job_terminal_state`, `trg_guard_scan_job_insert_delete`, PART F revokes and F.4 assertions | legacy inserts/callback no longer used | E.1/E.5a/E.5b make legacy path 500/42501; revokes make it 42501 |
 
 Legacy compatibility rules (caller-by-caller matrix: §9.5):
 
-- Stage 1 and 2 keep `nomi_runtime` INSERT on `file_asset`/`file_asset_version` and the legacy callback writes. The E.1 trigger and E.5a trigger are created only in stage 3.
-- The legacy attachment adapter continues to create attachment rows and jobs; its job key remains the historical attachment-based key for existing rows. New session jobs use the version-based key. Both share `file_asset_version_id` and the active-job index.
-- The callback handler must be deployed to call `nomi_apply_scan_verdict` before stage 3; otherwise the terminal guard rejects the legacy direct write.
-- Emergency handling after stage 3 is forward-only: a reviewed maintenance operation may disable a trigger for a bounded window, but it must be audited and followed by a forward repair; this design does not add a downgrade.
+- Stage 1 and 2 keep `nomi_runtime` INSERT on `file_asset`/`file_asset_version` and the legacy application adapter. The E.1/E.2/E.5a/E.5b triggers are created only in stage 3.
+- The legacy attachment adapter no longer inserts a job row directly in stage 3; it calls `nomi_enqueue_scan_job`, which computes the same version-scoped idempotency key and validates the version/attachment pair as migration. Existing rows keep their historical attachment-based key; the partial unique index still arbitrates.
+- The legacy callback handler must stop writing the job directly. The provider callback terminates at the trusted callback service, which holds the `nomi_scanner` credential; the API runtime must not receive that credential. The service verifies the provider signature/MAC and calls `nomi_apply_scan_verdict` with the nonce from its claim. If the deployment cannot separate the callback service from the API, the design is not satisfied: a runtime credential holder could act as the scanner.
+- Emergency handling after stage 3 is forward-only: the reviewed repair functions in E.9 are the only manual write path; this design does not add a trigger-disable or downgrade path.
 
 ### 11.14 P1-3 repair — upload-session purpose and target binding
 
@@ -992,17 +1021,114 @@ Target ownership matrix:
 
 ### 11.16 Maintenance role authorization path
 
-**Finding (ChatGPT REV5 spot-check P2).** The design lets E.1/E.2 use `current_user = 'nomi_maintenance'` for owner repair and version deletion, but the bootstrap only creates a NOLOGIN role. NOLOGIN alone is not an authorization design; the path by which an operator acquires that identity, and the audit around it, was undefined.
+**Finding (ChatGPT REV5 spot-check P2).** The design let E.1/E.2 use `current_user = 'nomi_maintenance'` for owner repair and version deletion, but the bootstrap only creates a NOLOGIN role. NOLOGIN alone is not an authorization design; the path by which an operator acquires that identity, and the audit around it, was undefined.
 
-**Finding (ChatGPT REV5-002 P1).** Membership alone is not object privilege. The DDL had no `GRANT ... TO nomi_maintenance`, so `SET ROLE` succeeded but every repair DML failed with permission denied. F.2 and E.8 now grant the minimum surface explicitly.
+**Finding (ChatGPT REV5-002 P1).** Membership alone is not object privilege. The DDL had no `GRANT ... TO nomi_maintenance`, so `SET ROLE` succeeded but every repair DML failed with permission denied. F.2/E.8 added minimum grants and an audit writer.
 
-**Design:**
+**Finding (CLAUDE-PR8-REV5-SECURITY-REPAIR-003 S3/S4).** The REV5-002 repair still gave `nomi_maintenance` direct `UPDATE (owner_enterprise_id)`, `DELETE` on versions and `UPDATE` on scan state, and exposed a freely callable audit writer. An operator could therefore change a row without a corresponding audit row (or write an audit row for something that never happened), the trigger allowlist still accepted `nomi_maintenance` as a writer, and the audit row had no real operator identity, window or ticket. Also, "maintenance" was the actor in the trigger checks even though the human login is `nomi_operator`.
 
-- Add a human-only `nomi_operator` LOGIN role (`NOCREATEROLE`, `NOSUPERUSER`, no table privileges of its own). It is **not** the API role and is never used by application code.
-- An administrator grants `nomi_operator` membership in `nomi_maintenance` only for a bounded repair window, and revokes it afterwards. No migration or application code grants this membership; `nomi_runtime` is never a member and cannot `SET ROLE nomi_maintenance` (PART A asserts this).
-- Operator procedure: connect as `nomi_operator` with a named `application_name`, `SET ROLE nomi_maintenance`, run the reviewed repair under a statement timeout, write an audit row, `RESET ROLE`, disconnect. Repair scripts are reviewed and stored with the incident/ticket, not improvised in the API.
-- **Object privileges (DDL F.2), minimum surface only:** `USAGE` on schema `public`; `SELECT` on `file_asset`, `file_asset_version`, `file_asset_version_scan_state`; `UPDATE (owner_enterprise_id)` on `file_asset`; `DELETE` on `file_asset_version`; `UPDATE (scan_status, availability_status, verdict_at, verified_at, last_scan_job_id, updated_at)` on `file_asset_version_scan_state`. No DDL, role management, blanket `ALL`, attachment/job tables, or direct audit-table write.
-- **Audit (DDL E.8):** maintenance has no direct `INSERT` on `platform_audit_event`; it calls `nomi_record_maintenance_audit(action, resource_type, resource_id, outcome, request_id, metadata)`, a `SECURITY DEFINER` function owned by the migration role that fixes `actor_type='maintenance_operator'` and validates the payload. `UPDATE`/`DELETE` on the audit table are revoked from runtime and maintenance, so it is append-only for application roles. `metadata` must carry ticket/reason and affected ids; PostgreSQL connection/statement logging is the independent record.
-- Revocation and restore drill: after the window, the administrator verifies `pg_auth_members` no longer contains the operator membership; a test asserts runtime cannot `SET ROLE nomi_maintenance`, the operator has no direct table access without the role, and the repair DML succeeds only with the granted columns. The drill is repeated before production use.
+**Design (DDL E.8–E.9d, F.2, F.4):**
 
-**Residual:** the operator role itself is a deployment/runbook artifact; this design defines the authorization, object privileges and audit contract, not production identity issuance. The audit table owner can still alter rows; database-level append-only enforcement against the owner would require a separate immutable audit store.
+- `nomi_maintenance` has **no direct DML** on `file_asset`, `file_asset_version`, `file_asset_version_scan_state` or the audit table. F.2 grants only `USAGE` + `SELECT` (inspection) and `EXECUTE` on three repair functions. F.4 aborts the migration if any table/column write privilege or inherited path remains.
+- The E.1/E.2/E.3a/E.5a triggers no longer accept `nomi_maintenance`; they accept only `nomi_migration`. A restored grant therefore still cannot bypass the guard: maintenance writes only through functions owned by `nomi_migration`, where `current_user` is the owner.
+- Three repairs replace the direct DML:
+  | Function | Target validation | Transition/eligibility |
+  |---|---|---|
+  | `nomi_repair_file_asset_owner(asset, expected_owner, new_owner, ticket, reason)` | asset exists, `ownership_scope='enterprise_owned'`, current owner equals the reviewed expected owner, new enterprise exists and is active | new owner must differ and be non-null; optimistic lock prevents repairing a different row than the ticket described |
+  | `nomi_delete_file_asset_version(version, expected_asset, expected_sha256, ticket, reason)` | version exists, asset and digest equal the reviewed values | refuses while any attachment, scan job or product image still references the version; deletes the scan-state row and the version in one transaction |
+  | `nomi_repair_scan_state(version, expected_status, expected_availability, new_status, new_availability, evidence_job, ticket, reason)` | version and canonical state exist; current state equals the reviewed pair | narrow table: anything→infected/quarantined; unknown/error/not_scanned/pending→not_scanned/unavailable; unknown/error/not_scanned→pending only with a live job; infected→clean only with a terminal clean evidence job for the same version whose digest matches the version |
+- **Mandatory audit in the same transaction.** Each function calls the internal `nomi_write_maintenance_audit`, which inserts the audit row before the function returns. If that insert fails, the exception aborts the repair's transaction; there is no commit without the row. The helper is not callable by any application role (EXECUTE revoked from PUBLIC, runtime, maintenance, operator, scanner — F.4 asserts), so a free-standing "write any audit I like" path does not exist.
+- **Real identity and window.** `nomi_require_maintenance_authorization` requires `session_user='nomi_operator'`, an unrevoked `maintenance_authorization` row for that login with `now()` inside `[window_start, window_end)`, and the same ticket the repair receives. The audit row stores `actor_db_session_user=session_user` (real login), `actor_db_role=current_user` (the definer that performed the write), `authorization_id`, `ticket_ref`, and metadata with old/new values and the reason. A missing/expired/revoked window or a mismatched ticket raises 42501 before any DML.
+- **Bootstrap/grant/revoke ownership.** Only a database/role administrator (CREATEROLE/ADMIN OPTION) grants `nomi_maintenance` to `nomi_operator`, inserts the matching `maintenance_authorization` row (`granted_by_role=session_user`), and after the window sets `revoked_at` and revokes membership. The migration asserts runtime is not a member and never performs a grant or revoke; the API/scanner have no access to either object. The runbook verifies both directions after the window (§11.12).
+- **Procedure.** Connect as `nomi_operator` with a named `application_name`, `SET ROLE nomi_maintenance`, `SET statement_timeout`, call exactly one repair function with the ticket and reason, verify the returned audit id, `RESET ROLE`, disconnect. Repair scripts are reviewed and stored with the ticket, not improvised in the API.
+
+**Residual:** the operator role and the authorization row are deployment/runbook artifacts; this design defines the authorization, object privileges, transition checks and audit contract, not production identity issuance. The audit table owner can still alter rows; database-level append-only enforcement against the owner would require a separate immutable audit store. Connection/statement logging remains the independent record.
+
+### 11.17 Full privilege and ownership matrix
+
+The matrix below is the complete surface for the objects this design adds or touches. "None" means no grant; `PUBLIC` is always revoked on every `nomi_*` function by the F.3a loop.
+
+| Object | `nomi_runtime` | `nomi_scanner` | `nomi_maintenance` | `nomi_operator` | Owner |
+|---|---|---|---|---|---|
+| `enterprise_upload_session` | SELECT, INSERT; UPDATE(`revoked_at`) | none | none | none | `nomi_migration` |
+| `file_asset` | UPDATE(`visibility`) | none | SELECT only | none | `nomi_migration` |
+| `file_asset_version` | SELECT only (no write) | none | SELECT only | none | `nomi_migration` |
+| `file_asset_version_scan_state` | SELECT | none | SELECT only | none | `nomi_migration` |
+| `supplier_attachment_scan_job` | **SELECT only** | none | none | none | `nomi_migration` |
+| `supplier_application_attachment` | existing legacy grants only | none | SELECT (inspection) | none | `nomi_migration` |
+| `scan_job_dispatch_proof` | **none** | **none** (read/write only inside definer functions) | none | none | `nomi_migration` |
+| `maintenance_authorization` | none | none | none | none (administrator writes it) | `nomi_migration` |
+| `platform_audit_event` | SELECT/INSERT; UPDATE/DELETE revoked | none | **none** (no INSERT/UPDATE/DELETE) | none | `nomi_migration` |
+| `nomi_complete_upload_session` | EXECUTE | none | none | none | `nomi_migration`, `search_path=pg_catalog,public` |
+| `nomi_enqueue_scan_job` | EXECUTE | none | none | none | same |
+| `nomi_claim_scan_jobs` | **none** | EXECUTE | none | none | same |
+| `nomi_apply_scan_verdict` | **none** | EXECUTE | none | none | same |
+| `nomi_fail_scan_dispatch` | **none** | EXECUTE | none | none | same |
+| `nomi_repair_file_asset_owner` | none | none | EXECUTE | none (via SET ROLE) | same |
+| `nomi_delete_file_asset_version` | none | none | EXECUTE | none (via SET ROLE) | same |
+| `nomi_repair_scan_state` | none | none | EXECUTE | none (via SET ROLE) | same |
+| `nomi_write_maintenance_audit` | none | none | **none** | none | same |
+| `nomi_require_maintenance_authorization` | none | none | **none** | none | same |
+| trigger functions E.1/E.2/E.3/E.3a/E.5a/E.5b/E.6 | none (trigger execution needs no EXECUTE) | none | none | none | `nomi_migration` |
+
+Ownership and bypass notes:
+
+- Every guarded table is owned by `nomi_migration`; F.4 aborts if any is owned by runtime/scanner/maintenance/operator. A table owner can `ALTER TABLE ... DISABLE TRIGGER` or `session_replication_role=replica`; no application role is an owner and none is superuser (PART A), so trigger bypass requires the migration/DBA identity and is therefore itself an auditable administrative act, not an API path.
+- Every SECURITY DEFINER function is owned by `nomi_migration` and fixes `search_path=pg_catalog, public`; F.4 aborts otherwise. The migration executor is `nomi_migration` (LOGIN, NOCREATEROLE, no ADMIN OPTION, no superuser); it owns tables and functions but the migration does not grant itself extra capabilities.
+- `nomi_operator` owns nothing. Its only power is the time-bound `nomi_maintenance` membership plus the authorization row; it cannot read proof, jobs or audit directly.
+- Default privileges are not relied on. The bootstrap gives runtime `ALL` on new tables, so every new table is followed by an explicit `REVOKE ALL` and minimum grants. F.4 uses `has_table_privilege`, `has_any_column_privilege`, `has_function_privilege` and `pg_has_role`, which include inheritance and default-ACL effects, to prove no flow-back.
+
+### 11.18 Scanner claim/verdict trust boundary
+
+**Problem.** Before this repair, runtime held column-level `UPDATE` on the job table and `EXECUTE` on `nomi_apply_scan_verdict`; there was no job INSERT/DELETE revoke and no proof that a callback corresponded to a dispatch. A runtime-credential holder (or an API bug) could insert a job, mark it submitted with a lease, and call the verdict function to obtain `clean`. The DB could not tell the legitimate callback from the forged one.
+
+**Design.**
+
+| Step | Principal | DDL | What the database proves |
+|---|---|---|---|
+| Enqueue | API runtime | `nomi_enqueue_scan_job(version, attachment, provider, actor, attempt)` (EXECUTE runtime) | version exists, attachment (if any) belongs to it and matches the digest, the actor has an active writer membership for the version owner or the legacy application enterprise, idempotency key is version-scoped, no duplicate active job; returns an existing job instead of creating one |
+| Claim | scanner service | `nomi_claim_scan_jobs` (EXECUTE scanner only) | login is `nomi_scanner`; job is queued/error or its lease expired; row locked `SKIP LOCKED`; old proof invalidated; new random 32-byte nonce issued; hash stored; lease 15 min; dispatch attempt incremented |
+| Deliver | scanner → provider | none | provider authenticity is **outside** the DB; the trusted callback service verifies the provider signature/MAC with its own secret |
+| Verdict | scanner service | `nomi_apply_scan_verdict(..., nonce)` (EXECUTE scanner only) | login is `nomi_scanner`; job is submitted with a live lease; exactly one active proof; nonce hash matches; proof not expired/consumed/invalidated; provider/event/digest match; infected terminal rule; proof consumed in the same transaction as the verdict |
+| Failure | scanner service | `nomi_fail_scan_dispatch` (EXECUTE scanner only) | same login/proof checks; job→error, nonce burned, next claim creates a new attempt |
+
+The scanner service must persist `(job_id → nonce)` in its own durable store *before* handing the job to the provider, and drop it after a terminal verdict or dispatch failure. Losing that state is safe: the job's lease expires or the proof is invalidated by the next claim, and the callback then fails 42501 instead of writing a verdict; the version stays pending and is rescanned under a new nonce.
+
+**Honest limits.**
+
+- The database does **not** authenticate the external provider. Provider HMAC/signature, timestamp skew and replay windows belong to the trusted callback service. If that service is deployed inside the same process/credential boundary as the API runtime, the separation is not achieved; the design requires a distinct service identity and secret store. The DDL cannot enforce process separation.
+- A holder of the `nomi_scanner` credential is indistinguishable from the scanner at the DB layer and can claim jobs and submit verdicts for jobs it claimed. Containment is credential management (secret store, rotation, network policy), not SQL. This file does not claim otherwise.
+- A holder of the `nomi_runtime` credential cannot: insert/update/delete jobs, set submitted/lease, read proof rows, call claim/verdict/fail, or read the proof table. It can call `nomi_enqueue_scan_job`, which only creates a queued job for a version it can already see; that produces a scan, not a clean verdict.
+- The proof is one-time and per-dispatch. A late callback after a reclaim, or a second callback racing the first, fails closed (`FOR UPDATE` + unique active proof + 42501), and G.4 surfaces abandoned/consumed-proof drift for review.
+
+### 11.19 REV5-003 negative tests (all NOT RUN)
+
+| # | Test | Expected |
+|---|---|---|
+| 1 | runtime `INSERT` into `supplier_attachment_scan_job` | 42501 (privilege); after a deliberate re-grant, E.5b 42501 |
+| 2 | runtime `DELETE` from the job table | 42501; after re-grant, E.5b 42501; row remains |
+| 3 | runtime `UPDATE` job to `submitted`/set lease | 42501; no column grant; after re-grant E.5a/E.5d-only design still has no runtime code path |
+| 4 | runtime `UPDATE` a terminal job to error/queued | 42501; after re-grant E.5a 42501 |
+| 5 | F.4 run with a restored `INSERT`/`UPDATE`/`DELETE`, a column grant, or runtime joined to scanner | migration aborts with the specific exception |
+| 6 | runtime `EXECUTE nomi_claim_scan_jobs` / `nomi_apply_scan_verdict` / `nomi_fail_scan_dispatch` | 42501 |
+| 7 | scanner claims 2 jobs; uses nonce A on job B | 42501; both jobs unchanged |
+| 8 | scanner verdict without nonce / wrong nonce | 42501 |
+| 9 | scanner verdict after proof expiry / after reclaim invalidated it | 42501; job unchanged |
+| 10 | scanner exact replay of a committed verdict | idempotent success, no second write |
+| 11 | scanner same event id, different body | exception/409 |
+| 12 | scanner `nomi_fail_scan_dispatch` burns nonce; next claim succeeds with a new nonce | error → submitted; old nonce 42501 |
+| 13 | runtime reads `scan_job_dispatch_proof` | 42501 |
+| 14 | maintenance direct owner/version/scan-state DML | 42501; triggers allow only `nomi_migration` |
+| 15 | maintenance repair with no window / expired window / revoked window / wrong ticket | 42501 before DML |
+| 16 | maintenance repair with a stale expected owner/state | exception; no change |
+| 17 | `nomi_delete_file_asset_version` on a referenced version | exception naming attachment/job/image counts; nothing deleted |
+| 18 | `nomi_repair_scan_state` infected→clean with no clean evidence job / wrong digest | exception; no change |
+| 19 | `nomi_repair_scan_state` clean with a genuinely clean evidence job | state clean/available, `last_scan_job_id` set, one audit row |
+| 20 | force the audit insert to fail (e.g. audit trigger raises) and run each repair | repair DML rolls back; no partial state |
+| 21 | maintenance calls `nomi_write_maintenance_audit` directly | 42501 |
+| 22 | audit row content after a successful repair | `actor_type='maintenance_operator'`, `actor_db_session_user='nomi_operator'`, `authorization_id`, `ticket_ref`, old/new values, reason |
+| 23 | administrator revokes membership and window; operator retries | `SET ROLE` fails or repair 42501 |
+| 24 | runtime enqueues a version whose owner/application enterprise gives the actor no writer membership | 42501; no job |
+| 25 | runtime enqueues the same (version, provider, attempt) twice | second call returns the existing job, `job_created=false`; no duplicate |
+
+**Status:** all rows NOT RUN. No database was connected; no DDL, Alembic revision or scanner service exists.
