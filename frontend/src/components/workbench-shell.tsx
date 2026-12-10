@@ -2,15 +2,18 @@
 
 import {
   App as AntApp,
+  Alert,
   Avatar,
   Button,
   Dropdown,
   Empty,
   Layout,
+  List,
   Menu,
   Select,
   Space,
   Spin,
+  Tag,
   Typography,
 } from "antd";
 import {
@@ -18,24 +21,114 @@ import {
   FileOutlined,
   LogoutOutlined,
   MessageOutlined,
+  ShopOutlined,
   TeamOutlined,
   UnorderedListOutlined,
-  ShopOutlined,
   UserOutlined,
 } from "@ant-design/icons";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useAuth } from "@/components/auth-provider";
+import { apiErrorMessage, apiFetch } from "@/lib/api";
 
 const navigation = [
   { key: "/workbench", icon: <AppstoreOutlined />, label: "工作台概览" },
   { key: "/workbench/products", icon: <UnorderedListOutlined />, label: "产品中心" },
   { key: "/workbench/factories", icon: <ShopOutlined />, label: "工厂档案" },
-  { key: "/workbench/messages", icon: <MessageOutlined />, label: "合作消息" },
   { key: "/workbench/group-productions", icon: <TeamOutlined />, label: "生产拼单" },
+  { key: "/workbench/messages", icon: <MessageOutlined />, label: "合作消息" },
   { key: "/workbench/members", icon: <UserOutlined />, label: "组织成员" },
   { key: "/workbench/files", icon: <FileOutlined />, label: "企业文件" },
 ];
+
+interface PendingInvitation {
+  membership_id: string;
+  enterprise_id: string;
+  enterprise_name: string;
+  membership_role: string;
+  invited_by_name?: string | null;
+  created_at: string;
+}
+
+function NoOrganizationPanel() {
+  const { refreshOrganizations, logout } = useAuth();
+  const { message } = AntApp.useApp();
+  const [state, setState] = useState<{ items: PendingInvitation[]; error: string; loaded: boolean }>({
+    items: [], error: "", loaded: false,
+  });
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    apiFetch<{ items: PendingInvitation[] }>("workbench/member-invitations")
+      .then((data) => {
+        if (active) setState({ items: data.items || [], error: "", loaded: true });
+      })
+      .catch((reason: unknown) => {
+        if (active) setState({ items: [], error: apiErrorMessage(reason), loaded: true });
+      });
+    return () => { active = false; };
+  }, []);
+
+  async function respond(invitation: PendingInvitation, action: "accept" | "decline") {
+    setBusyId(invitation.membership_id);
+    try {
+      await apiFetch(`workbench/member-invitations/${invitation.membership_id}/${action}`, { method: "POST" });
+      if (action === "accept") {
+        await refreshOrganizations();
+        message.success("已加入企业");
+      } else {
+        setState((current) => ({
+          ...current,
+          items: current.items.filter((item) => item.membership_id !== invitation.membership_id),
+        }));
+        message.success("已拒绝邀请");
+      }
+    } catch (reason) {
+      message.error(apiErrorMessage(reason));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleLogout() {
+    await logout();
+    window.location.assign("/login");
+  }
+
+  return (
+    <div className="auth-screen">
+      <section className="auth-panel">
+        <div className="auth-logo">NOMI</div>
+        <Typography.Title level={3}>企业邀请</Typography.Title>
+        <Typography.Paragraph type="secondary">
+          当前账号尚未加入企业。你可以接受企业管理员发出的邀请，或联系管理员重新发送邀请。
+        </Typography.Paragraph>
+        {state.error && <Alert type="error" showIcon message={state.error} />}
+        {!state.loaded ? <Spin /> : state.items.length === 0 ? (
+          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无待处理的企业邀请" />
+        ) : (
+          <List
+            dataSource={state.items}
+            renderItem={(item) => (
+              <List.Item>
+                <List.Item.Meta
+                  title={<strong>{item.enterprise_name}</strong>}
+                  description={<span>邀请角色：{item.membership_role} · 邀请人：{item.invited_by_name || "企业管理员"}</span>}
+                />
+                <Space>
+                  <Button type="primary" loading={busyId === item.membership_id} onClick={() => void respond(item, "accept")}>接受</Button>
+                  <Button disabled={busyId === item.membership_id} onClick={() => void respond(item, "decline")}>拒绝</Button>
+                </Space>
+              </List.Item>
+            )}
+          />
+        )}
+        <Button type="text" onClick={() => void handleLogout()}>退出登录</Button>
+      </section>
+    </div>
+  );
+}
 
 export function WorkbenchShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -67,20 +160,7 @@ export function WorkbenchShell({ children }: { children: React.ReactNode }) {
     return <div className="auth-screen"><Spin size="large" /></div>;
   }
 
-  if (!organizations.length) {
-    return (
-      <div className="auth-screen">
-        <div className="auth-panel">
-          <div className="auth-logo">NOMI</div>
-          <Typography.Title level={3}>尚未加入企业</Typography.Title>
-          <Typography.Paragraph type="secondary">
-            当前账号尚未加入任何企业。请先完成企业入库申请，或联系企业管理员邀请你加入。
-          </Typography.Paragraph>
-          <Button onClick={handleLogout}>退出登录</Button>
-        </div>
-      </div>
-    );
-  }
+  if (!organizations.length) return <NoOrganizationPanel />;
 
   const accountLabel = account.display_name || account.email || "企业用户";
   const organization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
@@ -129,6 +209,7 @@ export function WorkbenchShell({ children }: { children: React.ReactNode }) {
               <Space>
                 <Avatar size="small" icon={<UserOutlined />} />
                 <span>{accountLabel}</span>
+                {organization && <Tag>{organization.membership_role}</Tag>}
               </Space>
             </Button>
           </Dropdown>
