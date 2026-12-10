@@ -118,3 +118,8 @@ a { color: inherit; text-decoration: none; }
 .partner-detail-content section { padding-top: 2px; }
 .partner-detail-content .ant-typography { margin-bottom: 10px; }
 .tag-line { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.structured-list-editor { margin: 18px 0 8px; }
+.structured-list-row { border: 1px solid #e6eaf0; background: #fff; padding: 14px; margin: 10px 0; }
+.structured-list-row .panel-toolbar { margin-bottom: 8px; }
+.structured-list-row .invite-field { margin-bottom: 8px; }
