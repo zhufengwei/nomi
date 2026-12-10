@@ -97,7 +97,7 @@ viewer 无写权限；跨企业成员不可见；邀请过期/撤销不可接受
 
 ## 4. P1 — 生产拼单 API
 
-**原因**：0013 migration 已创建 `group_production`、`group_production_participant`、`group_production_order`、`group_production_progress` 四张表；当前缺少独立 FastAPI 路由、业务服务、状态迁移与测试。不得重复建表。
+**状态（2026-12-10）**：已新增 FastAPI 路由模块 `workbench_group_productions.py` 并注册，覆盖列表/创建/详情/草稿编辑/发布/取消/状态迁移/参与意向/订单/进度。当前进入 CI 与集成测试阶段；不得将其标记为生产可用。0013 四张表复用，不新增重复表。
 
 ### 建议接口
 | 方法 | 路径 | 用途 |
@@ -107,12 +107,12 @@ viewer 无写权限；跨企业成员不可见；邀请过期/撤销不可接受
 | GET | `/workbench/group-productions/{id}` | 详情 |
 | PATCH | `/workbench/group-productions/{id}` | 编辑草稿 |
 | POST | `/workbench/group-productions/{id}/publish` | draft 转 open |
-| POST | `/workbench/group-productions/{id}/close` | 关闭/取消（按状态规则） |
+| POST | `/workbench/group-productions/{id}/cancel` | 仅无订单记录时取消 |
 | POST | `/workbench/group-productions/{id}/participants` | 买方提交参与意向 |
-| PATCH | `/workbench/group-productions/{id}/participants/{participant_id}` | 发起方确认/拒绝或买方撤回 |
+| POST | `/workbench/group-productions/{id}/participants/{participant_id}/confirm` | 发起方确认 pending 意向 |\n| POST | `/workbench/group-productions/{id}/participants/{participant_id}/reject` | 发起方拒绝 pending 意向 |\n| POST | `/workbench/group-productions/{id}/participants/{participant_id}/withdraw` | 买方撤回 pending 意向 |
 | GET | `/workbench/group-productions/{id}/participants` | 发起方查看参与企业 |
-| POST | `/workbench/group-productions/{id}/orders` | 对确认参与意向显式创建独立订单记录 |
-| POST | `/workbench/group-productions/{id}/progress` | 记录生产进度 |
+| POST | `/workbench/group-productions/{id}/participants/{participant_id}/orders` | 显式创建独立订单记录 |\n| GET | `/workbench/group-productions/{id}/orders` | 按企业范围读取订单 |
+| POST | `/workbench/group-productions/{id}/confirm` | target_reached → confirmed |\n| POST | `/workbench/group-productions/{id}/start-production` | confirmed → in_production |\n| POST | `/workbench/group-productions/{id}/complete` | in_production → completed |\n| POST | `/workbench/group-productions/{id}/progress` | 记录生产进度 |\n| GET | `/workbench/group-productions/{id}/progress` | 读取生产进度 |
 
 ### 必须沿用现有数据库状态
 - 拼单：draft、open、target_reached、confirmed、in_production、completed、cancelled、expired。
@@ -173,7 +173,7 @@ viewer 无写权限；跨企业成员不可见；邀请过期/撤销不可接受
 ## 8. 实施顺序与交付门槛
 
 1. P0 产品媒体 API 与企业成员管理 API：先完善契约、权限、测试，再开发。
-2. P1 文件中心与拼单：先核对现有迁移表结构和约束，再确定 API schema，避免重复建表。
+2. P1 文件中心与拼单：拼单 API 已有初版实现并进入验证；下一步先补 PostgreSQL 集成/租户隔离测试，再转入文件中心 API。
 3. P1 平台供应商目录：明确“入库供应商”查询口径和授权披露。
 4. P2 dashboard 与审计检索。
 5. 每个阶段要求：Alembic upgrade head、pytest、Ruff、PostgreSQL 16 schema CI、权限/租户隔离测试全部通过；前端联调后再标记可用。
