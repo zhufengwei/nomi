@@ -451,7 +451,7 @@ async def get_group_production(
     participants = await session.execute(
         text(
             """
-            SELECT status, requested_quantity, quantity_unit
+            SELECT id::text AS participant_id, status, requested_quantity, quantity_unit
             FROM group_production_participant
             WHERE group_production_id = :group_id
               AND buyer_enterprise_id = :enterprise_id
@@ -609,7 +609,7 @@ async def create_participation(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    await _membership_role(session, account["id"], enterprise_id)
+    await _require_writer(session, account["id"], enterprise_id)
     group = await _get_visible_group(session, group_id, enterprise_id)
     if group["enterprise_id"] == str(enterprise_id):
         raise HTTPException(status_code=422, detail="The initiating enterprise cannot join its own group")
@@ -621,7 +621,7 @@ async def create_participation(
         raise HTTPException(status_code=422, detail="quantity_unit must match the group production unit")
     await session.commit()
     async with session.begin():
-        await _membership_role(session, account["id"], enterprise_id)
+        await _require_writer(session, account["id"], enterprise_id)
         locked = await session.execute(
             text(
                 """
@@ -814,10 +814,10 @@ async def withdraw_participation(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    await _membership_role(session, account["id"], enterprise_id)
+    await _require_writer(session, account["id"], enterprise_id)
     await session.commit()
     async with session.begin():
-        await _membership_role(session, account["id"], enterprise_id)
+        await _require_writer(session, account["id"], enterprise_id)
         result = await session.execute(
             text(
                 """
