@@ -14,3 +14,5 @@ This directory preserves selected GNB source documents for migration traceabilit
 The runtime SQL required by Alembic is kept under backend/alembic/sql/. Copies under this archive are historical reference only. Do not execute archived SQL directly.
 
 Source snapshot: GNB branch feat/factory-workbench-v1 at commit 1190c4ab4a97ddbe1eb3245e08f48816dc75d604, unless an individual migration was retrieved from its dependent feature PR branch.
+
+The previous GNB bilingual marketing website from branch feat/nomi-global-marketing-site is preserved under marketing-site-v1/ only for traceability. It is superseded by the current marketing-site/ and must not be published as the active NOMI website because parts of its service wording conflict with the current Phase 1 scope.
