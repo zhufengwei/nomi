@@ -207,3 +207,20 @@ PR #2 已发布正式 COMMENTED review：
 5. 为产品图片上传生命周期缺口确定独立企业上传意图设计与迁移/兼容方案。
 6. 继续核对 PR #2 其他业务 API、租户隔离和跨实体关联约束。
 
+
+
+### 11.7 P1 文件权限验收补充（2026-12-10）
+
+审查基准：PR #6 HEAD `bc9614aba69258a7eae1c67eab2deb86d24cf682`。
+
+独立核对 `backend/app/api/workbench_files.py` 后发现：共享工厂文件读取路径以当前请求企业的成员角色计算 `is_manager`，`_require_file_visibility` 也只检查当前请求企业的 role。对通过 active factory relation 访问的资产，这意味着合作企业自己的 owner/admin 角色可能被当成文件所有方的管理权限。
+
+影响范围：`list_enterprise_files()`、`get_enterprise_file()`、`download_enterprise_file()`。当前新增共享工厂测试只覆盖了 partner 读取 private 文件，没有覆盖 owner enterprise 将同一资产设为 restricted 后 partner owner/admin 的读取边界。
+
+验收要求：
+- restricted 的管理权限必须按资产所有企业判断；合作企业自己的 owner/admin 不能自动获得文件所有方的管理权限。
+- 同企业 owner/admin 保留读取能力；同企业普通成员不得读取；跨企业共享关系不得覆盖 restricted。
+- 增加 owner enterprise 与 partner enterprise 两边均为 owner 的集成测试，验证 partner 的列表、详情和内容下载均不可读取 restricted 资产，而 owner 仍可读取。
+- 对 private 文件是否因 factory_document 关系而共享，需在 `FILE_CENTER_API_CONTRACT_V1.md` 明确授权语义；任何共享规则都不能覆盖 restricted。
+
+ChatGPT 已在 PR #6 发布审查评论，comment ID `7586977306`。待 Claude 新提交后，必须以最新 SHA 复查代码和测试。
