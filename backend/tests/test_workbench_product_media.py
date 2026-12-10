@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from sqlalchemy import create_engine, text
 
+from app.api.workbench_files import FileRelationCreate, FileUploadIntentCreate, FileVisibilityUpdate
 from app.api.workbench_product_media import (
     ProductImageBind,
     ProductImageUpdate,
@@ -41,6 +42,32 @@ def test_product_image_schemas_require_safe_binding() -> None:
         size_bytes=128,
     )
     assert upload.mime_type == "image/png"
+
+
+def test_file_center_schemas_and_routes_are_registered() -> None:
+    with pytest.raises(ValidationError):
+        FileRelationCreate(
+            enterprise_id=uuid4(),
+            relation_type="factory_document",
+            product_id=uuid4(),
+        )
+    upload = FileUploadIntentCreate(
+        enterprise_id=uuid4(),
+        application_id=uuid4(),
+        filename="drawing.pdf",
+        mime_type="application/pdf",
+        size_bytes=64,
+    )
+    assert upload.step_code == "site_media"
+    assert FileVisibilityUpdate(
+        enterprise_id=uuid4(),
+        visibility="restricted",
+    ).visibility == "restricted"
+
+    paths = set(create_app().openapi()["paths"])
+    assert "/api/v1/workbench/files" in paths
+    assert "/api/v1/workbench/files/upload-intents" in paths
+    assert "/api/v1/workbench/files/{asset_id}/content" in paths
 
 
 def test_product_image_media_routes_are_registered() -> None:
@@ -214,6 +241,19 @@ def test_clean_application_asset_can_be_bound_and_served_as_product_image(monkey
             assert upload_intent.status_code == 201, upload_intent.text
             assert "upload_path" in upload_intent.json()
 
+            file_upload_intent = client.post(
+                "/api/v1/workbench/files/upload-intents",
+                headers=headers,
+                json={
+                    "enterprise_id": str(enterprise_id),
+                    "application_id": str(application_id),
+                    "filename": "drawing.pdf",
+                    "mime_type": "application/pdf",
+                    "size_bytes": 64,
+                },
+            )
+            assert file_upload_intent.status_code == 201, file_upload_intent.text
+
             bound = client.post(
                 f"/api/v1/workbench/products/{product_id}/images",
                 headers=headers,
@@ -238,6 +278,49 @@ def test_clean_application_asset_can_be_bound_and_served_as_product_image(monkey
             assert images.status_code == 200
             assert len(images.json()["items"]) == 1
             assert images.json()["items"][0]["file_asset_id"] == str(asset_id)
+
+            file_list = client.get(
+                "/api/v1/workbench/files",
+                params={"enterprise_id": str(enterprise_id)},
+                headers=headers,
+            )
+            assert file_list.status_code == 200, file_list.text
+            assert any(item["file_asset_id"] == str(asset_id) for item in file_list.json()["items"])
+
+            file_detail = client.get(
+                f"/api/v1/workbench/files/{asset_id}",
+                params={"enterprise_id": str(enterprise_id)},
+                headers=headers,
+            )
+            assert file_detail.status_code == 200, file_detail.text
+            assert len(file_detail.json()["versions"]) == 1
+
+            file_relation = client.post(
+                f"/api/v1/workbench/files/{asset_id}/relations",
+                headers=headers,
+                json={
+                    "enterprise_id": str(enterprise_id),
+                    "relation_type": "enterprise_document",
+                },
+            )
+            assert file_relation.status_code == 201, file_relation.text
+            relation_id = file_relation.json()["relation_id"]
+
+            restricted = client.patch(
+                f"/api/v1/workbench/files/{asset_id}/visibility",
+                headers=headers,
+                json={"enterprise_id": str(enterprise_id), "visibility": "restricted"},
+            )
+            assert restricted.status_code == 200, restricted.text
+            assert restricted.json()["visibility"] == "restricted"
+
+            file_content = client.get(
+                f"/api/v1/workbench/files/{asset_id}/content",
+                params={"enterprise_id": str(enterprise_id)},
+                headers=headers,
+            )
+            assert file_content.status_code == 200, file_content.text
+            assert file_content.content == png_bytes
 
             content = client.get(
                 f"/api/v1/workbench/products/{product_id}/images/{image_id}/content",
@@ -264,6 +347,13 @@ def test_clean_application_asset_can_be_bound_and_served_as_product_image(monkey
             )
             assert deleted.status_code == 200, deleted.text
             assert deleted.json()["unbound"] is True
+
+            relation_deleted = client.delete(
+                f"/api/v1/workbench/files/{asset_id}/relations/{relation_id}",
+                params={"enterprise_id": str(enterprise_id)},
+                headers=headers,
+            )
+            assert relation_deleted.status_code == 200, relation_deleted.text
     finally:
         if enterprise_id is not None:
             with engine.begin() as connection:
