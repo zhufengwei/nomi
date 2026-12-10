@@ -2,8 +2,10 @@
 --
 -- STATUS: NOT EXECUTED. NOT ALEMBIC-MANAGED. DO NOT RUN against any database.
 -- This file is the illustrative DDL for docs/architecture/ENTERPRISE_UPLOAD_LIFECYCLE_V1.md
--- revision 2. Final DDL must be reviewed, split into forward-only Alembic revisions,
--- and accompanied by the prechecks/reconciliation in section 9.6 of that document.
+-- revision 3 (baseline PR #6 8fcb02e, PR #2 2e40d62, current head 0024_file_visibility_shared).
+-- Section 5 onwards supersedes conflicting draft statements in sections 0–4.
+-- Final DDL must be reviewed, split into forward-only Alembic revisions, and accompanied
+-- by the prechecks/reconciliation in revision 3 sections 10.5, 10.11 and 10.13.
 
 -- ---------------------------------------------------------------------------
 -- 0. Prechecks (run read-only before any DDL)
@@ -321,3 +323,280 @@ CREATE UNIQUE INDEX uq_file_asset_relation_factory
 CREATE UNIQUE INDEX uq_file_asset_relation_product
     ON file_asset_relation (file_asset_id, relation_type, product_id)
     WHERE product_id IS NOT NULL;
+
+-- ===========================================================================
+-- Revision 3 — PR #6 integration baseline (8fcb02e / PR #2 2e40d62).
+-- The statements below are illustrative and MUST NOT be executed.
+-- ===========================================================================
+
+-- ---------------------------------------------------------------------------
+-- 5. Immutable version metadata and append-only versions
+-- ---------------------------------------------------------------------------
+
+ALTER TABLE file_asset_version
+    ADD COLUMN original_name VARCHAR(255);
+ALTER TABLE file_asset_version
+    ADD COLUMN detected_mime_type VARCHAR(160);
+
+-- Backfill from legacy attachment rows only when every attachment for a
+-- version agrees. Conflicts block the migration and are listed; no pick.
+-- WITH attachment_metadata AS (
+--     SELECT file_asset_version_id,
+--            count(DISTINCT file_name) AS names,
+--            count(DISTINCT detected_mime_type) AS mimes,
+--            count(*) AS rows
+--     FROM supplier_application_attachment
+--     WHERE file_asset_version_id IS NOT NULL
+--     GROUP BY file_asset_version_id
+-- )
+-- UPDATE file_asset_version v
+-- SET original_name = a.file_name,
+--     detected_mime_type = a.detected_mime_type
+-- FROM supplier_application_attachment a
+-- JOIN attachment_metadata m ON m.file_asset_version_id = a.file_asset_version_id
+-- WHERE a.file_asset_version_id = v.id
+--   AND m.names = 1
+--   AND m.mimes = 1;
+-- Any m.names > 1 or m.mimes > 1 is a migration blocker with row output.
+
+CREATE OR REPLACE FUNCTION nomi_reject_file_asset_version_mutation()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF current_user = 'nomi_maintenance' THEN
+        RETURN COALESCE(NEW, OLD);
+    END IF;
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'file_asset_version is append-only outside nomi_maintenance';
+    END IF;
+    IF NEW.file_asset_id IS DISTINCT FROM OLD.file_asset_id
+       OR NEW.version_no IS DISTINCT FROM OLD.version_no
+       OR NEW.storage_key IS DISTINCT FROM OLD.storage_key
+       OR NEW.sha256 IS DISTINCT FROM OLD.sha256
+       OR NEW.byte_size IS DISTINCT FROM OLD.byte_size
+       OR NEW.original_name IS DISTINCT FROM OLD.original_name
+       OR NEW.detected_mime_type IS DISTINCT FROM OLD.detected_mime_type
+    THEN
+        RAISE EXCEPTION 'file_asset_version content identity is immutable';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_file_asset_version_immutable
+    BEFORE UPDATE OR DELETE ON file_asset_version
+    FOR EACH ROW EXECUTE FUNCTION nomi_reject_file_asset_version_mutation();
+
+-- ---------------------------------------------------------------------------
+-- 6. Owner privilege enforcement (not comment-only)
+-- ---------------------------------------------------------------------------
+-- nomi_maintenance is created as NOLOGIN by the bootstrap/init and is not
+-- granted to nomi_runtime; runtime cannot SET ROLE to it.
+ALTER ROLE nomi_maintenance NOLOGIN;
+
+ALTER TABLE file_asset
+    ADD COLUMN owner_enterprise_id UUID REFERENCES enterprise(id) ON DELETE RESTRICT;
+
+ALTER TABLE file_asset
+    ADD CONSTRAINT ck_file_asset_owner_required
+    CHECK (ownership_scope <> 'enterprise_owned' OR owner_enterprise_id IS NOT NULL);
+
+CREATE OR REPLACE FUNCTION nomi_guard_file_asset_owner()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF OLD.owner_enterprise_id IS DISTINCT FROM NEW.owner_enterprise_id
+       AND current_user <> 'nomi_maintenance'
+    THEN
+        RAISE EXCEPTION 'file_asset owner is immutable outside nomi_maintenance';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_guard_file_asset_owner
+    BEFORE UPDATE ON file_asset
+    FOR EACH ROW EXECUTE FUNCTION nomi_guard_file_asset_owner();
+
+REVOKE INSERT ON file_asset FROM nomi_runtime;
+REVOKE INSERT ON file_asset_version FROM nomi_runtime;
+REVOKE UPDATE (owner_enterprise_id) ON file_asset FROM nomi_runtime;
+REVOKE UPDATE, DELETE ON file_asset_version FROM nomi_runtime;
+GRANT EXECUTE ON FUNCTION nomi_complete_upload_session(uuid, uuid, text, text)
+    TO nomi_runtime;
+
+-- Illustrative controlled entry point. The final signature is a design
+-- decision; it must validate the session token hash, enterprise writer
+-- membership, object checksum and target ownership in one transaction.
+CREATE OR REPLACE FUNCTION nomi_complete_upload_session(
+    session_token_hash text,
+    enterprise_id uuid,
+    object_sha256 text,
+    storage_key text
+) RETURNS uuid
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+    new_asset_id uuid;
+BEGIN
+    -- SELECT ... FROM enterprise_upload_session WHERE token_hash = ... FOR UPDATE;
+    -- Reject missing/expired/revoked/consumed/foreign session.
+    -- Verify storage object size/MIME/digest before insert.
+    INSERT INTO file_asset (owner_enterprise_id, ownership_scope, visibility)
+    VALUES (enterprise_id, 'enterprise_owned', 'private')
+    RETURNING id INTO new_asset_id;
+    -- INSERT INTO file_asset_version (...);
+    -- INSERT INTO file_asset_version_scan_state (..., 'pending', 'unavailable');
+    -- INSERT INTO supplier_attachment_scan_job (file_asset_version_id, ...);
+    RETURN new_asset_id;
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- 7. Canonical scan state with deterministic, fail-closed backfill
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE file_asset_version_scan_state (
+    file_asset_version_id UUID PRIMARY KEY
+        REFERENCES file_asset_version(id) ON DELETE RESTRICT,
+    scan_status VARCHAR(20) NOT NULL,
+    availability_status VARCHAR(20) NOT NULL,
+    provider_code VARCHAR(64),
+    policy_code VARCHAR(64) NOT NULL DEFAULT 'default_v1',
+    verdict_at TIMESTAMPTZ,
+    verified_at TIMESTAMPTZ,
+    last_scan_job_id UUID,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT ck_favss_scan_status CHECK (
+        scan_status IN ('not_scanned', 'pending', 'clean', 'infected', 'error', 'unknown')
+    ),
+    CONSTRAINT ck_favss_availability_status CHECK (
+        availability_status IN ('unavailable', 'available', 'quarantined')
+    ),
+    CONSTRAINT ck_favss_state_mapping CHECK (
+        (scan_status = 'clean' AND availability_status = 'available')
+        OR (scan_status = 'infected' AND availability_status = 'quarantined')
+        OR (scan_status IN ('not_scanned', 'pending', 'error', 'unknown')
+            AND availability_status = 'unavailable')
+    )
+);
+
+-- Deterministic backfill. This is a sketch, not executable as-is:
+-- 1) conflict precheck: for every version, count(DISTINCT scan_status) and
+--    count(DISTINCT attachment_status); any value > 1 -> fail closed with
+--    version_id, attachment_id and both statuses. Never use min()/max().
+-- 2) recognized single pairs:
+--    clean/available       -> clean/available
+--    infected/quarantined  -> infected/quarantined
+--    pending/unavailable   -> pending/unavailable
+--    error/unavailable     -> error/unavailable
+--    not_scanned/unavailable -> not_scanned/unavailable
+-- 3) any other single pair -> unknown/unavailable + reconciliation report.
+-- 4) no attachment -> not_scanned/unavailable; live queued/submitted job -> pending.
+-- 5) sha256 IS NULL -> not_scanned/unavailable; never clean until repaired.
+-- 6) rerun must be INSERT ... ON CONFLICT DO NOTHING with stable counts.
+
+-- ---------------------------------------------------------------------------
+-- 8. Scan job bound to the immutable version
+-- ---------------------------------------------------------------------------
+
+ALTER TABLE supplier_attachment_scan_job
+    ADD CONSTRAINT fk_scan_job_file_asset_version
+    FOREIGN KEY (file_asset_version_id)
+    REFERENCES file_asset_version(id)
+    ON DELETE RESTRICT;
+
+ALTER TABLE supplier_attachment_scan_job
+    ALTER COLUMN attachment_id DROP NOT NULL;
+
+ALTER TABLE supplier_attachment_scan_job
+    ADD CONSTRAINT ck_scan_job_subject
+    CHECK (attachment_id IS NOT NULL OR file_asset_version_id IS NOT NULL);
+
+CREATE UNIQUE INDEX uq_supplier_scan_job_version_attempt_session
+    ON supplier_attachment_scan_job (file_asset_version_id, attempt_number)
+    WHERE attachment_id IS NULL;
+
+-- Callback must verify:
+--   job.object_sha256 = attachment.sha256 = file_asset_version.sha256
+--                     = callback.object_sha256
+-- (attachment leg omitted only for session-only jobs) plus live lease and
+-- unique event id. A callback writes canonical state and the legacy
+-- attachment projection in the same transaction.
+
+-- ---------------------------------------------------------------------------
+-- 9. Product image validation against canonical owner/state (replaces 0021)
+-- ---------------------------------------------------------------------------
+
+CREATE OR REPLACE FUNCTION nomi_validate_product_image_asset()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM file_asset AS asset
+        JOIN file_asset_version AS version
+          ON version.id = NEW.file_asset_version_id
+         AND version.file_asset_id = asset.id
+         AND version.storage_key = NEW.storage_key
+        JOIN file_asset_version_scan_state AS scan
+          ON scan.file_asset_version_id = version.id
+        WHERE asset.id = NEW.file_asset_id
+          AND asset.ownership_scope = 'enterprise_owned'
+          AND asset.owner_enterprise_id = NEW.enterprise_id
+          AND asset.archived_at IS NULL
+          AND version.detected_mime_type IN ('image/jpeg', 'image/png')
+          AND scan.scan_status = 'clean'
+          AND scan.availability_status = 'available'
+    ) THEN
+        RAISE EXCEPTION
+            'product image must reference a clean available version owned by the product enterprise';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+-- The existing trigger trg_validate_product_image_asset calls this function;
+-- CREATE OR REPLACE changes its body without dropping the trigger. No
+-- supplier_application_attachment is required after this migration.
+
+-- ---------------------------------------------------------------------------
+-- 10. Reader contract and historical version policy (design notes)
+-- ---------------------------------------------------------------------------
+-- v_file_asset_version_access (view) should expose:
+--   asset id, owner_enterprise_id, visibility, archived_at,
+--   version id, version_no, storage_key, sha256, byte_size,
+--   original_name, detected_mime_type,
+--   scan_status, availability_status.
+-- All file-center/product-media readers use this contract. No route may join
+-- supplier_application_attachment to decide owner or clean state.
+--
+-- Partner/shared reader policy:
+--   * metadata: latest version only; do not return historical version IDs;
+--   * download: latest clean/available version only; explicit version_id that
+--     differs from the resolved latest clean version returns 404;
+--   * if the latest version is pending/error/infected, no fallback to an older
+--     clean version for partners; owner keeps historical access.
+--   * authorization + version resolution occur in one transaction; revocation
+--     applies to the next request (in-flight streams may finish).
+
+-- ---------------------------------------------------------------------------
+-- 11. Revision 3 prechecks (read-only)
+-- ---------------------------------------------------------------------------
+
+-- 11.1 Owner candidates: zero or more than one distinct candidate blocks.
+-- 11.2 Attachment metadata conflicts per version (file_name/MIME) block.
+-- 11.3 Scan state conflicts: count(DISTINCT scan_status) > 1 or
+--      count(DISTINCT attachment_status) > 1 per version blocks.
+-- 11.4 Versions with no attachment and no canonical state -> not_scanned.
+-- 11.5 sha256 NULL on any version referenced by attachment/job -> not clean.
+-- 11.6 product_image rows whose enterprise/asset/version disagree with the
+--      resolved owner or canonical state block until reconciled.
+-- 11.7 relation duplicate groups block before partial unique indexes.
+-- 11.8 every precheck must print row ids and counts and fail closed; no
+--      automatic repair is allowed.
