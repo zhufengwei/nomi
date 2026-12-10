@@ -2,17 +2,19 @@
 
 import { Alert, Button, Typography } from "antd";
 import { LockOutlined } from "@ant-design/icons";
-import { useSearchParams } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 export default function LoginPage() {
-  const params = useSearchParams();
   const [starting, setStarting] = useState(false);
-  const error = params.get("error");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    setError(new URLSearchParams(window.location.search).get("error") || "");
+  }, []);
 
   function startLogin() {
     setStarting(true);
-    window.location.href = "/api/auth/login";
+    window.location.assign("/api/auth/login");
   }
 
   return (
@@ -29,7 +31,8 @@ export default function LoginPage() {
         )}
         {error && error !== "oidc_not_configured" && (
           <Alert type="error" showIcon message="登录未完成"
-            description="请重新尝试；如持续失败，请联系平台管理员。" style={{ margin: "20px 0" }} />
+            description="认证流程未能完成，请重新尝试；如持续失败，请联系平台管理员。"
+            style={{ margin: "20px 0" }} />
         )}
         <Button type="primary" size="large" block icon={<LockOutlined />} loading={starting} onClick={startLogin}>
           使用企业账号登录
