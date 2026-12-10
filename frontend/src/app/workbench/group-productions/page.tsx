@@ -560,7 +560,7 @@ export default function GroupProductionsPage() {
                           <Button key="confirm" type="link" loading={busy} onClick={() => void decideParticipant(participant.participant_id, "confirm")}>确认</Button>,
                           <Button key="reject" type="link" danger loading={busy} onClick={() => void decideParticipant(participant.participant_id, "reject")}>拒绝</Button>,
                         ] : []),
-                        ...(participant.status === "confirmed" && !detailState.orders.some((order) => order.participant_id === participant.participant_id)
+                        ...(participant.status === "confirmed" && ["target_reached", "confirmed"].includes(detail.status) && !detailState.orders.some((order) => order.participant_id === participant.participant_id)
                           ? [<Button key="order" type="link" loading={busy} onClick={() => void createOrder(participant)}>创建订单</Button>]
                           : []),
                       ]}
