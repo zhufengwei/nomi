@@ -114,17 +114,22 @@ CREATE INDEX ix_file_asset_owner_enterprise
     ON file_asset (owner_enterprise_id, created_at DESC)
     WHERE owner_enterprise_id IS NOT NULL;
 
--- Owner changes require an explicit reviewed maintenance path.
+-- Owner is written once, by the verified upload-completion path, on INSERT.
+-- Any change on UPDATE (including NULL -> enterprise) requires the NOLOGIN
+-- maintenance role; ordinary runtime sessions cannot SET ROLE to it.
+-- The upload-completion entry point is a SECURITY DEFINER function owned by
+-- the migration role with a fixed search_path; runtime has no direct INSERT
+-- privilege on file_asset / file_asset_version (see section 9.1).
 CREATE OR REPLACE FUNCTION nomi_guard_file_asset_owner()
 RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
-    IF OLD.owner_enterprise_id IS NOT NULL
-       AND OLD.owner_enterprise_id IS DISTINCT FROM NEW.owner_enterprise_id
-       AND coalesce(current_setting('nomi.allow_asset_owner_change', true), 'off') <> 'on'
+    IF OLD.owner_enterprise_id IS DISTINCT FROM NEW.owner_enterprise_id
+       AND NOT (current_user = 'nomi_maintenance'
+                OR current_setting('is_superuser') = 'on')
     THEN
-        RAISE EXCEPTION 'file_asset owner is immutable without nomi.allow_asset_owner_change';
+        RAISE EXCEPTION 'file_asset owner is immutable outside the maintenance role';
     END IF;
     RETURN NEW;
 END;
@@ -134,6 +139,15 @@ CREATE TRIGGER trg_guard_file_asset_owner
     BEFORE UPDATE ON file_asset
     FOR EACH ROW
     EXECUTE FUNCTION nomi_guard_file_asset_owner();
+
+-- Draft permission boundary: the runtime role may read assets and update
+-- presentation fields, but it may not insert identity rows directly. The
+-- upload-completion function validates the session token, enterprise,
+-- object/checksum and clean-scan prerequisites before inserting.
+-- REVOKE INSERT, UPDATE (owner_enterprise_id) ON file_asset FROM nomi_runtime;
+-- REVOKE INSERT ON file_asset_version FROM nomi_runtime;
+-- GRANT EXECUTE ON FUNCTION nomi_complete_upload_session(uuid, uuid, text, text)
+--     TO nomi_runtime;
 
 -- ---------------------------------------------------------------------------
 -- 2. Version-level scan state
