@@ -119,10 +119,10 @@ async def invite_enterprise_member(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     manager_role = await _require_manager(session, account["id"], payload.enterprise_id)
-    if manager_role == "admin" and payload.membership_role != "viewer":
+    if manager_role == "admin" and payload.membership_role == "admin":
         raise HTTPException(
             status_code=403,
-            detail="Admins may invite viewer members; owners may invite other roles",
+            detail="Only an owner may invite an admin member",
         )
     target = await session.execute(
         text(
@@ -285,7 +285,7 @@ async def update_enterprise_member(
     actor_role = await _require_manager(session, account["id"], enterprise_id)
     await session.commit()
     async with session.begin():
-        await _require_manager(session, account["id"], enterprise_id)
+        actor_role = await _require_manager(session, account["id"], enterprise_id)
         result = await session.execute(
             text(
                 """
@@ -300,8 +300,9 @@ async def update_enterprise_member(
         member = result.mappings().one_or_none()
         if member is None:
             raise HTTPException(status_code=404, detail="Enterprise member not found")
-        if str(member["user_account_id"]) == account["id"]:
-            raise HTTPException(status_code=409, detail="Members cannot change their own membership")
+        is_self = str(member["user_account_id"]) == account["id"]
+        if is_self and actor_role != "owner":
+            raise HTTPException(status_code=409, detail="Admins cannot change their own membership")
         desired_role = payload.membership_role or member["membership_role"]
         desired_status = payload.membership_status or member["membership_status"]
         if actor_role == "admin" and (
