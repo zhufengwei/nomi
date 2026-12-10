@@ -272,6 +272,54 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
                     {"enterprise_id": listed_enterprise, "account_id": account_id},
                 )
 
+                # Legacy/inconsistent platform profile without the mandatory name
+                # field. It must not leak the enterprise or factory name through a
+                # location match; the API-level validator normally prevents this.
+                legacy_enterprise = connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise
+                            (legal_name, country_code, registered_city)
+                        VALUES ('Legacy Hidden Name Works', 'CN', 'Legacy Hidden City')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                enterprise_ids.append(str(legacy_enterprise))
+                legacy_factory = connection.execute(
+                    text(
+                        """
+                        INSERT INTO factory_profile (profile_name)
+                        VALUES ('Legacy Hidden Factory')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                factory_ids.append(str(legacy_factory))
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_factory_relation
+                            (enterprise_id, factory_profile_id, relation_type)
+                        VALUES (:enterprise_id, :factory_id, 'owner')
+                        """
+                    ),
+                    {"enterprise_id": legacy_enterprise, "factory_id": legacy_factory},
+                )
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_directory_profile
+                            (enterprise_id, visibility_scope, searchable_fields,
+                             updated_by_account_id)
+                        VALUES
+                            (:enterprise_id, 'platform', '["location"]'::jsonb,
+                             CAST(:account_id AS uuid))
+                        """
+                    ),
+                    {"enterprise_id": legacy_enterprise, "account_id": account_id},
+                )
+
             headers = {"Authorization": "Bearer workbench-token"}
             equipment_created = client.post(
                 f"/api/v1/workbench/factories/{owner_factory}/equipment",
@@ -384,6 +432,18 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
                 "Listed Huzhou Factory",
                 "Owner Huzhou Factory",
             ]
+
+            legacy_hidden = client.get(
+                "/api/v1/workbench/search",
+                params={
+                    "enterprise_id": str(owner_enterprise),
+                    "q": "Legacy Hidden City",
+                    "entity_type": "all",
+                },
+                headers=headers,
+            )
+            assert legacy_hidden.status_code == 200, legacy_hidden.text
+            assert legacy_hidden.json()["total"] == 0
 
             hidden = client.get(
                 "/api/v1/workbench/search",

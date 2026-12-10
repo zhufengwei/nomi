@@ -6,7 +6,7 @@ import {
 } from "antd";
 import { App as AntApp } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
 import { useAuth } from "@/components/auth-provider";
 
@@ -116,6 +116,7 @@ export default function GroupProductionsPage() {
   const [progressContextEnterpriseId, setProgressContextEnterpriseId] = useState<string | null>(null);
   const [productLoading, setProductLoading] = useState(false);
   const [selectedProductId, setSelectedProductId] = useState<string>();
+  const latestProductIdRef = useRef<string | null>(null);
   const [productDetailState, setProductDetailState] = useState<{ productId: string | null; detail: ProductDetail | null }>({ productId: null, detail: null });
   const productDetail = productDetailState.productId === selectedProductId ? productDetailState.detail : null;
   const [factoryId, setFactoryId] = useState<string>();
@@ -244,6 +245,7 @@ export default function GroupProductionsPage() {
     setDeliveryDate(null);
     setNotes("");
     setProductDetailState({ productId: null, detail: null });
+    latestProductIdRef.current = null;
     setCreateOpen(true);
     setProductLoading(true);
     try {
@@ -259,6 +261,7 @@ export default function GroupProductionsPage() {
   }
 
   async function chooseProduct(productId: string) {
+    latestProductIdRef.current = productId;
     setSelectedProductId(productId);
     setFactoryId(undefined);
     setModelId(undefined);
@@ -270,9 +273,11 @@ export default function GroupProductionsPage() {
       const result = await apiFetch<ProductDetail>(
         `workbench/products/${productId}?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`,
       );
-      setProductDetailState((currentState) => currentState.productId === productId ? { productId, detail: result } : currentState);
+      if (latestProductIdRef.current !== productId) return;
+      setProductDetailState({ productId, detail: result });
     } catch (reason) {
-      setProductDetailState((currentState) => currentState.productId === productId ? { productId, detail: null } : currentState);
+      if (latestProductIdRef.current !== productId) return;
+      setProductDetailState({ productId, detail: null });
       message.error(apiErrorMessage(reason));
     }
   }
@@ -306,6 +311,7 @@ export default function GroupProductionsPage() {
       setCreateContextEnterpriseId(null);
       setSelectedProductId(undefined);
       setProductDetailState({ productId: null, detail: null });
+      latestProductIdRef.current = null;
       await loadGroups(selectedEnterpriseId);
       message.success("拼单草稿已创建");
     } catch (reason) {
