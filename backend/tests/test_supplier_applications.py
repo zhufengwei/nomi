@@ -25,6 +25,9 @@ def test_supplier_application_draft_steps_and_ownership(monkeypatch) -> None:
 
     monkeypatch.setattr("app.core.auth.verify_identity_token", fake_verify)
     application_id = None
+    asset_id = None
+    version_id = None
+    attachment_id = None
 
     try:
         with TestClient(create_app()) as client:
@@ -36,6 +39,79 @@ def test_supplier_application_draft_steps_and_ownership(monkeypatch) -> None:
             assert created.status_code == 201, created.text
             application_id = created.json()["id"]
             assert created.json()["status"] == "draft"
+
+            # Seed one immutable private-file reference and verify submission snapshots it.
+            engine = create_engine(get_settings().database_url.replace("+asyncpg", "+psycopg"))
+            try:
+                with engine.begin() as connection:
+                    account_id = connection.execute(
+                        text(
+                            """
+                            SELECT id FROM user_account
+                            WHERE identity_provider = :provider AND subject_id = :subject
+                            """
+                        ),
+                        {"provider": provider_id, "subject": subject_a},
+                    ).scalar_one()
+                    asset_id = connection.execute(
+                        text(
+                            """
+                            INSERT INTO file_asset
+                                (storage_key, original_name, mime_type, byte_size, sha256,
+                                 uploaded_by_account_id, ownership_scope, visibility)
+                            VALUES
+                                (:key, 'site-photo.png', 'image/png', 128, :sha,
+                                 :account_id, 'applicant_owned', 'private')
+                            RETURNING id
+                            """
+                        ),
+                        {
+                            "key": f"test/{uuid4().hex}",
+                            "sha": "a" * 64,
+                            "account_id": account_id,
+                        },
+                    ).scalar_one()
+                    version_id = connection.execute(
+                        text(
+                            """
+                            INSERT INTO file_asset_version
+                                (file_asset_id, version_no, storage_key, sha256, byte_size)
+                            VALUES (:asset_id, 1, :key, :sha, 128)
+                            RETURNING id
+                            """
+                        ),
+                        {
+                            "asset_id": asset_id,
+                            "key": f"test-version/{uuid4().hex}",
+                            "sha": "a" * 64,
+                        },
+                    ).scalar_one()
+                    attachment_id = connection.execute(
+                        text(
+                            """
+                            INSERT INTO supplier_application_attachment
+                                (application_id, step_code, storage_key, file_name, mime_type,
+                                 file_size_bytes, uploaded_by_account_id, file_asset_id,
+                                 file_asset_version_id, attachment_category, attachment_status,
+                                 declared_mime_type, detected_mime_type, sha256, scan_status)
+                            VALUES
+                                (CAST(:application_id AS uuid), 'site_media', 'test/object',
+                                 'site-photo.png', 'image/png', 128, :account_id, :asset_id,
+                                 :version_id, 'evidence', 'pending_validation', 'image/png',
+                                 'image/png', :sha, 'pending')
+                            RETURNING id
+                            """
+                        ),
+                        {
+                            "application_id": application_id,
+                            "account_id": account_id,
+                            "asset_id": asset_id,
+                            "version_id": version_id,
+                            "sha": "a" * 64,
+                        },
+                    ).scalar_one()
+            finally:
+                engine.dispose()
             assert created.json()["current_revision_no"] == 0
 
             detail = client.get(
@@ -106,6 +182,12 @@ def test_supplier_application_draft_steps_and_ownership(monkeypatch) -> None:
             assert revisions.status_code == 200
             assert len(revisions.json()["items"]) == 1
             assert revisions.json()["items"][0]["payload"]["steps"]["enterprise"]["legal_name"] == "Nomi Test Manufacturing Ltd."
+            snap_attachments = revisions.json()["items"][0]["payload"]["attachments"]
+            assert len(snap_attachments) == 1
+            assert snap_attachments[0]["id"] == str(attachment_id)
+            assert snap_attachments[0]["file_asset_id"] == str(asset_id)
+            assert snap_attachments[0]["file_asset_version_id"] == str(version_id)
+            assert snap_attachments[0]["sha256"] == "a" * 64
 
             duplicate_submit = client.post(
                 f"/api/v1/supplier-applications/{application_id}/submit",
@@ -136,6 +218,19 @@ def test_supplier_application_draft_steps_and_ownership(monkeypatch) -> None:
         engine = create_engine(get_settings().database_url.replace("+asyncpg", "+psycopg"))
         with engine.begin() as connection:
             if application_id:
+                connection.execute(
+                    text("DELETE FROM supplier_application_attachment WHERE application_id = CAST(:id AS uuid)"),
+                    {"id": application_id},
+                )
+                if asset_id:
+                    connection.execute(
+                        text("DELETE FROM file_asset_version WHERE file_asset_id = :asset_id"),
+                        {"asset_id": asset_id},
+                    )
+                    connection.execute(
+                        text("DELETE FROM file_asset WHERE id = :asset_id"),
+                        {"asset_id": asset_id},
+                    )
                 connection.execute(
                     text("DELETE FROM supplier_application_step WHERE application_id = CAST(:id AS uuid)"),
                     {"id": application_id},
