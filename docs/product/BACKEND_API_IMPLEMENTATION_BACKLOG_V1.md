@@ -41,7 +41,7 @@
 
 ## 2. P0 — 企业成员管理 API
 
-**原因**：已有 `enterprise_membership` 表及 owner/admin/editor/viewer、invited/active/suspended/revoked 状态，但当前没有企业成员管理路由；未发现独立 invitation token/expiry 表。WB-22~24 无法完整启用。
+**状态（2026-12-10）**：已新增 `workbench_members.py` 并注册，覆盖成员列表、邀请、待处理邀请、接受/拒绝、角色和状态变更；PostgreSQL 集成测试验证 owner 保护与跨账号接受。复用 `enterprise_membership`，当前一期仅邀请已注册且邮箱已验证的 NOMI 账号，不新增邀请 token 表，也不发送外部邮件。
 
 ### 建议接口
 | 方法 | 路径 | 用途 |
@@ -56,7 +56,7 @@
 
 ### 规则
 - 复用现有 enterprise_membership，不新建重复成员主表；角色沿用 owner/admin/editor/viewer。
-- invitation 状态可在 membership 中表示，但安全邀请需要一次性 token hash、expires_at、revoked_at、accepted_at 等生命周期数据；先确认是否新增独立 invitation 表。
+- 复用 membership_status='invited' 作为待处理邀请；邀请对象必须先有 NOMI 账号，且 `user_account.email` 仅存放身份提供方验证过的邮箱。接受/拒绝要求当前登录 account_id 与邀请行 user_account_id 完全匹配。\n- 当前不发送外部邮件，也不生成可转发的 bearer invitation token；邀请在被邀请人登录后出现在站内待处理列表。若未来支持未注册邮箱邀请或邮件发送，再评估独立 invitation 表、token hash 和 expiry。
 - 只有 owner/admin 可管理成员；操作者不得授予高于自身可授予范围的角色。
 - 最后一个 active owner 不得被移除或降级。
 - 邀请令牌一次性、限时、不可明文写日志；重复邀请有幂等处理。
@@ -179,7 +179,7 @@ viewer 无写权限；跨企业成员不可见；邀请过期/撤销不可接受
 
 ## 8. 实施顺序与交付门槛
 
-1. P0 产品媒体 API 与企业成员管理 API：先完善契约、权限、测试，再开发。
+1. P0 产品媒体 API：解决 file_asset/product_image 双轨关系后开发；企业成员 API 初版已实现并进入 CI/集成验证。
 2. P1 文件中心与拼单：拼单 API 已有初版实现并进入验证；下一步先补 PostgreSQL 集成/租户隔离测试，再转入文件中心 API。
 3. P1 平台供应商目录：明确“入库供应商”查询口径和授权披露。
 4. P2 dashboard 与审计检索。
@@ -192,6 +192,6 @@ viewer 无写权限；跨企业成员不可见；邀请过期/撤销不可接受
 - 生产拼单 4 张业务表已在 0013 migration 中存在；API 任务是实现，不是新增表。
 - 通用文件资产 file_asset、file_asset_version、file_asset_relation 已在初始 SQL 存在；当前申请上传意图是 application 专用。
 - product_image 已存在且 GET 可读；缺写接口，且需解决 product_image.storage_key 与 file_asset/version 双轨关系。
-- enterprise_membership 已存在；缺成员管理 API 和完整邀请 token 生命周期。
+- enterprise_membership 已存在；成员管理 API 初版已实现。当前只支持已注册且邮箱已验证账号的站内邀请，未支持外部邮件投递和未注册邮箱邀请。
 - ProductCreate 有嵌套型号/规格/MOQ/价格阶梯，ProductUpdate 只有基础字段更新，编辑 API 需补齐。
 
