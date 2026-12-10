@@ -25,6 +25,7 @@ interface GroupRow {
   title: string;
   product_name_snapshot: string;
   target_quantity: string | number;
+  minimum_quantity: string | number;
   confirmed_quantity: string | number;
   quantity_unit: string;
   status: string;
