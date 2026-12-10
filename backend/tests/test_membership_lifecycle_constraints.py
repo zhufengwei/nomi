@@ -198,3 +198,117 @@ def test_membership_lifecycle_constraints_and_events() -> None:
             connection.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
         finally:
             transaction.rollback()
+
+
+def test_concurrent_owner_demotions_cannot_leave_zero_owners() -> None:
+    import threading
+
+    engine = _engine()
+    suffix = uuid4().hex
+    with engine.begin() as connection:
+        enterprise = connection.execute(
+            text(
+                """
+                INSERT INTO enterprise (legal_name, country_code)
+                VALUES (:name, 'CN') RETURNING id
+                """
+            ),
+            {"name": f"Concurrent Owner {suffix}"},
+        ).scalar_one()
+    account_ids = []
+    membership_ids = []
+    with engine.begin() as connection:
+        for index in range(2):
+            account_id = connection.execute(
+                text(
+                    """
+                    INSERT INTO user_account (identity_provider, subject_id)
+                    VALUES ('test', :subject) RETURNING id
+                    """
+                ),
+                {"subject": f"concurrent-owner-{index}-{suffix}"},
+            ).scalar_one()
+            account_ids.append(account_id)
+            membership_ids.append(
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_membership
+                            (user_account_id, enterprise_id, membership_role,
+                             membership_status, joined_at)
+                        VALUES (:account_id, :enterprise_id, 'owner', 'active', now())
+                        RETURNING id
+                        """
+                    ),
+                    {"account_id": account_id, "enterprise_id": enterprise},
+                ).scalar_one()
+            )
+
+    barrier = threading.Barrier(2)
+    outcomes: list[str] = []
+
+    def demote(membership_id):
+        with engine.connect() as connection:
+            transaction = connection.begin()
+            try:
+                connection.execute(
+                    text(
+                        """
+                        UPDATE enterprise_membership
+                        SET membership_role = 'viewer'
+                        WHERE id = :membership_id
+                        """
+                    ),
+                    {"membership_id": membership_id},
+                )
+                barrier.wait(timeout=10)
+                transaction.commit()
+                outcomes.append("committed")
+            except (IntegrityError, ProgrammingError):
+                transaction.rollback()
+                outcomes.append("rejected")
+
+    threads = [threading.Thread(target=demote, args=(membership_id,)) for membership_id in membership_ids]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=20)
+
+    try:
+        with engine.connect() as connection:
+            owner_count = connection.execute(
+                text(
+                    """
+                    SELECT count(*) FROM enterprise_membership
+                    WHERE enterprise_id = :enterprise_id
+                      AND membership_role = 'owner'
+                      AND membership_status = 'active'
+                    """
+                ),
+                {"enterprise_id": enterprise},
+            ).scalar_one()
+        assert sorted(outcomes) in (["committed", "rejected"], ["rejected", "rejected"])
+        assert owner_count >= 1
+    finally:
+        with engine.begin() as connection:
+            connection.execute(
+                text("SELECT set_config('nomi.allow_owner_removal', 'on', true)")
+            )
+            connection.execute(
+                text("DELETE FROM enterprise_membership_event WHERE enterprise_id = :enterprise_id"),
+                {"enterprise_id": enterprise},
+            )
+            connection.execute(
+                text("DELETE FROM enterprise_membership WHERE enterprise_id = :enterprise_id"),
+                {"enterprise_id": enterprise},
+            )
+            connection.execute(
+                text("DELETE FROM enterprise WHERE id = :enterprise_id"),
+                {"enterprise_id": enterprise},
+            )
+            for account_id in account_ids:
+                connection.execute(
+                    text("DELETE FROM user_account WHERE id = :account_id"),
+                    {"account_id": account_id},
+                )
+        engine.dispose()
