@@ -115,11 +115,36 @@ def upgrade() -> None:
             "Run backend/scripts/audit_product_image_assets.sql and reconcile."
         )
 
+    duplicate_assets = bind.execute(
+        sa.text(
+            """
+            SELECT count(*)
+            FROM (
+                SELECT file_asset_id
+                FROM product_image
+                GROUP BY file_asset_id
+                HAVING count(*) > 1
+            ) AS duplicates
+            """
+        )
+    ).scalar_one()
+    if duplicate_assets:
+        raise RuntimeError(
+            "Cannot bind product images to file assets: "
+            f"{duplicate_assets} file_asset(s) are bound to more than one product image. "
+            "Run backend/scripts/audit_product_image_assets.sql and reconcile explicitly."
+        )
+
     op.alter_column("product_image", "enterprise_id", nullable=False)
     op.alter_column("product_image", "file_asset_id", nullable=False)
     op.alter_column("product_image", "file_asset_version_id", nullable=False)
     # file_asset_version(id, file_asset_id) is already unique from
     # 0003_attachment_metadata (uq_file_asset_version_id_asset); reuse it.
+    op.create_unique_constraint(
+        "uq_product_image_file_asset",
+        "product_image",
+        ["file_asset_id"],
+    )
     op.create_foreign_key(
         "fk_product_image_product_enterprise",
         "product_image",

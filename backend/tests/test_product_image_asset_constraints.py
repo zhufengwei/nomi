@@ -229,6 +229,38 @@ def test_product_image_requires_clean_enterprise_attachment() -> None:
                 storage_key=storage_a,
             )
 
+            # The same file asset cannot be bound twice, even through a different
+            # clean version and storage key. This is a database invariant, not
+            # only the API duplicate SELECT.
+            storage_a2 = f"{storage_a}-v2"
+            version_a2 = _scalar(
+                connection,
+                """
+                INSERT INTO file_asset_version
+                    (file_asset_id, version_no, storage_key, byte_size)
+                VALUES (:file_asset_id, 2, :storage_key, 128)
+                RETURNING id
+                """,
+                {"file_asset_id": asset_a, "storage_key": storage_a2},
+            )
+            _attachment(
+                connection,
+                application_a,
+                uploader,
+                asset_a,
+                version_a2,
+                scan_status="clean",
+            )
+            with pytest.raises(IntegrityError), connection.begin_nested():
+                _insert_image(
+                    connection,
+                    product_id=product_a,
+                    enterprise_id=enterprise_a,
+                    asset_id=asset_a,
+                    version_id=version_a2,
+                    storage_key=storage_a2,
+                )
+
             # Cross-enterprise asset: product A cannot attach enterprise B's asset.
             with pytest.raises((IntegrityError, ProgrammingError)), connection.begin_nested():
                 _insert_image(

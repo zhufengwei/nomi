@@ -50,6 +50,28 @@ WHERE NOT EXISTS (
       AND attachment.deleted_at IS NULL
 );
 
+SELECT 'product_image_file_asset_duplicate' AS finding, count(*) AS row_count
+FROM (
+    SELECT file_asset_id
+    FROM product_image
+    GROUP BY file_asset_id
+    HAVING count(*) > 1
+) AS duplicates;
+
+SELECT image.file_asset_id,
+       image.id AS product_image_id,
+       image.product_id,
+       image.storage_key,
+       image.created_at
+FROM product_image AS image
+WHERE image.file_asset_id IS NOT NULL
+  AND (
+      SELECT count(*)
+      FROM product_image AS image2
+      WHERE image2.file_asset_id = image.file_asset_id
+  ) > 1
+ORDER BY image.file_asset_id, image.created_at, image.id;
+
 SELECT 'product_image_cross_enterprise_product' AS finding, count(*) AS row_count
 FROM product_image AS image
 JOIN product AS product ON product.id = image.product_id

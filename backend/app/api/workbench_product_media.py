@@ -5,6 +5,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import StreamingResponse
@@ -291,42 +292,48 @@ async def bind_product_image(
                 text("UPDATE product_image SET is_primary = FALSE WHERE product_id = :product_id"),
                 {"product_id": product_id},
             )
-        result = await session.execute(
-            text(
-                """
-                INSERT INTO product_image
-                    (product_id, enterprise_id, model_id, variant_id,
-                     file_asset_id, file_asset_version_id, storage_key,
-                     original_filename, mime_type, size_bytes, checksum_sha256,
-                     caption, sort_order, is_primary)
-                VALUES
-                    (:product_id, :enterprise_id, :model_id, :variant_id,
-                     :file_asset_id, :file_asset_version_id, :storage_key,
-                     :filename, :mime_type, :size_bytes, :sha256,
-                     :caption, :sort_order, :is_primary)
-                RETURNING id::text AS image_id, product_id::text AS product_id,
-                          model_id::text AS model_id, variant_id::text AS variant_id,
-                          original_filename, mime_type, size_bytes, checksum_sha256,
-                          caption, sort_order, is_primary, created_at
-                """
-            ),
-            {
-                "product_id": product_id,
-                "enterprise_id": payload.enterprise_id,
-                "model_id": payload.model_id,
-                "variant_id": payload.variant_id,
-                "file_asset_id": payload.file_asset_id,
-                "file_asset_version_id": payload.file_asset_version_id,
-                "storage_key": asset["storage_key"],
-                "filename": asset["original_name"],
-                "mime_type": asset["detected_mime_type"],
-                "size_bytes": asset["byte_size"],
-                "sha256": asset["sha256"],
-                "caption": payload.caption,
-                "sort_order": payload.sort_order,
-                "is_primary": payload.is_primary,
-            },
-        )
+        try:
+            result = await session.execute(
+                text(
+                    """
+                    INSERT INTO product_image
+                        (product_id, enterprise_id, model_id, variant_id,
+                         file_asset_id, file_asset_version_id, storage_key,
+                         original_filename, mime_type, size_bytes, checksum_sha256,
+                         caption, sort_order, is_primary)
+                    VALUES
+                        (:product_id, :enterprise_id, :model_id, :variant_id,
+                         :file_asset_id, :file_asset_version_id, :storage_key,
+                         :filename, :mime_type, :size_bytes, :sha256,
+                         :caption, :sort_order, :is_primary)
+                    RETURNING id::text AS image_id, product_id::text AS product_id,
+                              model_id::text AS model_id, variant_id::text AS variant_id,
+                              original_filename, mime_type, size_bytes, checksum_sha256,
+                              caption, sort_order, is_primary, created_at
+                    """
+                ),
+                {
+                    "product_id": product_id,
+                    "enterprise_id": payload.enterprise_id,
+                    "model_id": payload.model_id,
+                    "variant_id": payload.variant_id,
+                    "file_asset_id": payload.file_asset_id,
+                    "file_asset_version_id": payload.file_asset_version_id,
+                    "storage_key": asset["storage_key"],
+                    "filename": asset["original_name"],
+                    "mime_type": asset["detected_mime_type"],
+                    "size_bytes": asset["byte_size"],
+                    "sha256": asset["sha256"],
+                    "caption": payload.caption,
+                    "sort_order": payload.sort_order,
+                    "is_primary": payload.is_primary,
+                },
+            )
+        except IntegrityError:
+            raise HTTPException(
+                status_code=409,
+                detail="This image asset is already attached to a product",
+            ) from None
         relation = await session.execute(
             text(
                 """

@@ -283,6 +283,17 @@ def test_clean_application_asset_can_be_bound_and_served_as_product_image(monkey
             )
             assert bound.status_code == 201, bound.text
             image_id = bound.json()["image_id"]
+
+            duplicate_bind = client.post(
+                f"/api/v1/workbench/products/{product_id}/images",
+                headers=headers,
+                json={
+                    "enterprise_id": str(enterprise_id),
+                    "file_asset_id": str(asset_id),
+                    "file_asset_version_id": str(version_id),
+                },
+            )
+            assert duplicate_bind.status_code == 409, duplicate_bind.text
             assert bound.json()["is_primary"] is True
 
             images = client.get(
@@ -433,9 +444,6 @@ def test_clean_application_asset_can_be_bound_and_served_as_product_image(monkey
                 connection.execute(
                     text("DELETE FROM product WHERE id = :id"),
                     {"id": product_id},
-                )
-                connection.execute(
-                    text("SELECT set_config('nomi.allow_owner_removal', 'on', true)")
                 )
                 connection.execute(
                     text("DELETE FROM enterprise_membership WHERE enterprise_id = :id"),
