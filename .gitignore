@@ -25,7 +25,7 @@ coverage/
 # Local data and uploads
 data/
 uploads/
-storage/
+/storage/
 *.sqlite
 *.db
 
