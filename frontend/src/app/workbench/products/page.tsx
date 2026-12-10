@@ -1,6 +1,8 @@
 "use client";
 
-import { Alert, Table, Tag, Typography } from "antd";
+import {
+  Alert, Descriptions, Drawer, Image, List, Space, Spin, Table, Tag, Typography,
+} from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useEffect, useState } from "react";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
@@ -18,7 +20,38 @@ interface ProductRow {
   price_tier_count: number;
   updated_at: string;
 }
-
+interface ProductImage {
+  image_id: string;
+  original_filename: string;
+  caption?: string | null;
+  is_primary: boolean;
+  sort_order: number;
+}
+interface ProductVariant {
+  variant_id: string;
+  variant_code?: string | null;
+  variant_name?: string | null;
+  specifications: { attribute_name: string; attribute_value: string; unit_code?: string | null }[];
+}
+interface ProductModel {
+  model_id: string;
+  model_code?: string | null;
+  model_name?: string | null;
+  variants: ProductVariant[];
+}
+interface ProductDetail {
+  product_id: string;
+  product_name: string;
+  description?: string | null;
+  material?: string | null;
+  brand_name?: string | null;
+  categories: { category_id: string; category_name: string }[];
+  factories: { factory_id: string; factory_name: string; production_relation_type: string; relation_status: string }[];
+  models: ProductModel[];
+  moqs: { moq_id: string; model_id?: string | null; variant_id?: string | null; minimum_quantity: string | number; unit_code: string; note?: string | null }[];
+  price_tiers: { price_tier_id: string; minimum_quantity: string | number; maximum_quantity?: string | number | null; currency_code: string; price_amount: string | number; price_unit_code: string; visibility_scope: string }[];
+  images: ProductImage[];
+}
 interface ProductState {
   enterpriseId: string | null;
   items: ProductRow[];
@@ -28,6 +61,10 @@ interface ProductState {
 export default function ProductsPage() {
   const { selectedEnterpriseId } = useAuth();
   const [state, setState] = useState<ProductState>({ enterpriseId: null, items: [], error: "" });
+  const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<ProductDetail | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState("");
 
   useEffect(() => {
     if (!selectedEnterpriseId) return;
@@ -39,6 +76,24 @@ export default function ProductsPage() {
       });
     return () => { active = false; };
   }, [selectedEnterpriseId]);
+
+  async function openProduct(productId: string) {
+    if (!selectedEnterpriseId) return;
+    setSelectedProductId(productId);
+    setDetail(null);
+    setDetailError("");
+    setDetailLoading(true);
+    try {
+      const result = await apiFetch<ProductDetail>(
+        `workbench/products/${productId}?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`,
+      );
+      setDetail(result);
+    } catch (reason) {
+      setDetailError(apiErrorMessage(reason));
+    } finally {
+      setDetailLoading(false);
+    }
+  }
 
   const current = state.enterpriseId === selectedEnterpriseId;
   const items = current ? state.items : [];
@@ -60,15 +115,87 @@ export default function ProductsPage() {
       <div className="page-heading">
         <div>
           <Typography.Title level={2}>产品中心</Typography.Title>
-          <Typography.Paragraph>维护产品、型号、规格、MOQ 与价格披露资料。</Typography.Paragraph>
+          <Typography.Paragraph>查看企业产品目录、型号规格、MOQ、价格披露与产品图片。</Typography.Paragraph>
         </div>
-        <Tag color="blue">企业私有资料</Tag>
+        <Tag color="blue">企业内部资料</Tag>
       </div>
       {error && <Alert className="page-error" type="error" showIcon message={error} />}
       <div className="content-panel">
-        <div className="panel-toolbar"><strong>产品目录</strong><span className="page-note">共 {items.length} 项</span></div>
-        <Table rowKey="product_id" columns={columns} dataSource={items} loading={loading} pagination={{ pageSize: 10 }} scroll={{ x: 900 }} />
+        <div className="panel-toolbar"><strong>产品目录</strong><span className="page-note">共 {items.length} 项 · 点击产品查看详情</span></div>
+        <Table
+          rowKey="product_id"
+          columns={columns}
+          dataSource={items}
+          loading={loading}
+          pagination={{ pageSize: 10 }}
+          scroll={{ x: 900 }}
+          onRow={(record) => ({ onClick: () => void openProduct(record.product_id), style: { cursor: "pointer" } })}
+        />
       </div>
+      <Drawer
+        title={detail?.product_name || "产品详情"}
+        open={Boolean(selectedProductId)}
+        onClose={() => { setSelectedProductId(null); setDetail(null); }}
+        width={760}
+      >
+        {detailLoading ? <Spin /> : detailError ? <Alert type="error" showIcon message={detailError} /> : detail ? (
+          <Space direction="vertical" size={22} style={{ width: "100%" }}>
+            <Descriptions column={1} size="small" bordered items={[
+              { key: "name", label: "产品名称", children: detail.product_name },
+              { key: "category", label: "产品分类", children: detail.categories.map((item) => item.category_name).join("、") || "未分类" },
+              { key: "material", label: "材质", children: detail.material || "未填写" },
+              { key: "brand", label: "品牌", children: detail.brand_name || "未填写" },
+              { key: "description", label: "产品描述", children: detail.description || "未填写" },
+            ]} />
+            <section>
+              <Typography.Title level={5}>实际生产工厂</Typography.Title>
+              {detail.factories.length ? <List size="small" dataSource={detail.factories} renderItem={(item) => <List.Item>{item.factory_name}<Tag>{item.production_relation_type}</Tag></List.Item>} /> : <Typography.Text type="secondary">尚未关联工厂</Typography.Text>}
+            </section>
+            <section>
+              <Typography.Title level={5}>产品图片</Typography.Title>
+              <div className="product-image-grid">
+                {detail.images.map((item) => (
+                  <div key={item.image_id} className="product-image-item">
+                    <Image
+                      width={112}
+                      height={84}
+                      style={{ objectFit: "cover" }}
+                      src={`/api/backend/workbench/products/${detail.product_id}/images/${item.image_id}/content?enterprise_id=${encodeURIComponent(selectedEnterpriseId || "")}`}
+                      alt={item.caption || item.original_filename}
+                    />
+                    <div className="table-subtext">{item.caption || item.original_filename}</div>
+                    {item.is_primary && <Tag color="blue">主图</Tag>}
+                  </div>
+                ))}
+                {!detail.images.length && <Typography.Text type="secondary">尚未上传产品图片</Typography.Text>}
+              </div>
+            </section>
+            <section>
+              <Typography.Title level={5}>型号与规格</Typography.Title>
+              {detail.models.length ? detail.models.map((model) => (
+                <div className="detail-subsection" key={model.model_id}>
+                  <strong>{model.model_code || "未设置型号编码"} · {model.model_name || "未命名型号"}</strong>
+                  {model.variants.map((variant) => (
+                    <div className="variant-line" key={variant.variant_id}>
+                      <div>{variant.variant_code || "—"} · {variant.variant_name || "未命名规格"}</div>
+                      <div className="table-subtext">{variant.specifications.map((spec) => `${spec.attribute_name}: ${spec.attribute_value}${spec.unit_code ? ` ${spec.unit_code}` : ""}`).join(" / ") || "未填写规格参数"}</div>
+                    </div>
+                  ))}
+                </div>
+              )) : <Typography.Text type="secondary">尚未登记型号</Typography.Text>}
+            </section>
+            <section>
+              <Typography.Title level={5}>最小起订量（MOQ）</Typography.Title>
+              {detail.moqs.length ? <List size="small" dataSource={detail.moqs} renderItem={(item) => <List.Item>{item.minimum_quantity} {item.unit_code}{item.note ? <span className="table-subtext">{item.note}</span> : null}</List.Item>} /> : <Typography.Text type="secondary">未设置 MOQ</Typography.Text>}
+            </section>
+            <section>
+              <Typography.Title level={5}>价格阶梯</Typography.Title>
+              {detail.price_tiers.length ? <List size="small" dataSource={detail.price_tiers} renderItem={(item) => <List.Item><Space wrap>{item.minimum_quantity}{item.maximum_quantity ? `–${item.maximum_quantity}` : "+"} · {item.currency_code} {item.price_amount}/{item.price_unit_code}<Tag>{item.visibility_scope}</Tag></Space></List.Item>} /> : <Typography.Text type="secondary">未设置价格阶梯</Typography.Text>}
+              <Typography.Paragraph className="page-note">价格信息仅按企业设置的披露范围对外展示。</Typography.Paragraph>
+            </section>
+          </Space>
+        ) : null}
+      </Drawer>
     </>
   );
 }
