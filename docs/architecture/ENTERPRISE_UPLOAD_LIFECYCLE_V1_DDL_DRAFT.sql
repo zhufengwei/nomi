@@ -1,8 +1,10 @@
 -- Enterprise Upload Lifecycle V1 — DDL DRAFT
 --
 -- STATUS: DESIGN ONLY. NOT EXECUTED. NOT ALEMBIC-MANAGED. DO NOT RUN.
--- Revision 4 (2026-12-11). Baseline: PR #8 branch at PR #6 HEAD 8fcb02e;
+-- Revision 4 (2026-12-11). Baseline: PR #8 branch at PR #6 HEAD 569ea27;
 -- PR #6 base / PR #2 HEAD 2e40d626; migration chain ends at 0024_file_visibility_shared.
+-- Previous revision-4 head before this rebase: 23d32a1 (backup ref
+-- backup/pr8-before-rev4-rebase-23d32a1).
 --
 -- This file is a single, ordered, self-consistent candidate DDL. It replaces
 -- every earlier draft section (§0–§11 of revision 3). There is exactly one
