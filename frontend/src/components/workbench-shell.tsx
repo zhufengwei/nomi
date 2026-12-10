@@ -53,6 +53,7 @@ interface PendingInvitation {
 function NoOrganizationPanel() {
   const { refreshOrganizations, logout } = useAuth();
   const { message } = AntApp.useApp();
+  const router = useRouter();
   const [state, setState] = useState<{ items: PendingInvitation[]; error: string; loaded: boolean }>({
     items: [], error: "", loaded: false,
   });
@@ -93,7 +94,7 @@ function NoOrganizationPanel() {
 
   async function handleLogout() {
     await logout();
-    window.location.assign("/login");
+    router.replace("/login");
   }
 
   return (
