@@ -60,7 +60,30 @@ class ProductImageUpdate(BaseModel):
     def require_update(self):
         if not self.model_fields_set:
             raise ValueError("At least one image field must be updated")
+        for field in ("sort_order", "is_primary"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null")
         return self
+
+
+async def _require_member(
+    session: AsyncSession,
+    account_id: str,
+    enterprise_id: UUID,
+) -> None:
+    result = await session.execute(
+        text(
+            """
+            SELECT 1 FROM enterprise_membership
+            WHERE user_account_id = CAST(:account_id AS uuid)
+              AND enterprise_id = :enterprise_id
+              AND membership_status = 'active'
+            """
+        ),
+        {"account_id": account_id, "enterprise_id": enterprise_id},
+    )
+    if result.scalar_one_or_none() is None:
+        raise HTTPException(status_code=403, detail="Active enterprise membership required")
 
 
 async def _product_row(
@@ -195,6 +218,8 @@ async def bind_product_image(
               AND a.attachment_status = 'available'
               AND a.scan_status = 'clean'
               AND a.detected_mime_type IN ('image/jpeg', 'image/png')
+              AND fa.ownership_scope = 'enterprise_owned'
+              AND fa.archived_at IS NULL
             LIMIT 1
             """
         ),
@@ -217,6 +242,12 @@ async def bind_product_image(
         await _assert_model_variant(
             session, product_id, payload.model_id, payload.variant_id
         )
+        duplicate = await session.execute(
+            text("SELECT 1 FROM product_image WHERE storage_key = :storage_key"),
+            {"storage_key": asset["storage_key"]},
+        )
+        if duplicate.scalar_one_or_none() is not None:
+            raise HTTPException(status_code=409, detail="This image asset is already attached to a product")
         if payload.is_primary:
             await session.execute(
                 text("UPDATE product_image SET is_primary = FALSE WHERE product_id = :product_id"),
@@ -287,7 +318,7 @@ async def list_product_images(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    await _require_writer(session, account["id"], enterprise_id)
+    await _require_member(session, account["id"], enterprise_id)
     await _product_row(session, product_id, enterprise_id)
     result = await session.execute(
         text(
@@ -372,6 +403,8 @@ async def delete_product_image(
     await _product_row(session, product_id, enterprise_id)
     await session.commit()
     async with session.begin():
+        await _require_writer(session, account["id"], enterprise_id)
+        await _product_row(session, product_id, enterprise_id)
         result = await session.execute(
             text(
                 """
@@ -409,15 +442,18 @@ async def download_product_image(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> StreamingResponse:
-    await _membership_role_for_image(session, account["id"], enterprise_id)
+    await _require_member(session, account["id"], enterprise_id)
     result = await session.execute(
         text(
             """
             SELECT pi.storage_key, pi.original_filename, pi.mime_type
             FROM product_image pi
+            JOIN product p ON p.id = pi.product_id AND p.enterprise_id = :enterprise_id
             JOIN file_asset_version fav ON fav.storage_key = pi.storage_key
             JOIN file_asset fa ON fa.id = fav.file_asset_id
             WHERE pi.id = :image_id AND pi.product_id = :product_id
+              AND fa.ownership_scope = 'enterprise_owned'
+              AND fa.archived_at IS NULL
               AND EXISTS (
                   SELECT 1
                   FROM supplier_application_attachment a
@@ -458,9 +494,3 @@ async def download_product_image(
     )
 
 
-async def _membership_role_for_image(
-    session: AsyncSession,
-    account_id: str,
-    enterprise_id: UUID,
-) -> None:
-    await _require_writer(session, account_id, enterprise_id)
