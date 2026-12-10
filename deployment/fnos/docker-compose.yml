@@ -78,6 +78,33 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  frontend:
+    build:
+      # 前端镜像需要仓库根的上下文；Dockerfile 放在本目录。
+      context: ../..
+      dockerfile: deployment/fnos/frontend.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      # 容器内经 Docker 网络访问 API，不能用 127.0.0.1。
+      NOMI_API_BASE_URL: http://api:8000
+      NOMI_OIDC_AUTHORIZATION_ENDPOINT: ${NOMI_OIDC_AUTHORIZATION_ENDPOINT:-}
+      NOMI_OIDC_TOKEN_ENDPOINT: ${NOMI_OIDC_TOKEN_ENDPOINT:-}
+      NOMI_OIDC_CLIENT_ID: ${NOMI_OIDC_CLIENT_ID:-}
+      NOMI_OIDC_ISSUER: ${NOMI_OIDC_ISSUER:-}
+      NOMI_OIDC_REDIRECT_URI: ${NOMI_OIDC_REDIRECT_URI:-}
+      NOMI_OIDC_SCOPE: ${NOMI_OIDC_SCOPE:-openid profile email}
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   nomi_postgres_data:
     # 固定卷名，项目目录改名或迁移时不至于丢数据库。

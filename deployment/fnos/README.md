@@ -16,7 +16,8 @@
 
 | 文件 | 用途 |
 |---|---|
-| `docker-compose.yml` | API + PostgreSQL 16 |
+| `docker-compose.yml` | API + PostgreSQL 16 + Next.js 前端 |
+| `frontend.Dockerfile` | 前端生产镜像（构建上下文为仓库根） |
 | `.env.example` | 环境变量模板 |
 | `backup.sh` | 数据库 + 附件备份 |
 
@@ -56,10 +57,11 @@ tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 32; echo
 其余变量：
 
 - `API_PORT`：默认 8000，确认 NAS 上未被占用（`ss -lntp | grep 8000`）；
+- `FRONTEND_PORT`：前端默认 3000；
 - `POSTGRES_PORT`：默认 55432，避开 NAS（如飞牛）自带的 PostgreSQL 5432，只绑定 `127.0.0.1`；
 - `NOMI_DATA_DIR`：附件目录，默认 `./data`，建议放到存储池上的固定路径；
-- `CORS_ORIGINS`：浏览器前端来源白名单，没有前端时保持 `[]`；
-- `OIDC_*`：身份提供方配置，见第 5 节；
+- `CORS_ORIGINS`：浏览器直连 API 时的来源白名单；使用自带前端时保持 `[]`；
+- `OIDC_*` 与 `NOMI_OIDC_*`：身份提供方配置，见第 5 节；
 - `TZ`：默认 `Asia/Shanghai`。
 
 ## 3. 准备附件目录权限
@@ -82,21 +84,26 @@ docker compose ps
 docker compose logs -f api
 ```
 
-首次启动会拉取镜像、构建 API 并自动执行 `alembic upgrade head`（约 88 张表），
+首次启动会拉取镜像、构建前端与 API，并自动执行 `alembic upgrade head`（约 88 张表），
 需要几分钟。看到 `Uvicorn running` 且健康检查通过即可：
 
 ```bash
 curl http://127.0.0.1:8000/api/v1/health
 curl http://127.0.0.1:8000/api/v1/health/db
+curl -I http://127.0.0.1:3000/login
 ```
 
 局域网其他设备访问 `http://<NAS-IP>:8000/api/v1/health`。
 
 ## 5. 身份与扫描器（可选，但业务必需）
 
-- **OIDC**：在 NAS 上或内网部署 Authentik / Keycloak，把 issuer、audience、
-  JWKS URL 填入 `.env` 的 `OIDC_ISSUER`、`OIDC_AUDIENCE`、`OIDC_JWKS_URL`，
-  然后 `docker compose up -d api` 重启。未配置时业务接口返回 401/503，属预期。
+- **OIDC**：在 NAS 上或内网部署 Authentik / Keycloak，需要同时配置两套：
+  后端 `OIDC_ISSUER`、`OIDC_AUDIENCE`、`OIDC_JWKS_URL`（校验 ID Token 签名与
+  claims），以及前端 `NOMI_OIDC_AUTHORIZATION_ENDPOINT`、`NOMI_OIDC_TOKEN_ENDPOINT`、
+  `NOMI_OIDC_CLIENT_ID`、`NOMI_OIDC_ISSUER`、`NOMI_OIDC_REDIRECT_URI`
+  （授权码 + PKCE，回调地址必须与身份提供方登记的一致）。改完执行
+  `docker compose up -d api frontend` 重启。未配置时业务接口返回 401/503、
+  登录页无法完成登录，属预期。
 - **恶意扫描器**：配置 `SUPPLIER_SCANNER_PROVIDER_ID` 与 webhook 密钥并接入
   扫描服务。未配置时上传可写入，但下载被拒绝（fail-closed），这是设计行为。
 

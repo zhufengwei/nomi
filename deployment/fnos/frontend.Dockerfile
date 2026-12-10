@@ -1,0 +1,25 @@
+# NOMI Next.js 前端（生产镜像）。构建上下文为仓库根目录。
+FROM node:22-alpine AS deps
+WORKDIR /app
+ENV NEXT_TELEMETRY_DISABLED=1
+COPY frontend/package.json ./
+RUN npm install --no-audit --no-fund
+
+FROM node:22-alpine AS build
+WORKDIR /app
+ENV NEXT_TELEMETRY_DISABLED=1 NODE_ENV=production
+COPY --from=deps /app/node_modules ./node_modules
+COPY frontend/ ./
+RUN npm run build
+
+FROM node:22-alpine AS run
+WORKDIR /app
+ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1
+RUN addgroup -S -g 10001 app && adduser -S -D -H -u 10001 -G app app
+COPY --from=build --chown=app:app /app/.next ./.next
+COPY --from=build --chown=app:app /app/node_modules ./node_modules
+COPY --from=build --chown=app:app /app/package.json ./package.json
+COPY --from=build --chown=app:app /app/next.config.ts ./next.config.ts
+USER 10001:10001
+EXPOSE 3000
+CMD ["npm", "run", "start"]
