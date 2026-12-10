@@ -26,6 +26,19 @@ jobs:
           POSTGRES_PASSWORD: ci_local_password
           CORS_ORIGINS: '["http://localhost:3000"]'
         run: docker compose --env-file .env.example config --quiet
+      - name: Assert API and migration use separate least-privilege roles
+        env:
+          POSTGRES_PASSWORD: ci_local_password
+          CORS_ORIGINS: '["http://localhost:3000"]'
+        run: |
+          set -euo pipefail
+          config="$(docker compose --env-file .env.example config)"
+          echo "$config" | grep -q "postgresql+asyncpg://nomi_runtime:"
+          echo "$config" | grep -q "postgresql+psycopg://nomi_migration:"
+          if echo "$config" | grep -q "postgresql+asyncpg://gnb:"; then
+            echo "API must not connect with the bootstrap superuser"
+            exit 1
+          fi
       - name: Ensure schema is not bootstrapped from legacy design SQL
         run: |
           if grep -q "docker-entrypoint-initdb.d" docker-compose.yml; then
@@ -40,7 +53,41 @@ jobs:
         env:
           POSTGRES_PASSWORD: ci_local_password
           CORS_ORIGINS: '["http://localhost:3000"]'
-        run: docker compose --env-file .env.example up --build -d --wait --wait-timeout 120
+        run: |
+          set -euo pipefail
+          docker compose --env-file .env.example up --build -d
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://localhost:8000/api/v1/health >/dev/null; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose --env-file .env.example ps
+          docker compose --env-file .env.example logs migrate db-roles api
+          exit 1
+      - name: Verify API and database health
+        run: |
+          curl --fail --silent --show-error http://localhost:8000/api/v1/health
+          curl --fail --silent --show-error http://localhost:8000/api/v1/health/db
+      - name: Verify API runtime role cannot administer the database
+        env:
+          PGPASSWORD: change_me_runtime_local
+        run: |
+          set -euo pipefail
+          docker compose --env-file .env.example exec -T postgres psql \
+            -U nomi_runtime -d gnb -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            role_flags record;
+          BEGIN
+            SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls
+            INTO role_flags FROM pg_roles WHERE rolname = current_user;
+            IF role_flags.rolsuper OR role_flags.rolcreatedb OR role_flags.rolcreaterole
+               OR role_flags.rolreplication OR role_flags.rolbypassrls THEN
+              RAISE EXCEPTION 'runtime role has elevated attributes: %', role_flags;
+            END IF;
+          END $$;
+          SQL
       - name: Verify API and database health
         run: |
           curl --fail --silent --show-error http://localhost:8000/api/v1/health

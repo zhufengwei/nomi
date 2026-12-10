@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# PostgreSQL init: separate bootstrap, migration and runtime roles.
+#
+# The official postgres image creates POSTGRES_USER as the database
+# superuser. That credential is used only for initialization. The API must
+# connect as NOMI_RUNTIME_USER, and Alembic runs as NOMI_MIGRATION_USER.
+set -euo pipefail
+
+: "${POSTGRES_DB:?POSTGRES_DB is required}"
+: "${POSTGRES_USER:?POSTGRES_USER is required}"
+: "${NOMI_RUNTIME_PASSWORD:?NOMI_RUNTIME_PASSWORD is required}"
+: "${NOMI_MIGRATION_PASSWORD:?NOMI_MIGRATION_PASSWORD is required}"
+
+RUNTIME_USER="${NOMI_RUNTIME_USER:-nomi_runtime}"
+MIGRATION_USER="${NOMI_MIGRATION_USER:-nomi_migration}"
+
+for name in "$RUNTIME_USER" "$MIGRATION_USER"; do
+    if ! [[ "$name" =~ ^[a-z_][a-z0-9_]*$ ]]; then
+        echo "invalid role name: $name" >&2
+        exit 1
+    fi
+done
+
+psql -v ON_ERROR_STOP=1 \
+    --username "$POSTGRES_USER" \
+    --dbname "$POSTGRES_DB" \
+    -v db="$POSTGRES_DB" \
+    -v runtime_user="$RUNTIME_USER" \
+    -v runtime_password="$NOMI_RUNTIME_PASSWORD" \
+    -v migration_user="$MIGRATION_USER" \
+    -v migration_password="$NOMI_MIGRATION_PASSWORD" <<'SQL'
+SELECT format(
+    'CREATE ROLE %I LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE '
+    'NOREPLICATION NOBYPASSRLS',
+    :'migration_user', :'migration_password'
+)
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'migration_user')
+\gexec
+
+SELECT format(
+    'CREATE ROLE %I LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE '
+    'NOREPLICATION NOBYPASSRLS',
+    :'runtime_user', :'runtime_password'
+)
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'runtime_user')
+\gexec
+
+SELECT format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
+              'NOREPLICATION NOBYPASSRLS', 'nomi_maintenance')
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'nomi_maintenance')
+\gexec
+
+GRANT CONNECT ON DATABASE :"db" TO :"runtime_user", :"migration_user";
+GRANT USAGE, CREATE ON SCHEMA public TO :"migration_user";
+GRANT USAGE ON SCHEMA public TO :"runtime_user";
+
+-- Objects created by future migrations remain reachable by the runtime role,
+-- but the runtime role never owns them.
+ALTER DEFAULT PRIVILEGES FOR ROLE :"migration_user" IN SCHEMA public
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO :"runtime_user";
+ALTER DEFAULT PRIVILEGES FOR ROLE :"migration_user" IN SCHEMA public
+    GRANT USAGE, SELECT ON SEQUENCES TO :"runtime_user";
+SQL
