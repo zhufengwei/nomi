@@ -705,15 +705,67 @@ PART B contains runnable `DO` blocks that raise with counts and samples and abor
 - B.4 every version referenced by an attachment or job has a non-NULL digest equal to both;
 - B.5/B.6 relation duplicates and invalid targets;
 - B.7 duplicate `(file_asset_id, version_no)`;
-- B.8 more than one active job per `(version, provider)`.
+- B.8 more than one active job per `(version, provider)`;
+- B.9 the actual `CHECK` value domains must equal the domains the backfill assumes, compared as exact sorted sets parsed from `pg_get_constraintdef`;
+- B.10 no projected attachment may carry a NULL status;
+- B.11 `attachment_status = 'deleted'` with `deleted_at IS NULL` is an inconsistent projection and aborts.
 
 The backfills in PART D are real `INSERT`/`UPDATE` statements, executed only after the prechecks in the same migration:
 
 - D.1 owner backfill uses a window count over distinct candidates and writes only when exactly one exists; then `CHECK` is added `NOT VALID` and `VALIDATE` fails the migration if any row was missed.
 - D.2 metadata backfill writes only the single distinct pair.
-- D.3 scan-state backfill maps only the recognized pairs; unknown pairs become `unknown/unavailable`; no attachment and no live job becomes `not_scanned/unavailable`; a live queued/submitted job becomes `pending/unavailable`; `sha256 IS NULL` can never become clean; `ON CONFLICT DO NOTHING` makes reruns idempotent with stable counts.
+- D.3 scan-state backfill maps only the recognized pairs (see §11.2.1); unknown pairs become `unknown/unavailable`; no attachment and no live job becomes `not_scanned/unavailable`; a live queued/submitted job becomes `pending/unavailable`; `sha256 IS NULL` can never become clean; `ON CONFLICT DO NOTHING` makes reruns idempotent with stable counts.
 
-No `min()`, `max()`, `DISTINCT ON` or arbitrary `LIMIT 1` chooses a status. Version rows with conflicting pairs cannot reach the mapping because B.3 aborts first; the `pair_count = 1` join in D.3 additionally prevents duplicate writes if the gate were ever bypassed.
+No `min()`, `max()`, `DISTINCT ON` or arbitrary `LIMIT 1` chooses a status. Version rows with conflicting pairs cannot reach the mapping because B.3 aborts first; the `pair_count = 1` join in D.3 additionally prevents duplicate writes and forces any conflicted version to `unknown`/`unavailable` if the gate were ever bypassed.
+
+#### 11.2.1 P1-B repair — real 0003 value domains (CLAUDE-PR8-REV4-BACKFILL-REPAIR-001)
+
+Evidence (PR #6 `569ea27`, `backend/alembic/versions/0003_attachment_metadata.py:119-131`):
+
+- `ck_supplier_attachment_status`: `pending_validation`, `available`, `quarantined`, `rejected`, `deleted`, `legacy_unverified`;
+- `ck_supplier_attachment_scan_status`: `not_scanned`, `pending`, `clean`, `infected`, `error`, `unknown`.
+
+There is **no** `attachment_status = 'unavailable'`. Revision 3/4 incorrectly used it as the input for `pending`, `error` and `not_scanned`; those branches could never match real rows, so the affected versions would have fallen through to `unknown`. Revision 4 as repaired maps the real pairs explicitly:
+
+| `scan_status` | `attachment_status` | canonical scan | canonical availability |
+|---|---|---|---|
+| `clean` | `available` | `clean` | `available` |
+| `infected` | `quarantined` | `infected` | `quarantined` |
+| `infected` | `pending_validation` / `available` / `rejected` / `legacy_unverified` / `deleted` | `infected` | `quarantined` |
+| `pending` | `pending_validation` | `pending` | `unavailable` |
+| `error` | `pending_validation` | `error` | `unavailable` |
+| `not_scanned` | `pending_validation` | `not_scanned` | `unavailable` |
+| `unknown` | `pending_validation` | `unknown` | `unavailable` |
+| `not_scanned` | `legacy_unverified` | `not_scanned` | `unavailable` |
+| `unknown` | `legacy_unverified` | `unknown` | `unavailable` |
+| `not_scanned` / `error` / `unknown` | `rejected` | `unknown` | `unavailable` |
+| `not_scanned` / `error` / `unknown` | `deleted` | `unknown` | `unavailable` |
+| anything else | anything else | `unknown` | `unavailable` |
+
+Rules that keep the repair fail-closed:
+
+1. `available` is written only when `sha256 IS NOT NULL` **and** the pair is exactly `(clean, available)`. `infected` is always `quarantined`, even when the attachment projection says `available` or another non-quarantined status. Every other combination is `unavailable`, including `rejected` and `legacy_unverified` carrying `clean`.
+2. A version with more than one distinct pair maps to `unknown`/`unavailable`; B.3 already aborts the migration on such rows.
+3. `scan_status` NULL is rejected by B.10 rather than mapped. A version with no attachment is `not_scanned` (or `pending` when a queued/submitted job exists), never `clean`.
+4. The mapping table is literal SQL. Adding a status value without extending it and B.9 fails closed instead of silently degrading.
+5. Unrecognized pairs and conflicts are visible to PART G.1 reconciliation (canonical state vs attachment projection); they are not repaired automatically.
+
+PG16 acceptance design for this repair (all **NOT RUN**; see §11.10 rows "Backfill repair"):
+
+| Fixture | Expected |
+|---|---|
+| `(clean, available)` + digest | `clean`/`available` |
+| `(infected, quarantined)` | `infected`/`quarantined` |
+| `(infected, pending_validation)` / `(infected, available)` / `(infected, rejected)` / `(infected, legacy_unverified)` | `infected`/`quarantined` (never `available`) |
+| `(pending, pending_validation)`, `(error, pending_validation)`, `(not_scanned, pending_validation)`, `(unknown, pending_validation)` | matching scan, `unavailable` |
+| `(not_scanned, legacy_unverified)`, `(unknown, legacy_unverified)` | matching scan, `unavailable` |
+| `(clean, rejected)`, `(clean, legacy_unverified)` | `unknown`/`unavailable` (never `available`) |
+| `(clean, available)` with `sha256 IS NULL` | `not_scanned`/`unavailable` |
+| no attachment, no live job | `not_scanned`/`unavailable` |
+| no attachment, `queued`/`submitted` job | `pending`/`unavailable` |
+| more than one distinct pair | B.3 raises; migration aborts |
+| B.9 against a domain with `unavailable` added or a value removed | B.9 raises with the actual value array |
+| rerun D.3 twice | no new rows; counts stable |
 
 ### 11.3 P1-C — one active job per version, version-based idempotency, single callback writer
 
@@ -760,7 +812,7 @@ The DDL draft was rewritten end-to-end. It has one header, ten parts (A–H plus
 
 ### 11.7 M4-1 — reconciliation SQL
 
-PART G contains read-only queries for: canonical state versus attachment projection, product images whose canonical binding no longer validates, and terminal jobs whose verdict disagrees with the canonical row. They return row ids (no automatic repair); the migration/operations runbook must attach their output before enabling readers.
+PART G contains read-only queries for: canonical state versus attachment projection, product images whose canonical binding no longer validates, and terminal jobs whose verdict disagrees with the canonical row. G.1 also lists every version that has attachments but an `unknown` canonical scan state — the fail-closed result of an unrecognized or conflicting pair in D.3 — so those rows are reviewed before readers are enabled. They return row ids (no automatic repair); the migration/operations runbook must attach their output before enabling readers.
 
 ### 11.8 N3 — version sequence uniqueness
 
@@ -772,6 +824,7 @@ PART G contains read-only queries for: canonical state versus attachment project
 |---|---|---|
 | P1-A owner privilege / role topology / function body | DDL A, E.1, E.4, F; §11.1 | **DESIGN CLOSED**; NOT RUN |
 | P1-B executable scan-state gate/backfill | DDL B.1–B.4, D.1–D.3; §11.2 | **DESIGN CLOSED**; NOT RUN |
+| P1-B repair: D.3 mapped a non-existent `attachment_status='unavailable'` | DDL B.9–B.11, D.3 mapping table; §11.2.1 | **DESIGN CLOSED** (static + evidence); NOT RUN |
 | P1-C active job uniqueness / idempotency / callback | DDL C.5, E.5; §11.3 | **DESIGN CLOSED**; NOT RUN |
 | P1-D duplicate/deprecated DDL | DDL rewrite; §11.4 | **CLOSED** (static) |
 | P2-E policy key | DDL C.4; §11.5 | **DESIGN CLOSED**; NOT RUN |
@@ -792,8 +845,14 @@ These rows extend §10.13; none has been executed.
 | Owner | completion function with a foreign membership / intent mismatch | exception; session not consumed |
 | Owner | function `OWNER TO`, `search_path`, `PUBLIC` revoke, runtime `SET ROLE nomi_maintenance` | owner is migration role; SET ROLE fails |
 | Precheck | B.1–B.8 each with one violating fixture | migration raises with count/sample and aborts |
+| Precheck | B.9 with the real 0003 domains / with `unavailable` added / with a value removed | passes / raises / raises, message shows actual array |
+| Precheck | B.10 NULL `scan_status` or `attachment_status` fixture | raises |
+| Precheck | B.11 `deleted` without `deleted_at` fixture | raises |
 | Backfill | rerun D.1–D.3 twice | second run inserts/updates nothing; counts stable |
 | Backfill | version with NULL sha256, unknown pair, live job | not_scanned / unknown / pending; never clean |
+| Backfill repair | each real pair in §11.2.1 (`clean/available`, `infected/quarantined`, `pending`/`error`/`not_scanned`/`unknown` + `pending_validation`, `not_scanned`/`unknown` + `legacy_unverified`) | canonical scan matches table; only `clean/available` yields `available` |
+| Backfill repair | `clean` + `rejected` / `clean` + `legacy_unverified` / unrecognized pair | `unknown`/`unavailable` |
+| Backfill repair | no attachment, no job / no attachment with live job | `not_scanned`/`unavailable` / `pending`/`unavailable` |
 | Job | two `queued` jobs for one (version, provider) | unique violation |
 | Job | retry after terminal state | new attempt accepted |
 | Job | session job and legacy attachment job for the same version/provider | only one active job |
@@ -809,6 +868,6 @@ These rows extend §10.13; none has been executed.
 
 ### 11.11 Revision 4 status
 
-Revision 4 closes the listed blockers at the design and DDL level only. Implementation remains **BLOCKED**: no DDL or migration has been executed, no scanner worker/provider exists, and every test in §10.13 and §11.10 is **NOT RUN**. Passing static review is not implementation or acceptance.
+Revision 4 closes the listed blockers at the design and DDL level only. The backfill-repair task (`CLAUDE-PR8-REV4-BACKFILL-REPAIR-001`) replaced the invalid `unavailable` mapping in D.3 with the real 0003 value domains and added prechecks B.9–B.11; it changed design documents only. Implementation remains **BLOCKED**: no DDL or migration has been executed, no scanner worker/provider exists, and every test in §10.13 and §11.10 — including the repair rows — is **NOT RUN**. Passing static review is not implementation or acceptance.
 
 **Status:** DESIGN REVIEW READY — implementation BLOCKED; all tests NOT RUN.
