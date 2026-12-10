@@ -86,7 +86,8 @@ DIRECT_FILE_OWNER_SQL = """
 # A shared file is readable by another enterprise only when all of these hold:
 # the file is explicitly marked shared, the reader has an active relation to the
 # linked factory, the file owner has an active relation to that factory, and the
-# two enterprises have an active cooperation relationship.
+# two enterprises have an active cooperation relationship. Cooperation is scoped
+# to the enterprise pair, not to an individual factory.
 SHARED_FILE_READER_SQL = """
     fa.visibility = 'shared'
     AND EXISTS (
