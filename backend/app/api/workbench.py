@@ -541,7 +541,22 @@ async def create_partner_bookmark(
         {"target_enterprise_id": payload.target_enterprise_id},
     )
     if visible.scalar_one_or_none() is None:
-        raise HTTPException(status_code=404, detail="Platform-visible enterprise not found")
+        existing_bookmark = await session.execute(
+            text(
+                """
+                SELECT 1
+                FROM enterprise_partner_bookmark
+                WHERE owner_enterprise_id = :owner_enterprise_id
+                  AND target_enterprise_id = :target_enterprise_id
+                """
+            ),
+            {
+                "owner_enterprise_id": payload.enterprise_id,
+                "target_enterprise_id": payload.target_enterprise_id,
+            },
+        )
+        if existing_bookmark.scalar_one_or_none() is None:
+            raise HTTPException(status_code=404, detail="Platform-visible enterprise not found")
 
     await session.commit()
     async with session.begin():
