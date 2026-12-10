@@ -80,9 +80,14 @@ def test_product_image_media_routes_are_registered() -> None:
 def test_clean_application_asset_can_be_bound_and_served_as_product_image(monkeypatch) -> None:
     suffix = uuid4()
     token = "product-image-owner-token"
-    subject = f"product-image-owner-{suffix}"
+    viewer_token = "product-image-viewer-token"
+    subjects = {
+        token: f"product-image-owner-{suffix}",
+        viewer_token: f"product-image-viewer-{suffix}",
+    }
 
     def fake_verify(_token, _settings):
+        subject = subjects[_token]
         return VerifiedIdentity(
             issuer="https://identity.example.test/",
             subject=subject,
@@ -118,8 +123,13 @@ def test_clean_application_asset_can_be_bound_and_served_as_product_image(monkey
                 "/api/v1/auth/me",
                 headers={"Authorization": f"Bearer {token}"},
             )
-            assert account.status_code == 200
+            viewer = client.get(
+                "/api/v1/auth/me",
+                headers={"Authorization": f"Bearer {viewer_token}"},
+            )
+            assert account.status_code == viewer.status_code == 200
             headers = {"Authorization": f"Bearer {token}"}
+            viewer_headers = {"Authorization": f"Bearer {viewer_token}"}
 
             with engine.begin() as connection:
                 enterprise_id = connection.execute(
@@ -138,10 +148,15 @@ def test_clean_application_asset_can_be_bound_and_served_as_product_image(monkey
                             (user_account_id, enterprise_id, membership_role,
                              membership_status, joined_at)
                         VALUES
-                            (CAST(:account_id AS uuid), :enterprise_id, 'owner', 'active', now())
+                            (CAST(:account_id AS uuid), :enterprise_id, 'owner', 'active', now()),
+                            (CAST(:viewer_id AS uuid), :enterprise_id, 'viewer', 'active', now())
                         """
                     ),
-                    {"account_id": account.json()["id"], "enterprise_id": enterprise_id},
+                    {
+                        "account_id": account.json()["id"],
+                        "viewer_id": viewer.json()["id"],
+                        "enterprise_id": enterprise_id,
+                    },
                 )
                 product_id = connection.execute(
                     text(
@@ -313,6 +328,21 @@ def test_clean_application_asset_can_be_bound_and_served_as_product_image(monkey
             )
             assert restricted.status_code == 200, restricted.text
             assert restricted.json()["visibility"] == "restricted"
+
+            viewer_cannot_read_restricted = client.get(
+                f"/api/v1/workbench/files/{asset_id}",
+                params={"enterprise_id": str(enterprise_id)},
+                headers=viewer_headers,
+            )
+            assert viewer_cannot_read_restricted.status_code == 403
+
+            viewer_file_list = client.get(
+                "/api/v1/workbench/files",
+                params={"enterprise_id": str(enterprise_id)},
+                headers=viewer_headers,
+            )
+            assert viewer_file_list.status_code == 200
+            assert all(item["file_asset_id"] != str(asset_id) for item in viewer_file_list.json()["items"])
 
             file_content = client.get(
                 f"/api/v1/workbench/files/{asset_id}/content",
