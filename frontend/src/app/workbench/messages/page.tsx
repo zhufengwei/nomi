@@ -127,7 +127,7 @@ export default function MessagesPage() {
       const refreshed = await apiFetch<ConversationDetail>(
         `workbench/messages/${selected.id}?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`,
       );
-      setSelected(refreshed);
+      setSelectedState({ enterpriseId: selectedEnterpriseId, box, detail: refreshed });
       setState((current) => ({
         ...current,
         items: current.items.map((row) => row.id === selected.id ? { ...row, status: refreshed.status } : row),
