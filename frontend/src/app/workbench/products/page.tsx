@@ -41,6 +41,9 @@ interface ProductImage {
   is_primary: boolean;
   sort_order: number;
 }
+interface SpecificationDraft { attribute_name: string; attribute_value: string; unit_code?: string | null; sort_order?: number; }
+interface VariantDraft { variant_id?: string; variant_code: string; variant_name: string; specifications: SpecificationDraft[]; }
+interface ModelDraft { model_id?: string; model_code: string; model_name: string; variants: VariantDraft[]; }
 interface ProductVariant {
   variant_id: string;
   variant_code?: string | null;
@@ -56,6 +59,7 @@ interface ProductModel {
 interface ProductDetail {
   product_id: string;
   product_name: string;
+  updated_at: string;
   description?: string | null;
   material?: string | null;
   brand_name?: string | null;
@@ -109,6 +113,9 @@ export default function ProductsPage() {
   const [imagePrimary, setImagePrimary] = useState(false);
   const [imageBusy, setImageBusy] = useState(false);
   const [pendingImage, setPendingImage] = useState<PendingImage | null>(null);
+  const [structureOpen, setStructureOpen] = useState(false);
+  const [structureBusy, setStructureBusy] = useState(false);
+  const [modelDrafts, setModelDrafts] = useState<ModelDraft[]>([]);
   const [detailState, setDetailState] = useState<{
     enterpriseId: string | null;
     productId: string | null;
@@ -225,6 +232,116 @@ export default function ProductsPage() {
   async function loadProducts(enterpriseId: string) {
     const data = await apiFetch<{ items: ProductRow[] }>(`workbench/products?enterprise_id=${encodeURIComponent(enterpriseId)}`);
     setState({ enterpriseId, items: data.items || [], error: "" });
+  }
+
+  function openStructureEditor() {
+    if (!detail) return;
+    setModelDrafts(detail.models.map((model) => ({
+      model_id: model.model_id,
+      model_code: model.model_code || "",
+      model_name: model.model_name || "",
+      variants: model.variants.map((variant) => ({
+        variant_id: variant.variant_id,
+        variant_code: variant.variant_code || "",
+        variant_name: variant.variant_name || "",
+        specifications: variant.specifications.map((spec) => ({
+          attribute_name: spec.attribute_name,
+          attribute_value: spec.attribute_value,
+          unit_code: spec.unit_code || "",
+          sort_order: spec.sort_order,
+        })),
+      })),
+    })));
+    setStructureOpen(true);
+  }
+
+  function updateModelDraft(index: number, patch: Partial<ModelDraft>) {
+    setModelDrafts((current) => current.map((model, i) => i === index ? { ...model, ...patch } : model));
+  }
+  function addModelDraft() {
+    setModelDrafts((current) => [...current, { model_code: "", model_name: "", variants: [] }]);
+  }
+  function removeModelDraft(index: number) {
+    setModelDrafts((current) => current.filter((_, i) => i !== index));
+  }
+  function updateVariantDraft(modelIndex: number, variantIndex: number, patch: Partial<VariantDraft>) {
+    setModelDrafts((current) => current.map((model, i) => i === modelIndex ? {
+      ...model, variants: model.variants.map((variant, j) => j === variantIndex ? { ...variant, ...patch } : variant),
+    } : model));
+  }
+  function addVariantDraft(modelIndex: number) {
+    setModelDrafts((current) => current.map((model, i) => i === modelIndex
+      ? { ...model, variants: [...model.variants, { variant_code: "", variant_name: "", specifications: [] }] }
+      : model));
+  }
+  function removeVariantDraft(modelIndex: number, variantIndex: number) {
+    setModelDrafts((current) => current.map((model, i) => i === modelIndex
+      ? { ...model, variants: model.variants.filter((_, j) => j !== variantIndex) }
+      : model));
+  }
+  function updateSpecification(modelIndex: number, variantIndex: number, specIndex: number, patch: Partial<SpecificationDraft>) {
+    setModelDrafts((current) => current.map((model, i) => i === modelIndex ? {
+      ...model,
+      variants: model.variants.map((variant, j) => j === variantIndex ? {
+        ...variant, specifications: variant.specifications.map((spec, k) => k === specIndex ? { ...spec, ...patch } : spec),
+      } : variant),
+    } : model));
+  }
+  function addSpecification(modelIndex: number, variantIndex: number) {
+    setModelDrafts((current) => current.map((model, i) => i === modelIndex ? {
+      ...model,
+      variants: model.variants.map((variant, j) => j === variantIndex
+        ? { ...variant, specifications: [...variant.specifications, { attribute_name: "", attribute_value: "", unit_code: "" }] }
+        : variant),
+    } : model));
+  }
+  function removeSpecification(modelIndex: number, variantIndex: number, specIndex: number) {
+    setModelDrafts((current) => current.map((model, i) => i === modelIndex ? {
+      ...model,
+      variants: model.variants.map((variant, j) => j === variantIndex
+        ? { ...variant, specifications: variant.specifications.filter((_, k) => k !== specIndex) }
+        : variant),
+    } : model));
+  }
+  async function saveStructure() {
+    if (!selectedEnterpriseId || !detail || !canWrite) return;
+    setStructureBusy(true);
+    try {
+      await apiFetch(`workbench/products/${detail.product_id}/structure`, {
+        method: "PUT",
+        body: JSON.stringify({
+          enterprise_id: selectedEnterpriseId,
+          expected_updated_at: detail.updated_at,
+          factory_relations: detail.factories.map((factory) => ({
+            factory_id: factory.factory_id,
+            production_relation_type: factory.production_relation_type,
+          })),
+          models: modelDrafts.map((model) => ({
+            model_id: model.model_id || null,
+            model_code: model.model_code.trim() || null,
+            model_name: model.model_name.trim() || null,
+            variants: model.variants.map((variant) => ({
+              variant_id: variant.variant_id || null,
+              variant_code: variant.variant_code.trim() || null,
+              variant_name: variant.variant_name.trim() || null,
+              specifications: variant.specifications.map((spec, index) => ({
+                attribute_name: spec.attribute_name.trim(),
+                attribute_value: spec.attribute_value.trim(),
+                unit_code: spec.unit_code?.trim() || null,
+                sort_order: index,
+              })),
+            })),
+          })),
+        }),
+      });
+      setStructureOpen(false);
+      await openProduct(detail.product_id);
+      message.success("型号与规格已保存");
+    } catch (reason) {
+      message.error(apiErrorMessage(reason));
+    } finally {
+      setStructureBusy(false);
+    }
   }
 
   async function openImageUpload() {
@@ -445,7 +562,7 @@ export default function ProductsPage() {
       >
         {detailLoading ? <Spin /> : detailError ? <Alert type="error" showIcon message={detailError} /> : detail ? (
           <Space direction="vertical" size={22} style={{ width: "100%" }}>
-            {canWrite && <div><Button onClick={startEditBasics}>编辑基本资料</Button></div>}
+            {canWrite && <Space wrap><Button onClick={startEditBasics}>编辑基本资料</Button><Button onClick={openStructureEditor}>编辑型号与规格</Button></Space>}
             <Descriptions column={1} size="small" bordered items={[
               { key: "name", label: "产品名称", children: detail.product_name },
               { key: "category", label: "产品分类", children: detail.categories.map((item) => item.category_name).join("、") || "未分类" },
@@ -513,6 +630,54 @@ export default function ProductsPage() {
           </Space>
         ) : null}
       </Drawer>
+      <Modal
+        title="编辑型号与规格"
+        open={structureOpen && selectedProductEnterpriseId === selectedEnterpriseId}
+        onCancel={() => setStructureOpen(false)}
+        onOk={() => void saveStructure()}
+        confirmLoading={structureBusy}
+        okText="保存型号与规格"
+        width={900}
+      >
+        <Typography.Paragraph className="page-note">
+          保留现有型号和规格的 ID。已被拼单、图片、MOQ 或价格阶梯引用的型号/规格不能直接删除；服务端会阻止不安全删除。
+        </Typography.Paragraph>
+        <Space direction="vertical" style={{ width: "100%" }} size={16}>
+          {modelDrafts.map((model, modelIndex) => (
+            <div className="model-editor" key={model.model_id || `new-model-${modelIndex}`}>
+              <div className="panel-toolbar">
+                <strong>型号 {modelIndex + 1}</strong>
+                <Button danger type="link" onClick={() => removeModelDraft(modelIndex)}>删除型号</Button>
+              </div>
+              <div className="form-grid-two">
+                <div className="invite-field"><Typography.Text strong>型号编码</Typography.Text><Input value={model.model_code} onChange={(event) => updateModelDraft(modelIndex, { model_code: event.target.value })} maxLength={160} /></div>
+                <div className="invite-field"><Typography.Text strong>型号名称</Typography.Text><Input value={model.model_name} onChange={(event) => updateModelDraft(modelIndex, { model_name: event.target.value })} maxLength={240} /></div>
+              </div>
+              {model.variants.map((variant, variantIndex) => (
+                <div className="variant-editor" key={variant.variant_id || `new-variant-${modelIndex}-${variantIndex}`}>
+                  <div className="panel-toolbar"><strong>规格组合 {variantIndex + 1}</strong><Button danger type="link" onClick={() => removeVariantDraft(modelIndex, variantIndex)}>删除规格组合</Button></div>
+                  <div className="form-grid-two">
+                    <div className="invite-field"><Typography.Text strong>规格编码</Typography.Text><Input value={variant.variant_code} onChange={(event) => updateVariantDraft(modelIndex, variantIndex, { variant_code: event.target.value })} maxLength={160} /></div>
+                    <div className="invite-field"><Typography.Text strong>规格名称</Typography.Text><Input value={variant.variant_name} onChange={(event) => updateVariantDraft(modelIndex, variantIndex, { variant_name: event.target.value })} maxLength={240} /></div>
+                  </div>
+                  <Typography.Text strong>规格参数</Typography.Text>
+                  {variant.specifications.map((spec, specIndex) => (
+                    <div className="spec-editor-row" key={`${modelIndex}-${variantIndex}-${specIndex}`}>
+                      <Input placeholder="参数名称" value={spec.attribute_name} onChange={(event) => updateSpecification(modelIndex, variantIndex, specIndex, { attribute_name: event.target.value })} />
+                      <Input placeholder="参数值" value={spec.attribute_value} onChange={(event) => updateSpecification(modelIndex, variantIndex, specIndex, { attribute_value: event.target.value })} />
+                      <Input placeholder="单位" value={spec.unit_code || ""} onChange={(event) => updateSpecification(modelIndex, variantIndex, specIndex, { unit_code: event.target.value })} />
+                      <Button danger type="link" onClick={() => removeSpecification(modelIndex, variantIndex, specIndex)}>删除</Button>
+                    </div>
+                  ))}
+                  <Button size="small" onClick={() => addSpecification(modelIndex, variantIndex)}>添加参数</Button>
+                </div>
+              ))}
+              <Button size="small" onClick={() => addVariantDraft(modelIndex)}>添加规格组合</Button>
+            </div>
+          ))}
+          <Button type="dashed" block onClick={addModelDraft}>添加型号</Button>
+        </Space>
+      </Modal>
       <Modal
         title="上传产品图片"
         open={imageModalOpen && imageContextEnterpriseId === selectedEnterpriseId}
