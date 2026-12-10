@@ -2,7 +2,7 @@
 
 import { Alert, App as AntApp, Button, Descriptions, Drawer, Input, List, Modal, Space, Spin, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "@/components/auth-provider";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
@@ -73,7 +73,7 @@ export default function PlatformReviewPage() {
     if (!authLoading && !account) router.replace("/login");
   }, [account, authLoading, router]);
 
-  async function loadQueue() {
+  const loadQueue = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
@@ -85,11 +85,11 @@ export default function PlatformReviewPage() {
     } finally {
       setLoading(false);
     }
-  }
+  }, []);
 
   useEffect(() => {
     if (!authLoading && account) void loadQueue();
-  }, [authLoading, account]);
+  }, [authLoading, account, loadQueue]);
 
   async function openDetail(applicationId: string) {
     setSelectedId(applicationId);
