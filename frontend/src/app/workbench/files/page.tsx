@@ -81,7 +81,10 @@ export default function FilesPage() {
   const [products, setProducts] = useState<ProductOption[]>([]);
   const [relationType, setRelationType] = useState<RelationType>("enterprise_document");
   const [relationTarget, setRelationTarget] = useState<string>();
-  const [visibility, setVisibility] = useState<"private" | "restricted">("private");
+  const [visibilityState, setVisibilityState] = useState<{ enterpriseId: string | null; assetId: string | null; value: "private" | "restricted" }>({ enterpriseId: null, assetId: null, value: "private" });
+  const visibility = visibilityState.enterpriseId === selectedEnterpriseId && visibilityState.assetId === selectedAssetId
+    ? visibilityState.value
+    : "private";
   const [saving, setSaving] = useState(false);
 
   const organization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
@@ -117,7 +120,7 @@ export default function FilesPage() {
       ]);
       setFactories(factoryData.items || []);
       setProducts(productData.items || []);
-      setVisibility(detail.visibility === "restricted" ? "restricted" : "private");
+      setVisibilityState({ enterpriseId, assetId, value: detail.visibility === "restricted" ? "restricted" : "private" });
       setDetailState((current) => current.enterpriseId === enterpriseId && current.assetId === assetId
         ? { enterpriseId, assetId, detail, loading: false, error: "" }
         : current);
@@ -383,7 +386,7 @@ export default function FilesPage() {
               <section>
                 <Typography.Title level={5}>披露范围</Typography.Title>
                 <Space>
-                  <Select value={visibility} onChange={setVisibility} options={[{ value: "private", label: "企业内部" }, { value: "restricted", label: "仅所有者/管理员" }]} />
+                  <Select value={visibility} onChange={(value) => selectedEnterpriseId && selectedAssetId && setVisibilityState({ enterpriseId: selectedEnterpriseId, assetId: selectedAssetId, value: value as "private" | "restricted" })} options={[{ value: "private", label: "企业内部" }, { value: "restricted", label: "仅所有者/管理员" }]} />
                   <Button onClick={() => void saveVisibility()} loading={saving}>保存</Button>
                 </Space>
               </section>
