@@ -41,23 +41,20 @@ class FileRelationCreate(BaseModel):
 
     @model_validator(mode="after")
     def validate_relation_target(self):
-        if self.relation_type == "enterprise_document":
-            if self.factory_profile_id is not None or self.product_id is not None:
-                raise ValueError("enterprise_document cannot include factory or product IDs")
-        elif self.relation_type == "factory_document":
-            if self.factory_profile_id is None or self.product_id is not None:
-                raise ValueError("factory_document requires only factory_profile_id")
-        elif self.relation_type == "product_document":
-            if self.product_id is None or self.factory_profile_id is not None:
-                raise ValueError("product_document requires only product_id")
+        if self.relation_type == "enterprise_document" and (
+            self.factory_profile_id is not None or self.product_id is not None
+        ):
+            raise ValueError("enterprise_document cannot include factory or product IDs")
+        if self.relation_type == "factory_document" and (
+            self.factory_profile_id is None or self.product_id is not None
+        ):
+            raise ValueError("factory_document requires only factory_profile_id")
+        if self.relation_type == "product_document" and (
+            self.product_id is None or self.factory_profile_id is not None
+        ):
+            raise ValueError("product_document requires only product_id")
         return self
 
-
-class FileVisibilityUpdate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    enterprise_id: UUID
-    visibility: Literal["private", "restricted"]
 
 
 async def _membership_role(
