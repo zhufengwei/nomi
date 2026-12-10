@@ -118,11 +118,21 @@ def test_group_production_end_to_end_lifecycle(monkeypatch) -> None:
                     text(
                         """
                         INSERT INTO product_factory_relation
-                            (product_id, factory_profile_id, production_relation_type)
-                        VALUES (:product_id, :factory_id, 'self_manufactured')
+                            (product_id, factory_profile_id, production_relation_type,
+                             enterprise_id, enterprise_factory_relation_id)
+                        VALUES
+                            (:product_id, :factory_id, 'self_manufactured', :enterprise_id,
+                             (SELECT id FROM enterprise_factory_relation
+                              WHERE enterprise_id = :enterprise_id
+                                AND factory_profile_id = :factory_id
+                              ORDER BY created_at, id LIMIT 1))
                         """
                     ),
-                    {"product_id": product_id, "factory_id": factory_id},
+                    {
+                        "product_id": product_id,
+                        "factory_id": factory_id,
+                        "enterprise_id": owner_enterprise,
+                    },
                 )
 
             created = client.post(

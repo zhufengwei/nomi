@@ -262,7 +262,7 @@ async def _validate_product_factory(
     product_id: UUID,
     model_id: UUID | None,
     variant_id: UUID | None,
-) -> tuple[str, str | None, str | None]:
+) -> tuple[str, str | None, str | None, str]:
     result = await session.execute(
         text(
             """
@@ -297,15 +297,18 @@ async def _validate_product_factory(
     factory = await session.execute(
         text(
             """
-            SELECT 1
+            SELECT pfr.id::text AS product_factory_relation_id
             FROM enterprise_factory_relation efr
             JOIN product_factory_relation pfr
               ON pfr.factory_profile_id = efr.factory_profile_id
              AND pfr.product_id = :product_id
+             AND pfr.enterprise_id = efr.enterprise_id
+             AND pfr.enterprise_factory_relation_id = efr.id
              AND pfr.relation_status = 'active'
             WHERE efr.enterprise_id = :enterprise_id
               AND efr.factory_profile_id = :factory_profile_id
               AND efr.relation_status = 'active'
+            ORDER BY pfr.created_at, pfr.id
             LIMIT 1
             """
         ),
@@ -315,7 +318,8 @@ async def _validate_product_factory(
             "product_id": product_id,
         },
     )
-    if factory.scalar_one_or_none() is None:
+    product_factory_relation_id = factory.scalar_one_or_none()
+    if product_factory_relation_id is None:
         raise HTTPException(
             status_code=422,
             detail="Factory must be actively linked to this enterprise and product",
@@ -324,6 +328,7 @@ async def _validate_product_factory(
         product["product_name"],
         product["model_code"],
         product["variant_name"],
+        product_factory_relation_id,
     )
 
 
@@ -389,24 +394,28 @@ async def create_group_production(
     await session.commit()
     async with session.begin():
         await _require_writer(session, account["id"], payload.enterprise_id)
-        product_name, model_code, variant_name = await _validate_product_factory(
-            session,
-            payload.enterprise_id,
-            payload.factory_profile_id,
-            payload.product_id,
-            payload.model_id,
-            payload.variant_id,
+        product_name, model_code, variant_name, product_factory_relation_id = (
+            await _validate_product_factory(
+                session,
+                payload.enterprise_id,
+                payload.factory_profile_id,
+                payload.product_id,
+                payload.model_id,
+                payload.variant_id,
+            )
         )
         result = await session.execute(
             text(
                 """
                 INSERT INTO group_production
                     (enterprise_id, factory_profile_id, product_id, model_id, variant_id,
+                     product_factory_relation_id,
                      title, product_name_snapshot, model_code_snapshot, variant_name_snapshot,
                      target_quantity, minimum_quantity, quantity_unit, visibility_scope,
                      cutoff_at, expected_delivery_date, status, notes, created_by_account_id)
                 VALUES
                     (:enterprise_id, :factory_profile_id, :product_id, :model_id, :variant_id,
+                     CAST(:product_factory_relation_id AS uuid),
                      :title, :product_name, :model_code, :variant_name,
                      :target_quantity, :minimum_quantity, :quantity_unit, :visibility_scope,
                      :cutoff_at, :expected_delivery_date, 'draft', :notes,
@@ -426,6 +435,7 @@ async def create_group_production(
                 "product_id": payload.product_id,
                 "model_id": payload.model_id,
                 "variant_id": payload.variant_id,
+                "product_factory_relation_id": product_factory_relation_id,
                 "title": payload.title,
                 "product_name": product_name,
                 "model_code": model_code,

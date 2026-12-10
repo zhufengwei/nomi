@@ -218,24 +218,32 @@ async def _assert_factory_relations(
     session: AsyncSession,
     enterprise_id: UUID,
     factory_ids: list[UUID],
-) -> None:
+) -> dict[UUID, UUID]:
     result = await session.execute(
         text(
             """
-            SELECT factory_profile_id
-            FROM enterprise_factory_relation
-            WHERE enterprise_id = :enterprise_id
-              AND factory_profile_id = ANY(:factory_ids)
-              AND relation_status = 'active'
+            SELECT DISTINCT ON (efr.factory_profile_id)
+                   efr.factory_profile_id,
+                   efr.id AS enterprise_factory_relation_id
+            FROM enterprise_factory_relation efr
+            WHERE efr.enterprise_id = :enterprise_id
+              AND efr.factory_profile_id = ANY(:factory_ids)
+              AND efr.relation_status = 'active'
+            ORDER BY efr.factory_profile_id, efr.created_at, efr.id
             """
         ),
         {"enterprise_id": enterprise_id, "factory_ids": factory_ids},
     )
-    if len(result.scalars().all()) != len(factory_ids):
+    relations = {
+        row["factory_profile_id"]: row["enterprise_factory_relation_id"]
+        for row in result.mappings().all()
+    }
+    if len(relations) != len(factory_ids):
         raise HTTPException(
             status_code=422,
             detail="Every producing factory must be an active relation of this enterprise",
         )
+    return relations
 
 
 async def _assert_model_variant(
@@ -335,7 +343,9 @@ async def update_product_structure(
             session, product_id, payload.enterprise_id, payload.expected_updated_at
         )
         factory_ids = [item.factory_id for item in payload.factory_relations]
-        await _assert_factory_relations(session, payload.enterprise_id, factory_ids)
+        factory_relations = await _assert_factory_relations(
+            session, payload.enterprise_id, factory_ids
+        )
 
         existing_models_result = await session.execute(
             text("SELECT id FROM product_model WHERE product_id = :product_id"),
@@ -509,14 +519,19 @@ async def update_product_structure(
                 text(
                     """
                     INSERT INTO product_factory_relation
-                        (product_id, factory_profile_id, production_relation_type)
-                    VALUES (:product_id, :factory_id, :relation_type)
+                        (product_id, factory_profile_id, production_relation_type,
+                         enterprise_id, enterprise_factory_relation_id)
+                    VALUES
+                        (:product_id, :factory_id, :relation_type,
+                         :enterprise_id, :enterprise_factory_relation_id)
                     """
                 ),
                 {
                     "product_id": product_id,
                     "factory_id": relation.factory_id,
                     "relation_type": relation.production_relation_type,
+                    "enterprise_id": payload.enterprise_id,
+                    "enterprise_factory_relation_id": factory_relations[relation.factory_id],
                 },
             )
         updated = await session.execute(

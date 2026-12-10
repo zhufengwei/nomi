@@ -137,11 +137,21 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
                     text(
                         """
                         INSERT INTO product_factory_relation
-                            (product_id, factory_profile_id, production_relation_type)
-                        VALUES (:product_id, :factory_id, 'self_manufactured')
+                            (product_id, factory_profile_id, production_relation_type,
+                             enterprise_id, enterprise_factory_relation_id)
+                        VALUES
+                            (:product_id, :factory_id, 'self_manufactured', :enterprise_id,
+                             (SELECT id FROM enterprise_factory_relation
+                              WHERE enterprise_id = :enterprise_id
+                                AND factory_profile_id = :factory_id
+                              ORDER BY created_at, id LIMIT 1))
                         """
                     ),
-                    {"product_id": owner_product, "factory_id": owner_factory},
+                    {
+                        "product_id": owner_product,
+                        "factory_id": owner_factory,
+                        "enterprise_id": owner_enterprise,
+                    },
                 )
 
                 listed_factory = connection.execute(
@@ -244,17 +254,30 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
                     text(
                         """
                         INSERT INTO product_factory_relation
-                            (product_id, factory_profile_id, production_relation_type)
+                            (product_id, factory_profile_id, production_relation_type,
+                             enterprise_id, enterprise_factory_relation_id)
                         VALUES
-                            (:listed_product, :listed_factory, 'self_manufactured'),
-                            (:private_product, :private_factory, 'self_manufactured')
+                            (:listed_product, :listed_factory, 'self_manufactured',
+                             :listed_enterprise,
+                             (SELECT id FROM enterprise_factory_relation
+                              WHERE enterprise_id = :listed_enterprise
+                                AND factory_profile_id = :listed_factory
+                              ORDER BY created_at, id LIMIT 1)),
+                            (:private_product, :private_factory, 'self_manufactured',
+                             :private_enterprise,
+                             (SELECT id FROM enterprise_factory_relation
+                              WHERE enterprise_id = :private_enterprise
+                                AND factory_profile_id = :private_factory
+                              ORDER BY created_at, id LIMIT 1))
                         """
                     ),
                     {
                         "listed_product": listed_product,
                         "listed_factory": listed_factory,
+                        "listed_enterprise": listed_enterprise,
                         "private_product": private_product,
                         "private_factory": private_factory,
+                        "private_enterprise": private_enterprise,
                     },
                 )
                 connection.execute(

@@ -31,7 +31,8 @@
 ### structure
 - 已有 model/variant 携带稳定 ID；新对象不传 ID，由服务端创建并返回新 ID。
 - 每个 variant 的 specifications 在事务内整体替换。
-- factory_relations 在事务内整体替换，factory 必须是该企业 active factory relation。
+- factory_relations 在事务内整体替换，factory 必须是该企业 active factory relation；每条关系同时持久化 `enterprise_id` 与 `enterprise_factory_relation_id`，数据库复合外键校验产品归属和关系身份。
+- 关系写入时仍检查 active；后续关系 ended/disputed 不会自动改写历史产品关系，且历史引用不允许删除关系身份。
 - 未提交的 variant/model 视为待删除对象；如被 group_production、product_image、product_moq 或 product_price_tier 引用，则返回 409，不做物理删除。
 - 由于商业条款引用 model/variant，新增型号后如需绑定 MOQ/价格，先提交 structure 获取新 ID，再提交 commercial-terms。
 - 产品更新使用行锁和 expected_updated_at 比较；旧版本返回 409，不能静默覆盖。

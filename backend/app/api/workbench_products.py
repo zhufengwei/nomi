@@ -290,16 +290,23 @@ async def create_product(
     valid_factories = await session.execute(
         text(
             """
-            SELECT factory_profile_id
-            FROM enterprise_factory_relation
-            WHERE enterprise_id = :enterprise_id
-              AND factory_profile_id = ANY(:factory_ids)
-              AND relation_status = 'active'
+            SELECT DISTINCT ON (efr.factory_profile_id)
+                   efr.factory_profile_id,
+                   efr.id AS enterprise_factory_relation_id
+            FROM enterprise_factory_relation efr
+            WHERE efr.enterprise_id = :enterprise_id
+              AND efr.factory_profile_id = ANY(:factory_ids)
+              AND efr.relation_status = 'active'
+            ORDER BY efr.factory_profile_id, efr.created_at, efr.id
             """
         ),
         {"enterprise_id": payload.enterprise_id, "factory_ids": factory_ids},
     )
-    if len(valid_factories.scalars().all()) != len(factory_ids):
+    factory_relations = {
+        row["factory_profile_id"]: row["enterprise_factory_relation_id"]
+        for row in valid_factories.mappings().all()
+    }
+    if len(factory_relations) != len(factory_ids):
         raise HTTPException(status_code=422, detail="Every producing factory must belong to this enterprise")
 
     await session.commit()
@@ -348,15 +355,19 @@ async def create_product(
                 text(
                     """
                     INSERT INTO product_factory_relation
-                        (product_id, factory_profile_id, production_relation_type)
+                        (product_id, factory_profile_id, production_relation_type,
+                         enterprise_id, enterprise_factory_relation_id)
                     VALUES
-                        (CAST(:product_id AS uuid), :factory_id, :relation_type)
+                        (CAST(:product_id AS uuid), :factory_id, :relation_type,
+                         :enterprise_id, :enterprise_factory_relation_id)
                     """
                 ),
                 {
                     "product_id": product_id,
                     "factory_id": relation.factory_id,
                     "relation_type": relation.production_relation_type,
+                    "enterprise_id": payload.enterprise_id,
+                    "enterprise_factory_relation_id": factory_relations[relation.factory_id],
                 },
             )
 

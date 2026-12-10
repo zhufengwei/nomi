@@ -178,3 +178,11 @@
 - 所有订单状态变更在事务中锁定 group_production 与 order 行，避免与拼单取消/状态迁移并发冲突。
 - 参与意向创建/撤回也要求 owner/admin/editor；viewer 只能查看，不能提交业务意向。
 - 拼单详情返回 confirmed_quantity 与当前企业自己的 participant_id/status，供前端展示和撤回。
+
+## 11. 关系身份与场地边界（0015）
+
+- `product_factory_relation` 现在持久化 `enterprise_id` 与 `enterprise_factory_relation_id`。数据库复合外键要求产品属于该企业、且引用的企业—工厂关系属于同一企业和同一工厂；不能只靠服务层临时 JOIN。
+- `group_production` 现在持久化创建时使用的 `product_factory_relation_id`。数据库复合外键要求拼单的 enterprise/product/factory 三元组与该产品生产关系完全一致，历史拼单可追溯到具体关系身份。
+- 写入时仍由服务层检查关系为 `active`；外键只保证身份一致，不会在关系后续 ended/disputed 时自动改写历史。历史业务引用使用 `ON DELETE RESTRICT`。
+- 关系表当前 UNIQUE 包含 `relation_type`，同一组合只保留一行。若未来需要“结束—重建—保留多个历史期间”，必须新增 episode/事件模型；不得覆盖旧行。
+- `factory_profile_facility` 表示工厂档案与实际场地的关系；`enterprise_facility_relation` 表示企业与场地的关系。两者相互独立，不能仅凭地址相同推断同一工厂或同一企业。共享场地可由多个工厂/企业关联，设备与产能的编辑权限仍按企业关系和数据归属判断。
