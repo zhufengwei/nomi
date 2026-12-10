@@ -59,16 +59,16 @@
 | WB-02 | 企业搜索 | `GET /workbench/search` | enterprise、factory、product、directory visibility | API 已有；筛选/分页/字段可见性需浏览器验收 |
 | WB-03 | 搜索详情 | 当前有搜索结果和目录资料接口；无独立完整企业详情路由证据 | directory profile、企业/工厂/产品公开字段 | 部分/缺失：不得用前端拼出未授权字段 |
 | WB-04 | 产品列表 | `GET /workbench/products` | product、product_factory | API 已有 |
-| WB-05 | 产品新建/编辑 | `POST/PUT /workbench/products` | product、category、factory relation | API 已有；图片上传/复杂关联需核对 |
-| WB-06~07 | 产品详情、型号规格 | `GET /workbench/products/{id}` | product model/variant/specification/MOQ | 部分：详情 API 存在，型号/规格完整交互与字段需核对 |
+| WB-05 | 产品新建/编辑 | `POST/PUT /workbench/products` | product、category、factory relation、models、variants、specifications、MOQs、price tiers | API 已有；创建模型支持完整嵌套结构；PUT 更新模型当前只含产品基础字段，图片媒体关联待开发/核对 |
+| WB-06~07 | 产品详情、型号规格 | `GET /workbench/products/{id}` | product model/variant/specification/MOQ/price tier | 后端请求模型已支持型号、variant、灵活规格、MOQ 与价格阶梯；需继续核对 GET 响应及 PUT 更新是否完整覆盖这些子对象 |
 | WB-08~09 | 合作消息收件箱/详情 | `GET /workbench/messages`、`GET /{conversation_id}` | conversation、message | API 已有 |
 | WB-10 | 发起合作请求 | `POST /workbench/messages` | conversation、participant、message | API 已有；真实接收方权限、去重和业务关联需 E2E 验证 |
 | WB-11~13 | 生产拼单 | 当前 API router 未注册拼单业务端点 | group production migrations / participant / demand records | **缺失**：数据库迁移不等于 API 已完成，页面先做规格，不做假交互 |
 | WB-14~15 | 工厂档案 | `GET/POST /workbench/factories`、`GET /{factory_id}` | factory_profile、facility、enterprise | API 已有 |
 | WB-16 | 设备登记 | `GET/POST /workbench/factories/{factory_id}/equipment` | equipment | API 已有；设备字段保持精简，不采集购买年份 |
 | WB-17 | 产能申报 | `GET/POST /workbench/factories/{factory_id}/capacity` | factory capacity declarations | API 已有；企业自述，不自动推算 |
-| WB-18 | 客户与合作伙伴列表 | `GET/POST/DELETE /workbench/partners` | partner bookmarks | 部分：当前实现的是收藏企业，不等于完整 CRM/客户管理 |
-| WB-19 | 合作伙伴详情 | 当前无完整合作伙伴详情 API 证据 | partner relationship/contact | 缺失/待核对 |
+| WB-18 | 客户与合作伙伴列表 | `GET/POST/DELETE /workbench/partners` | partner bookmarks、active cooperation relationships | 已有收藏与有效合作关系列表；不等于完整 CRM/联系人管理 |
+| WB-19 | 合作伙伴详情 | 当前无独立完整伙伴详情路由；可从搜索/伙伴列表读取部分信息 | enterprise、directory visibility、relationship | 部分：详情聚合、披露字段和联系人资料需核对/开发 |
 | WB-20~21 | 资料与文件 | 目前明确存在的是供应商申请附件接口 | attachment、file asset/version、scan status | 部分/缺失：通用企业文件中心 API 未见 |
 | WB-22~24 | 组织成员、邀请、角色管理 | `GET /workbench/organizations` 可列组织；未见成员邀请/成员 CRUD 路由 | enterprise_membership、account | **缺失**：成员管理页面不可先做可操作假 UI |
 | WB-25 | 企业/工厂切换 | `GET /workbench/organizations`；工厂列表接口 | enterprise membership、factory profile | 部分：企业切换有数据基础，工厂上下文切换需确认 |
@@ -139,3 +139,17 @@
 2. 对照本矩阵修正页面清单中的覆盖状态。
 3. 先完成站点地图和角色流程图，再逐页制作规格。
 4. 设计阶段允许标注“接口待开发”，正式前端上线前必须补齐并测试；不允许使用假数据模拟已完成业务。
+
+
+## 7. 2026-12-10 后端源码对账补充
+
+详见 `API_PAGE_COVERAGE_AUDIT_V1.md`。本轮静态代码审计确认：
+- 产品创建模型已包含型号、variant、灵活规格属性、MOQ 型号/规格关联和价格阶梯；产品更新模型目前只包含产品基础字段，不能据此认为子对象完整可编辑。
+- 产品媒体/图片未见在产品请求模型中直接绑定；申请附件路由不能代替产品媒体 API。
+- 工厂、设备和产能列表/新增接口均已存在；设备模型不含购买年份。
+- 合作消息支持合作请求、采购询价、寻源请求和拼单邀请等消息类型；拼单邀请消息不等于独立拼单业务。
+- 企业伙伴 API 已返回收藏项和 active cooperation relationships；没有独立完整伙伴详情聚合路由证据。
+- 企业成员管理、通用文件中心、拼单业务、平台供应商目录、平台 dashboard、审计查询仍未发现对应完整业务路由。
+- 平台审核事件会写入 `platform_audit_event`；当前路由盘点未发现审计检索端点。
+
+上述为源码静态审计结论，不代表真实环境已联调或浏览器验收。
