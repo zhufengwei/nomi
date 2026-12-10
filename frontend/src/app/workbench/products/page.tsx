@@ -56,6 +56,8 @@ interface ProductModel {
   model_name?: string | null;
   variants: ProductVariant[];
 }
+interface MoqDraft { moq_id?: string; model_id?: string; variant_id?: string; minimum_quantity: string; unit_code: string; note: string; }
+interface PriceTierDraft { price_tier_id?: string; model_id?: string; variant_id?: string; minimum_quantity: string; maximum_quantity: string; currency_code: string; price_amount: string; price_unit_code: string; visibility_scope: "private" | "platform" | "selected_partners"; valid_from: string; valid_until: string; }
 interface ProductDetail {
   product_id: string;
   product_name: string;
@@ -67,7 +69,7 @@ interface ProductDetail {
   factories: { factory_id: string; factory_name: string; production_relation_type: string; relation_status: string }[];
   models: ProductModel[];
   moqs: { moq_id: string; model_id?: string | null; variant_id?: string | null; minimum_quantity: string | number; unit_code: string; note?: string | null }[];
-  price_tiers: { price_tier_id: string; minimum_quantity: string | number; maximum_quantity?: string | number | null; currency_code: string; price_amount: string | number; price_unit_code: string; visibility_scope: string }[];
+  price_tiers: { price_tier_id: string; model_id?: string | null; variant_id?: string | null; minimum_quantity: string | number; maximum_quantity?: string | number | null; currency_code: string; price_amount: string | number; price_unit_code: string; visibility_scope: "private" | "platform" | "selected_partners"; valid_from?: string | null; valid_until?: string | null }[];
   images: ProductImage[];
 }
 interface ProductState {
@@ -118,6 +120,12 @@ export default function ProductsPage() {
   const [structureContextProductId, setStructureContextProductId] = useState<string | null>(null);
   const [structureBusy, setStructureBusy] = useState(false);
   const [modelDrafts, setModelDrafts] = useState<ModelDraft[]>([]);
+  const [termsOpen, setTermsOpen] = useState(false);
+  const [termsContextEnterpriseId, setTermsContextEnterpriseId] = useState<string | null>(null);
+  const [termsContextProductId, setTermsContextProductId] = useState<string | null>(null);
+  const [termsBusy, setTermsBusy] = useState(false);
+  const [moqDrafts, setMoqDrafts] = useState<MoqDraft[]>([]);
+  const [priceTierDrafts, setPriceTierDrafts] = useState<PriceTierDraft[]>([]);
   const [detailState, setDetailState] = useState<{
     enterpriseId: string | null;
     productId: string | null;
@@ -234,6 +242,112 @@ export default function ProductsPage() {
   async function loadProducts(enterpriseId: string) {
     const data = await apiFetch<{ items: ProductRow[] }>(`workbench/products?enterprise_id=${encodeURIComponent(enterpriseId)}`);
     setState({ enterpriseId, items: data.items || [], error: "" });
+  }
+
+  function openTermsEditor() {
+    if (!detail) return;
+    setTermsContextEnterpriseId(selectedEnterpriseId);
+    setTermsContextProductId(detail.product_id);
+    setMoqDrafts(detail.moqs.map((item) => ({
+      moq_id: item.moq_id,
+      model_id: item.model_id || undefined,
+      variant_id: item.variant_id || undefined,
+      minimum_quantity: String(item.minimum_quantity),
+      unit_code: item.unit_code,
+      note: item.note || "",
+    })));
+    setPriceTierDrafts(detail.price_tiers.map((item) => ({
+      price_tier_id: item.price_tier_id,
+      model_id: item.model_id || undefined,
+      variant_id: item.variant_id || undefined,
+      minimum_quantity: String(item.minimum_quantity),
+      maximum_quantity: item.maximum_quantity == null ? "" : String(item.maximum_quantity),
+      currency_code: item.currency_code,
+      price_amount: String(item.price_amount),
+      price_unit_code: item.price_unit_code,
+      visibility_scope: item.visibility_scope,
+      valid_from: item.valid_from?.slice(0, 10) || "",
+      valid_until: item.valid_until?.slice(0, 10) || "",
+    })));
+    setTermsOpen(true);
+  }
+
+  function updateMoqDraft(index: number, patch: Partial<MoqDraft>) {
+    setMoqDrafts((current) => current.map((item, i) => i === index ? { ...item, ...patch } : item));
+  }
+
+  function updatePriceTierDraft(index: number, patch: Partial<PriceTierDraft>) {
+    setPriceTierDrafts((current) => current.map((item, i) => i === index ? { ...item, ...patch } : item));
+  }
+
+  function addMoqDraft() {
+    setMoqDrafts((current) => [...current, { minimum_quantity: "", unit_code: "pcs", note: "" }]);
+  }
+
+  function addPriceTierDraft() {
+    setPriceTierDrafts((current) => [...current, {
+      minimum_quantity: "", maximum_quantity: "", currency_code: "USD", price_amount: "",
+      price_unit_code: "pcs", visibility_scope: "private", valid_from: "", valid_until: "",
+    }]);
+  }
+
+  async function saveCommercialTerms() {
+    if (!selectedEnterpriseId || termsContextEnterpriseId !== selectedEnterpriseId
+      || termsContextProductId !== detail?.product_id || !detail || !canWrite) return;
+    const invalidMoq = moqDrafts.some((item) => !item.minimum_quantity.trim() || Number(item.minimum_quantity) <= 0 || !item.unit_code.trim());
+    const invalidTier = priceTierDrafts.some((item) =>
+      !item.minimum_quantity.trim() || Number(item.minimum_quantity) <= 0
+      || !item.price_amount.trim() || Number(item.price_amount) <= 0
+      || !/^[A-Za-z]{3}$/.test(item.currency_code.trim())
+      || !item.price_unit_code.trim()
+      || (item.maximum_quantity.trim() && Number(item.maximum_quantity) < Number(item.minimum_quantity))
+      || (item.valid_from && item.valid_until && item.valid_until < item.valid_from)
+      || (item.variant_id && !item.model_id)
+    );
+    if (invalidMoq || invalidTier) {
+      message.warning("请检查 MOQ、价格、币种、单位及有效期；数量和价格必须大于零。");
+      return;
+    }
+    setTermsBusy(true);
+    try {
+      await apiFetch(`workbench/products/${detail.product_id}/commercial-terms`, {
+        method: "PUT",
+        body: JSON.stringify({
+          enterprise_id: selectedEnterpriseId,
+          expected_updated_at: detail.updated_at,
+          moqs: moqDrafts.map((item) => ({
+            moq_id: item.moq_id || null,
+            model_id: item.model_id || null,
+            variant_id: item.variant_id || null,
+            minimum_quantity: item.minimum_quantity.trim(),
+            unit_code: item.unit_code.trim(),
+            note: item.note.trim() || null,
+          })),
+          price_tiers: priceTierDrafts.map((item) => ({
+            price_tier_id: item.price_tier_id || null,
+            model_id: item.model_id || null,
+            variant_id: item.variant_id || null,
+            minimum_quantity: item.minimum_quantity.trim(),
+            maximum_quantity: item.maximum_quantity.trim() || null,
+            currency_code: item.currency_code.trim().toUpperCase(),
+            price_amount: item.price_amount.trim(),
+            price_unit_code: item.price_unit_code.trim(),
+            visibility_scope: item.visibility_scope,
+            valid_from: item.valid_from || null,
+            valid_until: item.valid_until || null,
+          })),
+        }),
+      });
+      setTermsOpen(false);
+      setTermsContextEnterpriseId(null);
+      setTermsContextProductId(null);
+      await openProduct(detail.product_id);
+      message.success("MOQ 与价格阶梯已保存");
+    } catch (reason) {
+      message.error(apiErrorMessage(reason));
+    } finally {
+      setTermsBusy(false);
+    }
   }
 
   function openStructureEditor() {
@@ -568,7 +682,7 @@ export default function ProductsPage() {
       >
         {detailLoading ? <Spin /> : detailError ? <Alert type="error" showIcon message={detailError} /> : detail ? (
           <Space direction="vertical" size={22} style={{ width: "100%" }}>
-            {canWrite && <Space wrap><Button onClick={startEditBasics}>编辑基本资料</Button><Button onClick={openStructureEditor}>编辑型号与规格</Button></Space>}
+            {canWrite && <Space wrap><Button onClick={startEditBasics}>编辑基本资料</Button><Button onClick={openStructureEditor}>编辑型号与规格</Button><Button onClick={openTermsEditor}>编辑 MOQ 与价格</Button></Space>}
             <Descriptions column={1} size="small" bordered items={[
               { key: "name", label: "产品名称", children: detail.product_name },
               { key: "category", label: "产品分类", children: detail.categories.map((item) => item.category_name).join("、") || "未分类" },
@@ -683,6 +797,60 @@ export default function ProductsPage() {
           ))}
           <Button type="dashed" block onClick={addModelDraft}>添加型号</Button>
         </Space>
+      </Modal>
+      <Modal
+        title="编辑 MOQ 与价格阶梯"
+        open={termsOpen && termsContextEnterpriseId === selectedEnterpriseId && termsContextProductId === selectedProductId}
+        onCancel={() => { setTermsOpen(false); setTermsContextEnterpriseId(null); setTermsContextProductId(null); }}
+        onOk={() => void saveCommercialTerms()}
+        confirmLoading={termsBusy}
+        okText="保存商业条款"
+        width={980}
+      >
+        <Typography.Paragraph className="page-note">
+          不关联型号表示适用于整个产品。价格披露默认私有；只有明确授权后才选择平台或指定合作伙伴可见。
+        </Typography.Paragraph>
+        <section>
+          <div className="panel-toolbar"><strong>最小起订量（MOQ）</strong><Button size="small" onClick={addMoqDraft}>添加 MOQ</Button></div>
+          <Space direction="vertical" style={{ width: "100%" }} size={10}>
+            {moqDrafts.map((item, index) => (
+              <div className="model-editor" key={item.moq_id || `new-moq-${index}`}>
+                <div className="panel-toolbar"><strong>MOQ {index + 1}</strong><Button danger type="link" onClick={() => setMoqDrafts((current) => current.filter((_, i) => i !== index))}>删除</Button></div>
+                <div className="form-grid-two">
+                  <div className="invite-field"><Typography.Text strong>适用型号</Typography.Text><Select allowClear style={{ width: "100%" }} value={item.model_id} onChange={(value) => updateMoqDraft(index, { model_id: value, variant_id: undefined })} options={detail?.models.map((model) => ({ value: model.model_id, label: [model.model_code, model.model_name].filter(Boolean).join(" · ") })) || []} /></div>
+                  <div className="invite-field"><Typography.Text strong>适用规格</Typography.Text><Select allowClear style={{ width: "100%" }} value={item.variant_id} disabled={!item.model_id} onChange={(value) => updateMoqDraft(index, { variant_id: value })} options={detail?.models.find((model) => model.model_id === item.model_id)?.variants.map((variant) => ({ value: variant.variant_id, label: [variant.variant_code, variant.variant_name].filter(Boolean).join(" · ") })) || []} /></div>
+                  <div className="invite-field"><Typography.Text strong>最小数量</Typography.Text><Input type="number" min={0} value={item.minimum_quantity} onChange={(event) => updateMoqDraft(index, { minimum_quantity: event.target.value })} /></div>
+                  <div className="invite-field"><Typography.Text strong>计量单位</Typography.Text><Input value={item.unit_code} onChange={(event) => updateMoqDraft(index, { unit_code: event.target.value })} maxLength={48} /></div>
+                </div>
+                <div className="invite-field"><Typography.Text strong>备注</Typography.Text><Input value={item.note} onChange={(event) => updateMoqDraft(index, { note: event.target.value })} maxLength={500} /></div>
+              </div>
+            ))}
+            {!moqDrafts.length && <Typography.Text type="secondary">尚未设置 MOQ。</Typography.Text>}
+          </Space>
+        </section>
+        <section style={{ marginTop: 24 }}>
+          <div className="panel-toolbar"><strong>价格阶梯</strong><Button size="small" onClick={addPriceTierDraft}>添加价格阶梯</Button></div>
+          <Space direction="vertical" style={{ width: "100%" }} size={10}>
+            {priceTierDrafts.map((item, index) => (
+              <div className="model-editor" key={item.price_tier_id || `new-price-tier-${index}`}>
+                <div className="panel-toolbar"><strong>价格阶梯 {index + 1}</strong><Button danger type="link" onClick={() => setPriceTierDrafts((current) => current.filter((_, i) => i !== index))}>删除</Button></div>
+                <div className="form-grid-two">
+                  <div className="invite-field"><Typography.Text strong>适用型号</Typography.Text><Select allowClear style={{ width: "100%" }} value={item.model_id} onChange={(value) => updatePriceTierDraft(index, { model_id: value, variant_id: undefined })} options={detail?.models.map((model) => ({ value: model.model_id, label: [model.model_code, model.model_name].filter(Boolean).join(" · ") })) || []} /></div>
+                  <div className="invite-field"><Typography.Text strong>适用规格</Typography.Text><Select allowClear style={{ width: "100%" }} value={item.variant_id} disabled={!item.model_id} onChange={(value) => updatePriceTierDraft(index, { variant_id: value })} options={detail?.models.find((model) => model.model_id === item.model_id)?.variants.map((variant) => ({ value: variant.variant_id, label: [variant.variant_code, variant.variant_name].filter(Boolean).join(" · ") })) || []} /></div>
+                  <div className="invite-field"><Typography.Text strong>起订数量</Typography.Text><Input type="number" min={0} value={item.minimum_quantity} onChange={(event) => updatePriceTierDraft(index, { minimum_quantity: event.target.value })} /></div>
+                  <div className="invite-field"><Typography.Text strong>结束数量（可空）</Typography.Text><Input type="number" min={0} value={item.maximum_quantity} onChange={(event) => updatePriceTierDraft(index, { maximum_quantity: event.target.value })} /></div>
+                  <div className="invite-field"><Typography.Text strong>币种</Typography.Text><Input value={item.currency_code} onChange={(event) => updatePriceTierDraft(index, { currency_code: event.target.value.toUpperCase() })} maxLength={3} /></div>
+                  <div className="invite-field"><Typography.Text strong>单价</Typography.Text><Input type="number" min={0} value={item.price_amount} onChange={(event) => updatePriceTierDraft(index, { price_amount: event.target.value })} /></div>
+                  <div className="invite-field"><Typography.Text strong>价格单位</Typography.Text><Input value={item.price_unit_code} onChange={(event) => updatePriceTierDraft(index, { price_unit_code: event.target.value })} maxLength={48} /></div>
+                  <div className="invite-field"><Typography.Text strong>披露范围</Typography.Text><Select style={{ width: "100%" }} value={item.visibility_scope} onChange={(value) => updatePriceTierDraft(index, { visibility_scope: value })} options={[{ value: "private", label: "仅企业内部" }, { value: "platform", label: "平台目录可见" }, { value: "selected_partners", label: "指定合作伙伴" }]} /></div>
+                  <div className="invite-field"><Typography.Text strong>生效日期</Typography.Text><Input type="date" value={item.valid_from} onChange={(event) => updatePriceTierDraft(index, { valid_from: event.target.value })} /></div>
+                  <div className="invite-field"><Typography.Text strong>失效日期</Typography.Text><Input type="date" value={item.valid_until} onChange={(event) => updatePriceTierDraft(index, { valid_until: event.target.value })} /></div>
+                </div>
+              </div>
+            ))}
+            {!priceTierDrafts.length && <Typography.Text type="secondary">尚未设置价格阶梯。</Typography.Text>}
+          </Space>
+        </section>
       </Modal>
       <Modal
         title="上传产品图片"
