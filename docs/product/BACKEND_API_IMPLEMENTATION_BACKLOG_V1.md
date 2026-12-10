@@ -203,3 +203,11 @@
 - enterprise_membership 已存在；成员管理 API 初版已实现。当前只支持已注册且邮箱已验证账号的站内邀请，未支持外部邮件投递和未注册邮箱邀请。
 - ProductCreate 有嵌套型号/规格/MOQ/价格阶梯，ProductUpdate 只有基础字段更新，编辑 API 需补齐。
 
+
+
+## 工厂设备与产能编辑 API 进展（2026-12-10）
+
+- 已实现 `PUT /workbench/factories/{factory_id}/equipment/{equipment_id}` 与 `PUT /workbench/factories/{factory_id}/capacity/{capacity_record_id}`。
+- 两个接口均先校验当前企业 writer 权限和工厂归属；设备地点必须属于该工厂；产能关联产品必须属于当前企业且已关联该工厂。
+- 产能更新校验数量、周期和日期范围；不存在或跨工厂记录返回 404。
+- 前端设备与产能列表已增加编辑入口；删除 API/UI 仍未实现。
