@@ -49,13 +49,17 @@
 | GET | `/workbench/group-productions/{id}` | 可见范围内成员 | 详情 |
 | PATCH | `/workbench/group-productions/{id}` | 发起企业 writer | 仅 draft 可编辑 |
 | POST | `/workbench/group-productions/{id}/publish` | 发起企业 writer | draft → open |
-| POST | `/workbench/group-productions/{id}/cancel` | 发起企业 owner/admin/editor | 允许状态按业务规则受限取消 |
+| POST | `/workbench/group-productions/{id}/cancel` | 发起企业 owner/admin/editor | 仅无订单记录时允许取消 |
+| POST | `/workbench/group-productions/{id}/confirm` | 发起企业 writer | target_reached → confirmed |
+| POST | `/workbench/group-productions/{id}/start-production` | 发起企业 writer | confirmed → in_production |
+| POST | `/workbench/group-productions/{id}/complete` | 发起企业 writer | in_production → completed |
 | POST | `/workbench/group-productions/{id}/participants` | 买方企业 writer | 提交参与意向 |
 | POST | `/workbench/group-productions/{id}/participants/{participant_id}/confirm` | 发起企业 writer | pending → confirmed |
 | POST | `/workbench/group-productions/{id}/participants/{participant_id}/reject` | 发起企业 writer | pending → rejected |
 | POST | `/workbench/group-productions/{id}/participants/{participant_id}/withdraw` | 参与买方 writer | pending → withdrawn |
 | GET | `/workbench/group-productions/{id}/participants` | 发起企业 writer | 查看参与企业及意向 |
 | POST | `/workbench/group-productions/{id}/participants/{participant_id}/orders` | 发起企业 writer | 显式创建订单记录 |
+| GET | `/workbench/group-productions/{id}/orders` | 发起企业或对应买方 | 只返回本企业可见订单 |
 | POST | `/workbench/group-productions/{id}/progress` | 发起企业 writer | 新增进度 |
 | GET | `/workbench/group-productions/{id}/progress` | 可见范围内成员 | 查看授权范围内进度 |
 
@@ -113,7 +117,7 @@
 - 发起企业只能管理自己创建的拼单。
 - 买方企业只能管理自己的参与意向与订单。
 - platform visibility 只表示可在平台目录中发现，不表示全部企业内部字段公开。
-- private 拼单只对发起企业和已获授权参与企业可见。
+- private 拼单只对发起企业和已获授权参与企业可见；当前一期参与意向入口只允许加入 platform 可见的 open 拼单，private 拼单需另行实现明确邀请授权，不能通过猜测 ID 加入。
 - 参与企业列表仅发起企业可见；其他买方不可读取竞争对手意向。
 - 不暴露私有价格、联系人、工厂精确地址或企业未授权资料。
 - 生产进度的作者身份、所属企业和时间戳必须由服务端写入。
@@ -145,3 +149,17 @@
 - progress 只允许合法 progress_code，且不产生平台认证措辞。
 
 **交付门槛：API schema、服务逻辑、租户/权限测试、PostgreSQL 16 migration 回归、OpenAPI 契约和浏览器端 E2E 全部通过后，才能把拼单页面标记为可用。**
+
+
+## 9. 当前代码落地状态（2026-12-10）
+
+已在 `design/page-inventory-v1` 分支新增 `backend/app/api/workbench_group_productions.py` 并注册到 FastAPI：
+- 已实现拼单列表、创建草稿、详情、草稿更新、发布、取消。
+- 已实现买方提交参与意向、发起企业确认/拒绝、买方撤回、发起企业查看参与方。
+- 已实现独立订单创建与按企业隔离的订单列表。
+- 已实现拼单确认、开始生产、完成状态迁移，以及生产进度新增/读取。
+- 已加入企业 active membership 与 owner/admin/editor 写权限检查；product/model/variant/factory 归属校验；状态、数量、单位、截止时间校验。
+- 取消存在订单记录的拼单会被拒绝；订单只允许从已确认参与意向创建，且拼单必须达到目标并进入 target_reached/confirmed。
+- private 拼单当前不会被新买方通过目录入口加入；后续需单独设计邀请授权。
+
+测试已新增 schema/路由契约单元测试；PostgreSQL 16 端到端业务流程、并发竞争、租户越权测试仍待 CI 和集成测试补齐。**当前不应标记为生产可用。**
