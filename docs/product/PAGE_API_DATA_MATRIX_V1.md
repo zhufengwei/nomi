@@ -160,3 +160,31 @@
 - `file_asset`、`file_asset_version`、`file_asset_relation` 已在初始 SQL 建表；当前缺通用 API。
 - `product_image` 已建表并由 GET 读取；写接口缺失，且与 file_asset/version 的统一关联需设计。
 - `enterprise_membership` 已有成员角色和状态字段；成员管理 API 已复用现有表实现。站内邀请绑定现有账号 ID，不新增 token 表。
+
+
+## 8. 2026-12-10 正式前端初版落地
+
+开发分支 `design/page-inventory-v1` 已不再是只有静态原型的空前端，现有真实页面与接口绑定如下：
+
+| 页面 | 当前真实交互 | 尚未完成 |
+|---|---|---|
+| AUTH 登录 | OIDC Authorization Code + PKCE、BFF HttpOnly cookie、session/logout | 生产 OIDC 配置与浏览器 E2E |
+| WB-01 工作台 | summary 统计、企业上下文切换 | 真实数据异常/缓存隔离 E2E |
+| WB-04~07 产品 | 产品列表、详情抽屉、工厂/型号/规格/MOQ/价格/受控图片读取 | 产品基础字段与 configuration 编辑器、图片上传/管理 |
+| WB-14~17 工厂 | 工厂列表/详情、设备与产能记录展示 | 工厂新增、设备新增、产能新增/编辑 |
+| WB-08~10 合作消息 | 收件箱/已发送、详情、已读、回复、接受/拒绝 | 新建消息表单、附件消息 |
+| WB-11~13 拼单 | 创建草稿、发布、参与意向、确认/拒绝/撤回、独立订单确认/取消/完成、进度记录 | 编辑器、私有拼单邀请、浏览器 E2E |
+| WB-22~24 成员 | 成员列表、邀请已验证账号、撤销待处理邀请、站内接受/拒绝邀请 | 完整角色/状态编辑表单、浏览器 E2E |
+| WB-20~21 文件 | 文件资产列表与扫描状态 | 上传、版本替换、关联与披露管理 |
+| WB-02 企业搜索、WB-18/19 伙伴 | 尚未接入正式前端 | 搜索筛选、伙伴详情/收藏/合作关系交互 |
+| ENR 入库门户 | 尚未接入正式前端 | 分步申请、草稿、提交、修订历史 |
+| ADM 平台后台 | 尚未接入正式前端 | 审核队列、审核详情、运营与审计页面 |
+
+### BFF 安全边界
+
+- 浏览器只访问同源 `/api/auth/*` 与 `/api/backend/*`，不直接持有 bearer token。
+- ID Token 存放 HttpOnly/SameSite=Lax cookie；BFF 检查 state、nonce、issuer、audience、expiry；FastAPI 后端仍负责验签和完整 claims 校验。
+- BFF 只代理到配置的 FastAPI 根地址与固定 `/api/v1` 路径，不接受客户端任意目标 URL。
+- BFF 所有 API 响应设置 private/no-store；文件读取仍由后端检查 membership、对象归属与 clean 扫描状态。
+
+页面清单仍未全部实现；列表/详情初版不能等同于完整页面完成，也不能替代浏览器 E2E。
