@@ -72,28 +72,56 @@ async def _get_owned_application(
     application_id: UUID,
     *,
     for_update: bool = False,
+    require_write: bool = False,
 ) -> dict[str, Any]:
     lock_clause = "FOR UPDATE" if for_update else ""
     result = await session.execute(
         text(
             f"""
-            SELECT id::text AS id, application_kind, enterprise_id::text AS enterprise_id,
+            SELECT id::text AS id, applicant_account_id::text AS applicant_account_id,
+                   application_kind, enterprise_id::text AS enterprise_id,
                    target_factory_profile_id::text AS target_factory_profile_id,
                    status, current_revision_no, submitted_at, decided_at,
                    created_at, updated_at
             FROM supplier_application
             WHERE id = :application_id
-              AND applicant_account_id = CAST(:account_id AS uuid)
             {lock_clause}
             """
         ),
-        {"application_id": application_id, "account_id": account_id},
+        {"application_id": application_id},
     )
     application = result.mappings().one_or_none()
     if application is None:
         raise HTTPException(status_code=404, detail="Supplier application not found")
-    return dict(application)
 
+    enterprise_id = application["enterprise_id"]
+    if enterprise_id is None:
+        if application["applicant_account_id"] != account_id:
+            raise HTTPException(status_code=404, detail="Supplier application not found")
+        return dict(application)
+
+    membership = await session.execute(
+        text(
+            """
+            SELECT membership_role
+            FROM enterprise_membership
+            WHERE user_account_id = CAST(:account_id AS uuid)
+              AND enterprise_id = CAST(:enterprise_id AS uuid)
+              AND membership_status = 'active'
+              AND membership_role IN ('owner', 'admin', 'editor', 'viewer')
+            """
+        ),
+        {"account_id": account_id, "enterprise_id": enterprise_id},
+    )
+    role = membership.scalar_one_or_none()
+    if role is None:
+        raise HTTPException(status_code=404, detail="Supplier application not found")
+    if require_write and role == "viewer":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Viewer membership is read-only",
+        )
+    return dict(application)
 
 @router.post("", status_code=status.HTTP_201_CREATED)
 async def create_supplier_application(
@@ -192,7 +220,20 @@ async def list_supplier_applications(
                    status, current_revision_no, submitted_at, decided_at,
                    created_at, updated_at
             FROM supplier_application
-            WHERE applicant_account_id = CAST(:account_id AS uuid)
+            WHERE (
+                enterprise_id IS NULL
+                AND applicant_account_id = CAST(:account_id AS uuid)
+            ) OR (
+                enterprise_id IS NOT NULL
+                AND EXISTS (
+                    SELECT 1
+                    FROM enterprise_membership em
+                    WHERE em.enterprise_id = supplier_application.enterprise_id
+                      AND em.user_account_id = CAST(:account_id AS uuid)
+                      AND em.membership_status = 'active'
+                      AND em.membership_role IN ('owner', 'admin', 'editor', 'viewer')
+                )
+            )
             ORDER BY updated_at DESC, id
             """
         ),
@@ -253,6 +294,7 @@ async def save_supplier_application_step(
             account["id"],
             application_id,
             for_update=True,
+            require_write=True,
         )
         if application["status"] not in ("draft", "supplement_required"):
             raise HTTPException(
@@ -312,6 +354,7 @@ async def submit_supplier_application(
             account["id"],
             application_id,
             for_update=True,
+            require_write=True,
         )
         if application["status"] not in ("draft", "supplement_required"):
             raise HTTPException(
