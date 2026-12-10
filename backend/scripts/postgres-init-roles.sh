@@ -14,6 +14,10 @@ set -euo pipefail
 RUNTIME_USER="${NOMI_RUNTIME_USER:-nomi_runtime}"
 MIGRATION_USER="${NOMI_MIGRATION_USER:-nomi_migration}"
 
+# The postgres image exposes the superuser password as POSTGRES_PASSWORD;
+# psql reads PGPASSWORD.
+export PGPASSWORD="${PGPASSWORD:-${POSTGRES_PASSWORD:-}}"
+
 for name in "$RUNTIME_USER" "$MIGRATION_USER"; do
     if ! [[ "$name" =~ ^[a-z_][a-z0-9_]*$ ]]; then
         echo "invalid role name: $name" >&2
