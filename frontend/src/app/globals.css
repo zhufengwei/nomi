@@ -80,3 +80,17 @@ a { color: inherit; text-decoration: none; }
 
 .file-input { width: 100%; padding: 10px; border: 1px solid #dbe2e9; background: #fff; color: #33475b; }
 .hash-text { word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+
+.enrollment-page { min-height: 100vh; background: #f4f6f8; }
+.enrollment-topbar { height: 64px; padding: 0 28px; display: flex; align-items: center; justify-content: space-between; background: #fff; border-bottom: 1px solid #e5eaf0; }
+.enrollment-content { max-width: 1180px; margin: 0 auto; padding: 32px 24px 64px; }
+.enrollment-list { margin-top: 20px; }
+.enrollment-editor { margin-top: 24px; }
+.enrollment-progress { display: grid; gap: 18px; }
+.compact-heading { margin: 0 0 18px; }
+.attachment-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 12px; }
+@media (max-width: 720px) {
+  .enrollment-topbar { padding: 0 16px; }
+  .enrollment-content { padding: 20px 12px 40px; }
+  .attachment-toolbar { align-items: flex-start; flex-direction: column; }
+}
