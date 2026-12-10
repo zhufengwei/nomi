@@ -173,6 +173,15 @@ async def invite_enterprise_member(
     await session.commit()
     async with session.begin():
         manager_role = await _require_manager(session, account["id"], payload.enterprise_id)
+        enterprise_lock = await session.execute(
+            text("SELECT id FROM enterprise WHERE id = :enterprise_id FOR UPDATE"),
+            {"enterprise_id": payload.enterprise_id},
+        )
+        if enterprise_lock.scalar_one_or_none() is None:
+            raise HTTPException(status_code=404, detail="Enterprise not found")
+        # Re-check after acquiring the enterprise lock so a concurrent demotion
+        # cannot leave a stale owner/admin authorization in this transaction.
+        manager_role = await _require_manager(session, account["id"], payload.enterprise_id)
         if manager_role == "admin" and payload.membership_role == "admin":
             raise HTTPException(status_code=403, detail="Only an owner may invite an admin member")
         await session.execute(
@@ -329,6 +338,7 @@ async def update_enterprise_member(
         )
         if enterprise_lock.scalar_one_or_none() is None:
             raise HTTPException(status_code=404, detail="Enterprise not found")
+        actor_role = await _require_manager(session, account["id"], enterprise_id)
         result = await session.execute(
             text(
                 """
