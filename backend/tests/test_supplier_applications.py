@@ -252,6 +252,9 @@ def test_supplier_application_draft_steps_and_ownership(monkeypatch) -> None:
                     {"id": application_id},
                 )
                 connection.execute(
+                    text("SELECT set_config('nomi.allow_revision_removal', 'on', true)")
+                )
+                connection.execute(
                     text("DELETE FROM supplier_application_revision WHERE application_id = CAST(:id AS uuid)"),
                     {"id": application_id},
                 )
