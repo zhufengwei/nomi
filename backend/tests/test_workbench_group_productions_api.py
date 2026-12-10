@@ -203,6 +203,15 @@ def test_group_production_end_to_end_lifecycle(monkeypatch) -> None:
             assert buyer_orders.status_code == 200
             assert len(buyer_orders.json()["items"]) == 1
 
+            order_id = order.json()["order_id"]
+            buyer_confirms_order = client.post(
+                f"/api/v1/workbench/group-productions/{group_id}/orders/{order_id}/confirm",
+                params={"enterprise_id": str(buyer_enterprise)},
+                headers=buyer_headers,
+            )
+            assert buyer_confirms_order.status_code == 200, buyer_confirms_order.text
+            assert buyer_confirms_order.json()["order_status"] == "confirmed"
+
             buyer_cannot_read_competitor_list = client.get(
                 f"/api/v1/workbench/group-productions/{group_id}/participants",
                 params={"enterprise_id": str(buyer_enterprise)},
@@ -244,6 +253,14 @@ def test_group_production_end_to_end_lifecycle(monkeypatch) -> None:
             )
             assert completed.status_code == 200, completed.text
             assert completed.json()["status"] == "completed"
+
+            order_completed = client.post(
+                f"/api/v1/workbench/group-productions/{group_id}/orders/{order_id}/complete",
+                params={"enterprise_id": str(owner_enterprise)},
+                headers=owner_headers,
+            )
+            assert order_completed.status_code == 200, order_completed.text
+            assert order_completed.json()["order_status"] == "completed"
     finally:
         with engine.begin() as connection:
             if group_id:
