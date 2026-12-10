@@ -1,0 +1,166 @@
+# NOMI 页面—后端 API 代码对账审计 V1.0
+
+- 审计对象：`zhufengwei/nomi` 的 `main` 分支后端源码
+- 审计日期：2026-12-10
+- 审计方式：逐文件检查 FastAPI 路由注册、router decorator、Pydantic 请求模型和关键 SQL 操作
+- 范围：企业工作台、产品、工厂、消息、合作伙伴、入库申请、平台审核、附件
+- 结论只描述源码中可见能力；未进行生产环境接口调用，不代表真实部署环境已可用。
+
+## 1. 注册路由清单（源码确认）
+
+`backend/app/main.py` 实际注册以下业务路由：
+- `/workbench`
+- `/workbench/messages`
+- `/workbench/products`
+- `/workbench/factories`
+- `/supplier-applications`
+- `/supplier-applications` 的附件路由
+- `/platform/supplier-applications`
+- `/platform/supplier-applications` 的附件路由
+- `/platform` 的角色授权路由
+- 扫描器回调路由
+- health 与 auth/me
+
+注意：以上为 router prefix，最终完整路径还要加配置项 `api_v1_prefix`。
+
+## 2. 已有能力（路由与模型代码确认）
+
+### 2.1 企业工作台与企业搜索
+文件：`backend/app/api/workbench.py`
+
+| 路由 | 方法 | 代码确认的能力 |
+|---|---|---|
+| `/workbench/summary` | GET | 企业工作台统计：产品、工厂、收藏伙伴、收件/发件请求、未读会话 |
+| `/workbench/organizations` | GET | 当前账号有效企业成员关系列表 |
+| `/workbench/directory-profile` | GET/PUT | 企业目录可见范围与可搜索字段 |
+| `/workbench/search` | GET | 按企业/工厂/产品搜索；支持分页与 entity_type |
+| `/workbench/partners` | GET/POST/DELETE | 收藏伙伴列表、合作关系列表、创建/删除收藏 |
+
+搜索可见性按企业目录设置控制；合作伙伴收藏是企业维度，不是单纯个人收藏。
+现有伙伴 GET 返回 bookmarks 与 active cooperation relationships，但没有单独的伙伴详情聚合路由，也没有从该文件确认内部备注更新 API（创建收藏时可写 note）。
+
+### 2.2 产品
+文件：`backend/app/api/workbench_products.py`
+
+| 路由 | 方法 | 代码确认的能力 |
+|---|---|---|
+| `/workbench/products` | GET/POST | 产品列表与创建 |
+| `/workbench/products/{product_id}` | GET/PUT | 产品详情与更新 |
+
+请求模型明确包含：
+- 产品名称、分类、描述、材质、品牌。
+- 一个或多个实际生产工厂关联及生产关系类型。
+- 多型号（model_code/model_name）。
+- 每个型号下多个 variant。
+- 每个 variant 下灵活规格属性（attribute_name/value/unit_code）。
+- MOQ 可关联 model_index 与 variant_index，含数量、单位、备注。
+- 价格阶梯可关联型号/variant，含数量区间、币种、价格、披露范围和有效期。
+
+重要差异：产品请求模型支持型号、规格、MOQ、价格阶梯，但这不等于产品图片上传/产品文件管理已具备；图片与附件需另查文件资产绑定接口。当前该 router 未发现产品删除路由。
+
+### 2.3 工厂、设备与产能
+文件：`backend/app/api/workbench_factories.py`
+
+| 路由 | 方法 | 代码确认的能力 |
+|---|---|---|
+| `/workbench/factories` | GET/POST | 工厂列表与创建 |
+| `/workbench/factories/{factory_id}` | GET | 工厂详情 |
+| `/workbench/factories/{factory_id}/equipment` | GET/POST | 设备登记列表与新增 |
+| `/workbench/factories/{factory_id}/capacity` | GET/POST | 企业申报产能列表与新增 |
+
+设备模型字段包含类别、名称、品牌、型号、数量、来源、使用状态、可选 facility_id 和备注；没有购买年份字段。产能模型支持产品关联、类型、数量/单位、周期、起止日期和统计日期。源码未显示根据设备自动推算产能。
+
+### 2.4 合作消息
+文件：`backend/app/api/workbench_messages.py`
+
+| 路由 | 方法 | 代码确认的能力 |
+|---|---|---|
+| `/workbench/messages` | GET/POST | 会话列表与创建 |
+| `/workbench/messages/{conversation_id}` | GET | 会话详情 |
+| `/workbench/messages/{conversation_id}/read` | POST | 标记已读 |
+| `/workbench/messages/{conversation_id}/decision` | POST | 接受/拒绝会话 |
+| `/workbench/messages/{conversation_id}/replies` | POST | 回复 |
+
+会话类型枚举含 cooperation_request、purchase_inquiry、sourcing_request、group_production_invitation。
+注意：`group_production_invitation` 是消息类型，不是拼单业务对象管理 API。
+
+### 2.5 入库申请与平台审核
+文件：`backend/app/api/supplier_applications.py`、`platform_supplier_applications.py`
+
+- 企业侧：创建申请、申请列表/详情、保存分步骤草稿、提交、查看修订历史。
+- 步骤代码：enterprise、factory、products、equipment_capacity、quality_qualification、site_media、submit。
+- 提交时创建不可变 revision 快照并计算 SHA-256。
+- 平台侧：申请队列/详情、开始审核、要求补充、通过、拒绝。
+- 审核动作按当前状态进行状态迁移，写 review event 与 platform audit event。
+
+### 2.6 附件
+文件：`backend/app/api/supplier_attachments.py`、`platform_supplier_attachments.py`
+
+- 已有能力是供应商申请上下文中的附件上传意图、上传、列表、下载，以及平台审核端附件查看/下载。
+- 不能据此推断存在通用企业文件中心、产品图片库或企业任意文件版本管理。
+
+### 2.7 平台角色授权
+文件：`backend/app/api/platform_access.py`
+- 已有平台角色 assignment 列表、授权、撤销。
+- 这不是企业组织成员邀请/成员角色管理 API。
+
+## 3. 页面/API 缺口（按源码未发现对应业务路由）
+
+| 页面/功能 | 现状 | 开发判断 |
+|---|---|---|
+| 生产拼单列表/详情/创建/编辑/关闭/参与意向 | 未发现独立拼单 router；只有消息类型 group_production_invitation | 需要新增拼单领域 API 与状态机 |
+| 企业成员邀请/撤销/角色变更/成员审计 | 仅有 organizations 成员企业列表查询；平台角色授权属于另一套权限 | 需要新增企业成员管理 API |
+| 通用企业文件中心 | 只有供应商申请附件路由 | 需要设计统一文件资产查询、关联、版本、披露与授权 API |
+| 产品图片绑定/产品媒体管理 | 产品 CRUD 请求模型未见图片字段；附件路由绑定申请上下文 | 需明确文件资产与产品关系后开发 |
+| 伙伴详情聚合 | 搜索结果与伙伴列表可用；未发现伙伴详情独立路由 | 可先由搜索/伙伴数据组合页面，但正式详情需字段授权方案 |
+| 平台核心供应商总览 | 目前平台侧列表主要是申请队列，不等于已入库供应商目录 | 需要核心供应商只读查询 API |
+| 平台工厂/产品管理查询 | 未发现独立平台运营检索路由 | 需按平台权限设计只读查询 |
+| 平台运营统计首页 | 企业工作台有 summary；未发现平台运营汇总 API | 需要独立聚合统计 API |
+| 平台审计事件查询 | 审核动作会写 platform_audit_event；未发现审计查询 router | 需要只读审计检索 API |
+| 持久化企业/工厂上下文切换 | organizations 可查询企业列表；未确认专用上下文切换接口 | 先确认前端请求级 enterprise_id 模式，再决定是否需要 API |
+
+## 4. 字段目录与代码的关键对齐结果
+
+| 产品字段目录 | 后端模型对账 |
+|---|---|
+| 产品名称、分类、描述、材质、品牌 | 已见 |
+| 实际生产工厂关系 | 已见，且至少一个 factory_relations |
+| 型号 | 已见 |
+| 规格参数名称/值/单位 | 已见 |
+| MOQ 数量/单位/型号/规格关联 | 已见，使用 model_index/variant_index |
+| 价格阶梯 | 已见，且有披露范围、币种、有效期 |
+| 产品图片 | 产品请求模型未见；待文件资产关联设计 |
+| 设备名称/品牌/型号/数量/状态 | 已见 |
+| 设备购买年份 | 未见，符合不采集原则 |
+| 产能数量/单位/周期/统计日期 | 已见 |
+| 联系人/联系人邮箱/官网等企业主档字段 | 不能从当前产品/工厂 router 推断；需检查入库步骤 schema 与迁移字段 |
+
+## 5. 开发优先级建议
+
+### P0：支撑当前页面可真实使用
+1. 产品图片/媒体与文件资产绑定（先明确统一文件模型与安全扫描边界）。
+2. 企业组织成员管理：成员列表、邀请、接受、撤销、角色变更、最后 Owner 保护。
+3. 产品/工厂/设备/产能页面与现有 API 的端到端联调和权限测试。
+4. 企业搜索、伙伴收藏、合作消息的真实前端流程。
+
+### P1：核心业务闭环
+1. 生产拼单领域模型、状态机、参与意向和通知；与“消息邀请”分开。
+2. 通用企业文件中心（租户隔离、关联对象、披露范围、版本、扫描状态）。
+3. 平台核心供应商目录与企业/工厂/产品只读管理视图。
+4. 企业/工厂上下文切换的服务端授权和客户端缓存隔离。
+
+### P2：平台运营与治理
+1. 平台运营统计 API。
+2. platform_audit_event 检索 API（只读、脱敏、分页、筛选）。
+3. 伙伴详情聚合 API（仅在前端组合现有数据不足时建设）。
+
+## 6. 不应误判的边界
+
+- 平台审核申请通过，不等于平台验证工厂真实生产能力。
+- 企业自述产能不是平台校准产能。
+- 消息中的拼单邀请不是拼单订单。
+- 产品型号/规格/MOQ 的后端能力已存在，不应重复造一套字段模型。
+- 申请附件不是通用文件中心。
+- 平台角色 assignment 不是企业成员角色。
+- 有 audit event 写入，不等于有审计查询页面/API。
+- 本文只基于源码审计，仍需 CI、数据库迁移与浏览器 E2E 验证。
