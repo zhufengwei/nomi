@@ -103,6 +103,15 @@ $$;
 --   nomi_migration    yes    no          no                    Alembic/DDL owner
 --   nomi_runtime      yes    no          no                    API
 --   nomi_maintenance  no     no          n/a                   audited SET ROLE
+--   nomi_operator     yes    no          yes (time-bound)      human break-glass
+--
+-- Maintenance authorization path (§11.16): a human operator connects as
+-- nomi_operator, which has no table rights of its own. An administrator grants
+-- nomi_operator membership in nomi_maintenance for a bounded window only; the
+-- operator runs SET ROLE nomi_maintenance, performs the reviewed repair, writes
+-- an audit row, and RESETs ROLE. nomi_runtime is never a member and cannot
+-- SET ROLE. The migration only asserts that runtime is not a member; it does
+-- not grant the operator membership.
 --
 -- Deployment order is a hard gate (§11.13): schema/function rollout, API
 -- cutover, then E.1 INSERT guard and PART F revokes. Never enable the guard
