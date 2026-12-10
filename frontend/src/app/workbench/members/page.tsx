@@ -8,6 +8,7 @@ import { useAuth } from "@/components/auth-provider";
 
 interface MemberRow {
   membership_id: string;
+  user_account_id: string;
   email?: string | null;
   display_name?: string | null;
   membership_role: string;
@@ -27,7 +28,7 @@ const roleLabels: Record<string, string> = { owner: "所有者", admin: "管理�
 const statusLabels: Record<string, string> = { active: "已加入", invited: "待接受", suspended: "已暂停", revoked: "已撤销" };
 
 export default function MembersPage() {
-  const { selectedEnterpriseId, organizations } = useAuth();
+  const { account, selectedEnterpriseId, organizations, refreshOrganizations } = useAuth();
   const { message } = AntApp.useApp();
   const [state, setState] = useState<MemberState>({ enterpriseId: null, items: [], error: "" });
   const [inviteOpen, setInviteOpen] = useState(false);
@@ -84,6 +85,31 @@ export default function MembersPage() {
     }
   }
 
+  function canManageMember(row: MemberRow) {
+    if (!canInvite || row.membership_status === "invited" || row.membership_status === "revoked") return false;
+    if (actorRole === "admin" && ["owner", "admin"].includes(row.membership_role)) return false;
+    if (row.user_account_id === account?.id && actorRole !== "owner") return false;
+    return true;
+  }
+
+  async function updateMember(row: MemberRow, patch: { membership_role?: string; membership_status?: string }) {
+    if (!selectedEnterpriseId) return;
+    setBusyMembershipId(row.membership_id);
+    try {
+      await apiFetch(
+        `workbench/members/${row.membership_id}?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`,
+        { method: "PATCH", body: JSON.stringify(patch) },
+      );
+      await refreshOrganizations();
+      await loadMembers(selectedEnterpriseId);
+      message.success("成员权限已更新");
+    } catch (reason) {
+      message.error(apiErrorMessage(reason));
+    } finally {
+      setBusyMembershipId(null);
+    }
+  }
+
   async function revokeInvitation(row: MemberRow) {
     if (!selectedEnterpriseId) return;
     setBusyMembershipId(row.membership_id);
@@ -107,8 +133,44 @@ export default function MembersPage() {
   const error = current ? state.error : "";
   const columns: ColumnsType<MemberRow> = [
     { title: "成员", key: "member", render: (_, row) => <><strong>{row.display_name || "未设置姓名"}</strong><div className="table-subtext">{row.email || "未公开邮箱"}</div></> },
-    { title: "角色", dataIndex: "membership_role", key: "membership_role", render: (value: string) => roleLabels[value] || value },
-    { title: "状态", dataIndex: "membership_status", key: "membership_status", render: (value: string) => <Tag>{statusLabels[value] || value}</Tag> },
+    {
+      title: "角色",
+      dataIndex: "membership_role",
+      key: "membership_role",
+      render: (value: string, row) => canManageMember(row) ? (
+        <Select
+          size="small"
+          style={{ width: 112 }}
+          value={value}
+          loading={busyMembershipId === row.membership_id}
+          onChange={(next) => void updateMember(row, { membership_role: next })}
+          options={[
+            ...(actorRole === "owner" ? [{ value: "owner", label: "所有者" }, { value: "admin", label: "管理员" }] : []),
+            { value: "editor", label: "编辑者" },
+            { value: "viewer", label: "查看者" },
+          ]}
+        />
+      ) : roleLabels[value] || value,
+    },
+    {
+      title: "状态",
+      dataIndex: "membership_status",
+      key: "membership_status",
+      render: (value: string, row) => canManageMember(row) ? (
+        <Select
+          size="small"
+          style={{ width: 112 }}
+          value={value}
+          loading={busyMembershipId === row.membership_id}
+          onChange={(next) => void updateMember(row, { membership_status: next })}
+          options={[
+            { value: "active", label: "已加入" },
+            { value: "suspended", label: "已暂停" },
+            { value: "revoked", label: "已撤销" },
+          ]}
+        />
+      ) : <Tag>{statusLabels[value] || value}</Tag>,
+    },
     { title: "加入时间", dataIndex: "joined_at", key: "joined_at", render: (value?: string) => value ? new Date(value).toLocaleDateString() : "—" },
     {
       title: "操作",
