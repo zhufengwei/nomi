@@ -109,7 +109,11 @@ export default function GroupProductionsPage() {
   const [busy, setBusy] = useState(false);
 
   const [createOpen, setCreateOpen] = useState(false);
-  const [products, setProducts] = useState<ProductOption[]>([]);
+  const [productsState, setProductsState] = useState<{ enterpriseId: string | null; items: ProductOption[] }>({ enterpriseId: null, items: [] });
+  const products = productsState.enterpriseId === selectedEnterpriseId ? productsState.items : [];
+  const [createContextEnterpriseId, setCreateContextEnterpriseId] = useState<string | null>(null);
+  const [joinContextEnterpriseId, setJoinContextEnterpriseId] = useState<string | null>(null);
+  const [progressContextEnterpriseId, setProgressContextEnterpriseId] = useState<string | null>(null);
   const [productLoading, setProductLoading] = useState(false);
   const [selectedProductId, setSelectedProductId] = useState<string>();
   const [productDetailState, setProductDetailState] = useState<{ productId: string | null; detail: ProductDetail | null }>({ productId: null, detail: null });
@@ -225,13 +229,18 @@ export default function GroupProductionsPage() {
 
   async function openCreate() {
     if (!selectedEnterpriseId) return;
+    const enterpriseId = selectedEnterpriseId;
+    setCreateContextEnterpriseId(enterpriseId);
+    setProductsState({ enterpriseId, items: [] });
+    setSelectedProductId(undefined);
+    setProductDetailState({ productId: null, detail: null });
     setCreateOpen(true);
     setProductLoading(true);
     try {
       const result = await apiFetch<{ items: ProductOption[] }>(
-        `workbench/products?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`,
+        `workbench/products?enterprise_id=${encodeURIComponent(enterpriseId)}`,
       );
-      setProducts(result.items || []);
+      setProductsState((currentState) => currentState.enterpriseId === enterpriseId ? { enterpriseId, items: result.items || [] } : currentState);
     } catch (reason) {
       message.error(apiErrorMessage(reason));
     } finally {
@@ -259,7 +268,7 @@ export default function GroupProductionsPage() {
   }
 
   async function submitCreate() {
-    if (!selectedEnterpriseId || !selectedProductId || !factoryId || !groupTitle.trim() || !targetQuantity || !minimumQuantity) {
+    if (!selectedEnterpriseId || createContextEnterpriseId !== selectedEnterpriseId || !selectedProductId || !factoryId || !groupTitle.trim() || !targetQuantity || !minimumQuantity) {
       message.warning("请填写产品、工厂、主题和数量要求");
       return;
     }
@@ -284,6 +293,7 @@ export default function GroupProductionsPage() {
         }),
       });
       setCreateOpen(false);
+      setCreateContextEnterpriseId(null);
       setSelectedProductId(undefined);
       setProductDetailState({ productId: null, detail: null });
       await loadGroups(selectedEnterpriseId);
@@ -296,6 +306,7 @@ export default function GroupProductionsPage() {
   }
 
   function openJoin(group: GroupRow) {
+    setJoinContextEnterpriseId(selectedEnterpriseId);
     setJoinGroup(group);
     setJoinQuantity(null);
     setJoinNote("");
@@ -303,7 +314,7 @@ export default function GroupProductionsPage() {
   }
 
   async function submitJoin() {
-    if (!joinGroup || !selectedEnterpriseId || !joinQuantity) return;
+    if (!joinGroup || !selectedEnterpriseId || joinContextEnterpriseId !== selectedEnterpriseId || !joinQuantity) return;
     setBusy(true);
     try {
       await apiFetch(
@@ -318,6 +329,7 @@ export default function GroupProductionsPage() {
         },
       );
       setJoinOpen(false);
+      setJoinContextEnterpriseId(null);
       await loadGroups(selectedEnterpriseId);
       await openGroup(joinGroup.group_production_id);
       message.success("参与意向已提交");
@@ -379,7 +391,7 @@ export default function GroupProductionsPage() {
   }
 
   async function submitProgress() {
-    if (!selectedGroupId || !selectedEnterpriseId) return;
+    if (!selectedGroupId || !selectedEnterpriseId || progressContextEnterpriseId !== selectedEnterpriseId) return;
     setBusy(true);
     try {
       await apiFetch(
@@ -395,6 +407,7 @@ export default function GroupProductionsPage() {
         },
       );
       setProgressOpen(false);
+      setProgressContextEnterpriseId(null);
       setProgressQuantity(null);
       setProgressNote("");
       await refreshSelected();
@@ -433,7 +446,7 @@ export default function GroupProductionsPage() {
           onRow={(record) => ({ onClick: () => void openGroup(record.group_production_id), style: { cursor: "pointer" } })} />
       </div>
 
-      <Modal title="发起生产拼单" open={createOpen} onCancel={() => setCreateOpen(false)} onOk={() => void submitCreate()} confirmLoading={busy} width={680} okText="创建草稿">
+      <Modal title="发起生产拼单" open={createOpen && createContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setCreateOpen(false); setCreateContextEnterpriseId(null); }} onOk={() => void submitCreate()} confirmLoading={busy} width={680} okText="创建草稿">
         <div className="invite-field">
           <Typography.Text strong>选择产品</Typography.Text>
           <Select
@@ -495,7 +508,7 @@ export default function GroupProductionsPage() {
         <Typography.Paragraph className="page-note">拼单创建后先保存为草稿；发布后才会进入平台可见的开放参与列表。参与意向不是订单，订单需另行确认。</Typography.Paragraph>
       </Modal>
 
-      <Modal title="提交参与意向" open={joinOpen} onCancel={() => setJoinOpen(false)} onOk={() => void submitJoin()} confirmLoading={busy} okText="提交意向">
+      <Modal title="提交参与意向" open={joinOpen && joinContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setJoinOpen(false); setJoinContextEnterpriseId(null); }} onOk={() => void submitJoin()} confirmLoading={busy} okText="提交意向">
         <Typography.Paragraph>{joinGroup?.title}</Typography.Paragraph>
         <div className="invite-field">
           <Typography.Text strong>意向数量（{joinGroup?.quantity_unit}）</Typography.Text>
@@ -507,7 +520,7 @@ export default function GroupProductionsPage() {
         </div>
       </Modal>
 
-      <Modal title="记录生产进度" open={progressOpen} onCancel={() => setProgressOpen(false)} onOk={() => void submitProgress()} confirmLoading={busy} okText="保存进度">
+      <Modal title="记录生产进度" open={progressOpen && progressContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setProgressOpen(false); setProgressContextEnterpriseId(null); }} onOk={() => void submitProgress()} confirmLoading={busy} okText="保存进度">
         <div className="invite-field">
           <Typography.Text strong>进度阶段</Typography.Text>
           <Select style={{ width: "100%" }} value={progressCode} options={progressOptions} onChange={setProgressCode} />
@@ -546,7 +559,7 @@ export default function GroupProductionsPage() {
               {isOwner && canWrite && ["draft", "open", "target_reached", "confirmed"].includes(detail.status) && <Button danger loading={busy} onClick={() => void runGroupAction("cancel")}>取消拼单</Button>}
               {!isOwner && canWrite && detail.status === "open" && !detail.my_participation && <Button type="primary" onClick={() => openJoin(detail)}>提交参与意向</Button>}
               {!isOwner && canWrite && detail.my_participation?.status === "pending" && <Button danger loading={busy} onClick={() => void runGroupAction(`participants/${detail.my_participation?.participant_id}/withdraw`)}>撤回意向</Button>}
-              {isOwner && canWrite && ["confirmed", "in_production", "completed"].includes(detail.status) && <Button onClick={() => setProgressOpen(true)}>记录生产进度</Button>}
+              {isOwner && canWrite && ["confirmed", "in_production", "completed"].includes(detail.status) && <Button onClick={() => { setProgressContextEnterpriseId(selectedEnterpriseId); setProgressOpen(true); }}>记录生产进度</Button>}
             </Space>
             {isOwner && canWrite && (
               <section>
