@@ -1,0 +1,84 @@
+# NOMI API + PostgreSQL 16，适配飞牛 fnOS 等 Linux NAS。
+# 使用：把整个仓库放到 NAS 存储池后，在本目录执行
+#   cp .env.example .env   # 填写 POSTGRES_PASSWORD
+#   docker compose up -d --build
+# 不要把本文件中的 5432 端口对局域网或公网开放。
+
+name: nomi-supplier
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nomi}
+      POSTGRES_USER: ${POSTGRES_USER:-nomi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      # 只绑定 NAS 本机回环，API 容器通过 Docker 网络访问数据库即可。
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - nomi_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nomi} -d ${POSTGRES_DB:-nomi}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  api:
+    build:
+      context: ${NOMI_BACKEND_DIR:-../../backend}
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      APP_NAME: ${APP_NAME:-Nomi Supplier Platform API}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-nomi}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-nomi}
+      CORS_ORIGINS: ${CORS_ORIGINS:-[]}
+      OIDC_PROVIDER_ID: ${OIDC_PROVIDER_ID:-nomi_oidc}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_AUDIENCE: ${OIDC_AUDIENCE:-}
+      OIDC_JWKS_URL: ${OIDC_JWKS_URL:-}
+      PRIVATE_STORAGE_ROOT: /app/var/private-uploads
+      SUPPLIER_ATTACHMENT_MAX_BYTES: ${SUPPLIER_ATTACHMENT_MAX_BYTES:-20971520}
+      SUPPLIER_UPLOAD_INTENT_TTL_SECONDS: ${SUPPLIER_UPLOAD_INTENT_TTL_SECONDS:-600}
+      SUPPLIER_SCANNER_PROVIDER_ID: ${SUPPLIER_SCANNER_PROVIDER_ID:-}
+      SUPPLIER_SCANNER_WEBHOOK_SECRET: ${SUPPLIER_SCANNER_WEBHOOK_SECRET:-}
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      - "${API_BIND:-0.0.0.0}:${API_PORT:-8000}:8000"
+    volumes:
+      # 附件落盘目录。容器以 uid 10001 运行，挂载目录必须先 chown 10001:10001。
+      - ${NOMI_DATA_DIR:-./data}/uploads:/app/var/private-uploads
+    # 首次启动自动执行 Alembic 迁移，之后由迁移状态决定增量变更。
+    command: ["/bin/sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  nomi_postgres_data:
+    # 固定卷名，项目目录改名或迁移时不至于丢数据库。
+    name: nomi_postgres_data

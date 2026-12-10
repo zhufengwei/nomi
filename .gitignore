@@ -26,6 +26,7 @@ coverage/
 data/
 uploads/
 storage/
+backups/
 *.sqlite
 *.db
 

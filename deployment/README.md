@@ -2,6 +2,8 @@
 
 部署与本地开发文档目录预留。
 
+- 飞牛 fnOS / Linux NAS 的 Compose 部署：见 `fnos/README.md`（API + PostgreSQL、附件挂载、备份脚本）。
+
 至少维护：
 - 本地环境依赖与启动步骤；
 - 环境变量模板（不得提交真实密钥）；
