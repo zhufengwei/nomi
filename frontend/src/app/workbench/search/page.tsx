@@ -1,6 +1,6 @@
 "use client";
 
-import { Alert, App as AntApp, Button, Input, Select, Space, Table, Tag, Typography } from "antd";
+import { Alert, App as AntApp, Button, Input, Select, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useState } from "react";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
@@ -24,6 +24,7 @@ export default function SearchPage() {
   const [entityType, setEntityType] = useState("all");
   const [items, setItems] = useState<SearchResult[]>([]);
   const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const organization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
@@ -34,6 +35,7 @@ export default function SearchPage() {
       message.warning("请输入至少两个字符的搜索词");
       return;
     }
+    setPage(Math.floor(offset / 20) + 1);
     setLoading(true);
     setError("");
     try {
@@ -111,7 +113,7 @@ export default function SearchPage() {
           dataSource={items}
           loading={loading}
           pagination={{
-            current: 1,
+            current: page,
             pageSize: 20,
             total,
             onChange: (page) => void search((page - 1) * 20),
