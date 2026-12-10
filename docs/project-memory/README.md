@@ -1,12 +1,13 @@
 # NOMI 项目记忆库
 
-版本：v1.0｜整理日期：2026-12-10｜仓库：zhufengwei/nomi
+版本：v1.1｜整理日期：2026-12-10｜仓库：zhufengwei/nomi
 
 本目录把跨会话形成的项目定位、用户决策、业务边界、数据原则、研发事实和待办集中保存，避免只依赖聊天记录。
 
 ## 文档导航
 - PRODUCT_AND_DECISIONS.md：项目定位、商业方向、目标客户、一期范围、明确不做事项。
 - DOMAIN_AND_DATA_RULES.md：企业、工厂、设备、产能、产品、入库审核、搜索披露、消息、拼单、文件和权限边界。
+- DATABASE_STATUS.md：数据库静态审计、基础表清单、Alembic 迁移链、分支差异和待核查风险。
 - ENGINEERING_STATUS.md：仓库、技术实现状态、PR、CI、已发现问题、部署验收状态和后续顺序。
 - AI_COLLABORATION.md：ChatGPT、Claude、Gemini 的协作边界、任务状态和安全规则。
 
