@@ -54,7 +54,8 @@
 | GET | `/workbench/member-invitations` | 当前账号待处理邀请 |
 | POST | `/workbench/member-invitations/{membership_id}/accept` | 接受邀请 |
 | POST | `/workbench/member-invitations/{membership_id}/decline` | 拒绝邀请 |
-| PATCH | `/workbench/members/{membership_id}?enterprise_id=...` | 调整角色/状态（revoked 通过状态变更） |
+| POST | `/workbench/members/invitations/{membership_id}/revoke?enterprise_id=...` | 撤销待处理邀请 |
+| PATCH | `/workbench/members/{membership_id}?enterprise_id=...` | 调整角色/状态 |
 
 ### 规则
 - 复用现有 enterprise_membership，不新建重复成员主表；角色沿用 owner/admin/editor/viewer。
@@ -118,6 +119,9 @@
 | POST | `/workbench/group-productions/{id}/participants/{participant_id}/withdraw` | 买方撤回 pending 意向 |
 | GET | `/workbench/group-productions/{id}/participants` | 发起方查看参与企业 |
 | POST | `/workbench/group-productions/{id}/participants/{participant_id}/orders` | 显式创建独立订单记录 |
+| POST | `/workbench/group-productions/{id}/orders/{order_id}/confirm` | 买方确认待确认订单 |
+| POST | `/workbench/group-productions/{id}/orders/{order_id}/cancel` | 取消待确认订单 |
+| POST | `/workbench/group-productions/{id}/orders/{order_id}/complete` | 发起企业标记订单完成 |
 | GET | `/workbench/group-productions/{id}/orders` | 按企业范围读取订单 |
 | POST | `/workbench/group-productions/{id}/confirm` | target_reached → confirmed |
 | POST | `/workbench/group-productions/{id}/start-production` | confirmed → in_production |
