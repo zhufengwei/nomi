@@ -1,15 +1,15 @@
 """Add a monotonic configuration version for product optimistic locking.
 
-Revision ID: 0015_product_config_version
-Revises: 0014_asset_ownership_scope
+Revision ID: 0022_product_config_version
+Revises: 0021_product_image_asset
 """
 
 import sqlalchemy as sa
 
 from alembic import op
 
-revision = "0015_product_config_version"
-down_revision = "0014_asset_ownership_scope"
+revision = "0022_product_config_version"
+down_revision = "0021_product_image_asset"
 branch_labels = None
 depends_on = None
 
@@ -32,7 +32,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_constraint(
-        "ck_product_configuration_version_positive", "product", type_="check"
+    raise RuntimeError(
+        "Product configuration versioning is forward-only. Restore a verified "
+        "backup or create a reviewed forward repair migration."
     )
-    op.drop_column("product", "configuration_version")

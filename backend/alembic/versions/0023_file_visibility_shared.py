@@ -1,15 +1,15 @@
 """Allow explicitly shared enterprise files for partner read access.
 
-Revision ID: 0016_file_visibility_shared
-Revises: 0015_product_config_version
+Revision ID: 0023_file_visibility_shared
+Revises: 0022_product_config_version
 """
 
 import sqlalchemy as sa
 
 from alembic import op
 
-revision = "0016_file_visibility_shared"
-down_revision = "0015_product_config_version"
+revision = "0023_file_visibility_shared"
+down_revision = "0022_product_config_version"
 branch_labels = None
 depends_on = None
 
@@ -38,10 +38,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_constraint("ck_file_asset_visibility", "file_asset", type_="check")
-    op.create_check_constraint(
-        "file_asset_visibility_check",
-        "file_asset",
-        "visibility IN ('private', 'restricted', "
-        "'shared_with_operator', 'public')",
+    raise RuntimeError(
+        "Enterprise file shared visibility is forward-only. Restore a verified "
+        "backup or create a reviewed forward repair migration."
     )
