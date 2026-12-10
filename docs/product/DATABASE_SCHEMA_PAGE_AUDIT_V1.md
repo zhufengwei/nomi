@@ -11,7 +11,7 @@
 
 1. **生产拼单数据模型已存在**：0013 migration 创建 4 张表；当前缺的是 FastAPI 业务路由、权限校验、状态迁移、通知与测试。不得重复建表。
 2. **通用文件资产基础表已存在**：file_asset、file_asset_version、file_asset_relation 已在初始 SQL 中创建；当前缺的是统一的上传意图、对象绑定、版本、披露授权、扫描和安全下载 API。现有供应商附件上传意图不能直接冒充通用文件 API。
-3. **产品图片表已存在**：product_image 有产品/型号/variant 关联、storage_key、caption、sort_order、is_primary；但没有发现对应产品图片写入 API。product_image 与 file_asset/file_asset_version 目前不是强制关联的一套统一模型，实施前必须先决定如何安全桥接，避免双重存储事实。
+3. **产品图片表已存在**：product_image 有产品/型号/variant 关联、storage_key、caption、sort_order、is_primary。已新增产品媒体 API，以 file_asset_version.storage_key 作为产品图片 storage_key，并通过 file_asset_relation 建立 product 关系；仍需旧图片存量迁移与统一文件中心设计。
 4. **企业成员关系表已存在**：enterprise_membership 有 owner/admin/editor/viewer、invited/active/suspended/revoked、invited_by、joined_at、ended_at；未发现独立 invitation token/expiry 表或成员管理路由。可以复用 membership，但邀请令牌/过期/撤销机制需补设计。
 5. **产品编辑 API 不完整**：ProductCreate 接受 models、variants、specifications、moqs、price_tiers；ProductUpdate 仅接受产品基础字段，当前 PUT 不更新这些子对象，也不管理图片。页面不能把“创建时支持”误判为“编辑时也支持”。
 
@@ -63,7 +63,7 @@ product_image 已有 product_id、model_id、variant_id、storage_key、filename
 
 **实施前必须决策：**
 - 推荐将 file_asset/file_asset_version 作为统一文件真相源，产品图片表保留产品展示属性，并通过 asset/version ID 关联；如需改表，先设计向前兼容 migration 和旧 storage_key 迁移策略。
-- 若暂不调整 schema，也必须明确产品图片上传由哪一套私有存储和扫描链路管理，不能出现同一文件分别在 product_image 和 file_asset 中维护两套不一致状态。
+- 当前上传复用 supplier_application_attachment 的扫描状态；产品图片只绑定同企业 enterprise_owned 且 clean/available 的 file_asset_version，不自行维护第二套扫描状态。
 - clean 扫描状态必须是产品图片绑定和展示前提；不得把静态 URL 当成永久公开链接。
 
 ## 4. 企业成员管理现有表
@@ -88,7 +88,7 @@ enterprise_membership 已存在：
 
 ## 6. 下一步代码开发前置检查
 
-1. 产品图片：确定 file_asset 与 product_image 统一关系、扫描回调、历史数据迁移。
+1. 产品图片：初版媒体 API 已建立 storage_key/version 关系；后续需统一文件中心、旧图片迁移和生产对象存储。
 2. 拼单：基于四张现有表实现 API 和状态机；先写状态迁移/租户归属/参与方隔离测试。
 3. 文件中心：基于现有 file_asset 表实现通用上传意图与授权绑定；确认对象存储 provider 与扫描器生产配置。
 4. 成员管理：基于 enterprise_membership 实现成员查询和角色管理；补邀请 token 生命周期。
