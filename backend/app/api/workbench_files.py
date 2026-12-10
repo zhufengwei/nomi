@@ -401,7 +401,9 @@ async def create_file_relation(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     await _require_writer(session, account["id"], payload.enterprise_id)
-    await _get_enterprise_asset(session, asset_id, payload.enterprise_id)
+    role = await _membership_role(session, account["id"], payload.enterprise_id)
+    asset = await _get_enterprise_asset(session, asset_id, payload.enterprise_id)
+    await _require_file_visibility(role, asset)
     await _require_latest_clean_file(session, asset_id, payload.enterprise_id)
     if payload.relation_type == "factory_document":
         target = await session.execute(
@@ -427,7 +429,9 @@ async def create_file_relation(
     await session.commit()
     async with session.begin():
         await _require_writer(session, account["id"], payload.enterprise_id)
-        await _get_enterprise_asset(session, asset_id, payload.enterprise_id)
+        role = await _membership_role(session, account["id"], payload.enterprise_id)
+        asset = await _get_enterprise_asset(session, asset_id, payload.enterprise_id)
+        await _require_file_visibility(role, asset)
         await _require_latest_clean_file(
             session, asset_id, payload.enterprise_id, for_update=True
         )
@@ -507,11 +511,15 @@ async def delete_file_relation(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     await _require_writer(session, account["id"], enterprise_id)
-    await _get_enterprise_asset(session, asset_id, enterprise_id)
+    role = await _membership_role(session, account["id"], enterprise_id)
+    asset = await _get_enterprise_asset(session, asset_id, enterprise_id)
+    await _require_file_visibility(role, asset)
     await session.commit()
     async with session.begin():
         await _require_writer(session, account["id"], enterprise_id)
-        await _get_enterprise_asset(session, asset_id, enterprise_id)
+        role = await _membership_role(session, account["id"], enterprise_id)
+        asset = await _get_enterprise_asset(session, asset_id, enterprise_id)
+        await _require_file_visibility(role, asset)
         result = await session.execute(
             text(
                 """
