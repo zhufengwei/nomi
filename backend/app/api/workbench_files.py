@@ -57,18 +57,18 @@ class FileVisibilityUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enterprise_id: UUID
-    visibility: Literal["private", "shared_with_operator", "restricted"]
+    visibility: Literal["private", "restricted"]
 
 
-async def _require_member(
+async def _membership_role(
     session: AsyncSession,
     account_id: str,
     enterprise_id: UUID,
-) -> None:
+) -> str:
     result = await session.execute(
         text(
             """
-            SELECT 1 FROM enterprise_membership
+            SELECT membership_role FROM enterprise_membership
             WHERE user_account_id = CAST(:account_id AS uuid)
               AND enterprise_id = :enterprise_id
               AND membership_status = 'active'
@@ -76,8 +76,26 @@ async def _require_member(
         ),
         {"account_id": account_id, "enterprise_id": enterprise_id},
     )
-    if result.scalar_one_or_none() is None:
+    role = result.scalar_one_or_none()
+    if role is None:
         raise HTTPException(status_code=403, detail="Active enterprise membership required")
+    return role
+
+
+async def _require_member(
+    session: AsyncSession,
+    account_id: str,
+    enterprise_id: UUID,
+) -> None:
+    await _membership_role(session, account_id, enterprise_id)
+
+
+async def _require_file_visibility(
+    role: str,
+    asset: dict[str, Any],
+) -> None:
+    if asset["visibility"] == "restricted" and role not in {"owner", "admin"}:
+        raise HTTPException(status_code=403, detail="Restricted file requires owner/admin access")
 
 
 async def _get_enterprise_asset(
@@ -170,6 +188,39 @@ async def _require_clean_version(
     return dict(row)
 
 
+
+
+async def _require_latest_clean_file(
+    session: AsyncSession,
+    asset_id: UUID,
+    enterprise_id: UUID,
+) -> dict[str, Any]:
+    result = await session.execute(
+        text(
+            """
+            SELECT fav.id, fav.version_no
+            FROM file_asset_version fav
+            JOIN supplier_application_attachment a
+              ON a.file_asset_id = fav.file_asset_id
+             AND a.file_asset_version_id = fav.id
+            JOIN supplier_application sa ON sa.id = a.application_id
+            WHERE fav.file_asset_id = :asset_id
+              AND sa.enterprise_id = :enterprise_id
+              AND a.attachment_status = 'available'
+              AND a.scan_status = 'clean'
+              AND a.deleted_at IS NULL
+            ORDER BY fav.version_no DESC
+            LIMIT 1
+            """
+        ),
+        {"asset_id": asset_id, "enterprise_id": enterprise_id},
+    )
+    row = result.mappings().one_or_none()
+    if row is None:
+        raise HTTPException(status_code=409, detail="File has no clean and available version")
+    return dict(row)
+
+
 @router.post("/upload-intents", status_code=status.HTTP_201_CREATED)
 async def create_file_upload_intent(
     payload: FileUploadIntentCreate,
@@ -216,7 +267,7 @@ async def list_enterprise_files(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    await _require_member(session, account["id"], enterprise_id)
+    role = await _membership_role(session, account["id"], enterprise_id)
     result = await session.execute(
         text(
             """
@@ -237,6 +288,7 @@ async def list_enterprise_files(
             FROM file_asset fa
             WHERE fa.ownership_scope = 'enterprise_owned'
               AND fa.archived_at IS NULL
+              AND (:is_manager OR fa.visibility <> 'restricted')
               AND (
                   EXISTS (
                       SELECT 1 FROM supplier_application_attachment a
@@ -264,7 +316,7 @@ async def list_enterprise_files(
             ORDER BY fa.created_at DESC, fa.id
             """
         ),
-        {"enterprise_id": enterprise_id},
+        {"enterprise_id": enterprise_id, "is_manager": role in {"owner", "admin"}},
     )
     return {"items": [dict(row) for row in result.mappings().all()]}
 
@@ -276,8 +328,9 @@ async def get_enterprise_file(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    await _require_member(session, account["id"], enterprise_id)
+    role = await _membership_role(session, account["id"], enterprise_id)
     asset = await _get_enterprise_asset(session, asset_id, enterprise_id)
+    await _require_file_visibility(role, asset)
     versions = await session.execute(
         text(
             """
@@ -345,6 +398,7 @@ async def create_file_relation(
 ) -> dict[str, Any]:
     await _require_writer(session, account["id"], payload.enterprise_id)
     await _get_enterprise_asset(session, asset_id, payload.enterprise_id)
+    await _require_latest_clean_file(session, asset_id, payload.enterprise_id)
     if payload.relation_type == "factory_document":
         target = await session.execute(
             text(
@@ -370,6 +424,28 @@ async def create_file_relation(
     async with session.begin():
         await _require_writer(session, account["id"], payload.enterprise_id)
         await _get_enterprise_asset(session, asset_id, payload.enterprise_id)
+        await _require_latest_clean_file(session, asset_id, payload.enterprise_id)
+        if payload.relation_type == "factory_document":
+            target = await session.execute(
+                text(
+                    """
+                    SELECT 1 FROM enterprise_factory_relation
+                    WHERE enterprise_id = :enterprise_id
+                      AND factory_profile_id = :factory_id
+                      AND relation_status = 'active'
+                    """
+                ),
+                {"enterprise_id": payload.enterprise_id, "factory_id": payload.factory_profile_id},
+            )
+            if target.scalar_one_or_none() is None:
+                raise HTTPException(status_code=422, detail="Factory does not belong to this enterprise")
+        if payload.relation_type == "product_document":
+            target = await session.execute(
+                text("SELECT 1 FROM product WHERE id = :product_id AND enterprise_id = :enterprise_id"),
+                {"product_id": payload.product_id, "enterprise_id": payload.enterprise_id},
+            )
+            if target.scalar_one_or_none() is None:
+                raise HTTPException(status_code=422, detail="Product does not belong to this enterprise")
         duplicate = await session.execute(
             text(
                 """
@@ -429,6 +505,7 @@ async def delete_file_relation(
     await session.commit()
     async with session.begin():
         await _require_writer(session, account["id"], enterprise_id)
+        await _get_enterprise_asset(session, asset_id, enterprise_id)
         result = await session.execute(
             text(
                 """
@@ -469,15 +546,16 @@ async def update_file_visibility(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    role = await _require_writer(session, account["id"], payload.enterprise_id)
+    role = await _membership_role(session, account["id"], payload.enterprise_id)
     if role not in {"owner", "admin"}:
         raise HTTPException(status_code=403, detail="Enterprise owner or admin required")
     await _get_enterprise_asset(session, asset_id, payload.enterprise_id)
     await session.commit()
     async with session.begin():
-        role = await _require_writer(session, account["id"], payload.enterprise_id)
+        role = await _membership_role(session, account["id"], payload.enterprise_id)
         if role not in {"owner", "admin"}:
             raise HTTPException(status_code=403, detail="Enterprise owner or admin required")
+        await _get_enterprise_asset(session, asset_id, payload.enterprise_id)
         result = await session.execute(
             text(
                 """
@@ -505,8 +583,9 @@ async def download_enterprise_file(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     version_id: UUID | None = None,
 ) -> StreamingResponse:
-    await _require_member(session, account["id"], enterprise_id)
+    role = await _membership_role(session, account["id"], enterprise_id)
     asset = await _get_enterprise_asset(session, asset_id, enterprise_id)
+    await _require_file_visibility(role, asset)
     if version_id is None:
         latest = await session.execute(
             text(
