@@ -172,7 +172,41 @@ async def invite_enterprise_member(
         raise HTTPException(status_code=409, detail="A pending invitation already exists")
     await session.commit()
     async with session.begin():
-        await _require_manager(session, account["id"], payload.enterprise_id)
+        manager_role = await _require_manager(session, account["id"], payload.enterprise_id)
+        if manager_role == "admin" and payload.membership_role == "admin":
+            raise HTTPException(status_code=403, detail="Only an owner may invite an admin member")
+        await session.execute(
+            text("SELECT id FROM user_account WHERE id = CAST(:id AS uuid) FOR UPDATE"),
+            {"id": invitee["user_account_id"]},
+        )
+        active = await session.execute(
+            text(
+                """
+                SELECT 1 FROM enterprise_membership
+                WHERE enterprise_id = :enterprise_id
+                  AND user_account_id = CAST(:user_account_id AS uuid)
+                  AND membership_status = 'active'
+                LIMIT 1
+                """
+            ),
+            {"enterprise_id": payload.enterprise_id, "user_account_id": invitee["user_account_id"]},
+        )
+        if active.scalar_one_or_none() is not None:
+            raise HTTPException(status_code=409, detail="This account is already an active member")
+        pending = await session.execute(
+            text(
+                """
+                SELECT 1 FROM enterprise_membership
+                WHERE enterprise_id = :enterprise_id
+                  AND user_account_id = CAST(:user_account_id AS uuid)
+                  AND membership_status = 'invited'
+                LIMIT 1
+                """
+            ),
+            {"enterprise_id": payload.enterprise_id, "user_account_id": invitee["user_account_id"]},
+        )
+        if pending.scalar_one_or_none() is not None:
+            raise HTTPException(status_code=409, detail="A pending invitation already exists")
         result = await session.execute(
             text(
                 """
