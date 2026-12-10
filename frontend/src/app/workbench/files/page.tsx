@@ -86,6 +86,7 @@ export default function FilesPage() {
 
   const organization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
   const canManageVisibility = organization?.membership_role === "owner" || organization?.membership_role === "admin";
+  const canWrite = ["owner", "admin", "editor"].includes(organization?.membership_role || "viewer");
 
   async function loadFiles(enterpriseId: string) {
     const data = await apiFetch<{ items: FileRow[] }>(`workbench/files?enterprise_id=${encodeURIComponent(enterpriseId)}`);
@@ -266,7 +267,7 @@ export default function FilesPage() {
           <Typography.Title level={2}>企业文件</Typography.Title>
           <Typography.Paragraph>上传并管理企业文件资产、版本、业务关联与安全扫描状态。</Typography.Paragraph>
         </div>
-        <Button type="primary" onClick={() => void openUpload()}>上传文件</Button>
+        {canWrite && <Button type="primary" onClick={() => void openUpload()}>上传文件</Button>}
       </div>
       {error && <Alert className="page-error" type="error" showIcon message={error} />}
       <div className="content-panel">
@@ -294,7 +295,7 @@ export default function FilesPage() {
           <Select
             style={{ width: "100%" }}
             value={stepCode}
-            onChange={setStepCode}
+            onChange={(value) => setStepCode(value as StepCode)}
             options={[
               { value: "enterprise", label: "企业资料" },
               { value: "factory", label: "工厂资料" },
@@ -307,7 +308,7 @@ export default function FilesPage() {
         </div>
         <div className="invite-field">
           <Typography.Text strong>选择文件（PDF/JPEG/PNG，最大 20 MB）</Typography.Text>
-          <Input type="file" accept=".pdf,image/jpeg,image/png" onChange={(event) => setSelectedFile(event.target.files?.[0] || null)} />
+          <input className="file-input" type="file" accept=".pdf,image/jpeg,image/png" onChange={(event) => setSelectedFile(event.target.files?.[0] || null)} />
           {selectedFile && <Typography.Text type="secondary">{selectedFile.name} · {(selectedFile.size / 1024 / 1024).toFixed(2)} MB</Typography.Text>}
         </div>
         <Typography.Paragraph className="page-note">上传依赖同企业的供应商申请。文件必须经过安全扫描，扫描 clean 前不可下载或绑定业务对象。</Typography.Paragraph>
@@ -352,7 +353,7 @@ export default function FilesPage() {
                 dataSource={detail.relations}
                 locale={{ emptyText: "尚未关联工厂或产品" }}
                 renderItem={(relation) => (
-                  <List.Item actions={[<Button key="remove" type="link" danger loading={saving} onClick={() => void removeRelation(relation.relation_id)}>解除关联</Button>]}>
+                  <List.Item actions={canWrite ? [<Button key="remove" type="link" danger loading={saving} onClick={() => void removeRelation(relation.relation_id)}>解除关联</Button>] : []}>
                     <List.Item.Meta
                       title={relation.relation_type}
                       description={relation.factory_profile_id || relation.product_id || relation.enterprise_id || "—"}
@@ -363,7 +364,7 @@ export default function FilesPage() {
               <div className="form-grid-two">
                 <div className="invite-field">
                   <Typography.Text strong>关联类型</Typography.Text>
-                  <Select style={{ width: "100%" }} value={relationType} onChange={(value) => { setRelationType(value); setRelationTarget(undefined); }}
+                  <Select style={{ width: "100%" }} value={relationType} onChange={(value) => { setRelationType(value as RelationType); setRelationTarget(undefined); }}
                     options={[{ value: "enterprise_document", label: "企业文件" }, { value: "factory_document", label: "工厂文件" }, { value: "product_document", label: "产品文件" }]} />
                 </div>
                 {relationType !== "enterprise_document" && (
@@ -376,7 +377,7 @@ export default function FilesPage() {
                   </div>
                 )}
               </div>
-              <Button onClick={() => void addRelation()} loading={saving}>添加关联</Button>
+              {canWrite && <Button onClick={() => void addRelation()} loading={saving}>添加关联</Button>}
             </section>
             {canManageVisibility && (
               <section>
