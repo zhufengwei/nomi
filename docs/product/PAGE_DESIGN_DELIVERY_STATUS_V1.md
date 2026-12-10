@@ -62,7 +62,7 @@
 6. 审计：平台审计事件查询 API 需核对。
 7. 身份：OIDC provider/client/callback 等生产配置仍是上线阻塞。
 8. 文件安全：生产对象存储与可信扫描器未配置；非 clean 状态文件必须禁止下载。
-9. 产品编辑：已新增 structure 与 commercial-terms 两个版本保护 API；初版代码与 PostgreSQL 集成测试已提交，待 CI/浏览器 E2E。产品图片写接口仍缺。
+9. 产品编辑与媒体：structure/commercial-terms 和 product media 初版 API 已实现；产品媒体上传仍依赖同企业申请附件流程，待 CI/浏览器 E2E 与生产对象存储/扫描器配置。
 
 ## 5. 仍需补充的规格工作
 
