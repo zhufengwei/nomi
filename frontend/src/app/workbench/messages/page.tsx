@@ -45,7 +45,14 @@ export default function MessagesPage() {
   const { selectedEnterpriseId } = useAuth();
   const [box, setBox] = useState<"inbox" | "sent">("inbox");
   const [state, setState] = useState<InboxState>({ enterpriseId: null, items: [], error: "" });
-  const [selected, setSelected] = useState<ConversationDetail | null>(null);
+  const [selectedState, setSelectedState] = useState<{
+    enterpriseId: string | null;
+    box: "inbox" | "sent";
+    detail: ConversationDetail | null;
+  }>({ enterpriseId: null, box: "inbox", detail: null });
+  const selected = selectedState.enterpriseId === selectedEnterpriseId && selectedState.box === box
+    ? selectedState.detail
+    : null;
   const [detailLoading, setDetailLoading] = useState(false);
   const [reply, setReply] = useState("");
   const [actionError, setActionError] = useState("");
@@ -64,7 +71,7 @@ export default function MessagesPage() {
 
   async function openConversation(item: Conversation) {
     if (!selectedEnterpriseId) return;
-    setSelected(null);
+    setSelectedState({ enterpriseId: selectedEnterpriseId, box, detail: null });
     setDetailLoading(true);
     setActionError("");
     try {
@@ -75,7 +82,7 @@ export default function MessagesPage() {
         `workbench/messages/${item.id}/read?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`,
         { method: "POST" },
       );
-      setSelected(detail);
+      setSelectedState({ enterpriseId: selectedEnterpriseId, box, detail });
       setState((current) => ({
         ...current,
         items: current.items.map((row) => row.id === item.id ? { ...row, unread: false } : row),
@@ -99,7 +106,7 @@ export default function MessagesPage() {
       const refreshed = await apiFetch<ConversationDetail>(
         `workbench/messages/${selected.id}?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`,
       );
-      setSelected(refreshed);
+      setSelectedState({ enterpriseId: selectedEnterpriseId, box, detail: refreshed });
       setReply("");
     } catch (reason) {
       setActionError(apiErrorMessage(reason));
@@ -170,7 +177,7 @@ export default function MessagesPage() {
       <Drawer
         title={selected?.subject || "合作消息"}
         open={Boolean(selected) || detailLoading}
-        onClose={() => setSelected(null)}
+        onClose={() => setSelectedState({ enterpriseId: selectedEnterpriseId, box, detail: null })}
         width={560}
       >
         {detailLoading ? <Spin /> : selected ? (
