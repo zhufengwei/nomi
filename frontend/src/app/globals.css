@@ -51,3 +51,18 @@ a { color: inherit; text-decoration: none; }
   .topbar-label { display: none; }
   .stat-strip { grid-template-columns: 1fr 1fr; }
 }
+
+.sider-caption { padding: 24px 22px 10px; color: #91a4b8; font-size: 11px; letter-spacing: .12em; text-transform: uppercase; }
+.workbench-menu { background: transparent !important; border-inline-end: 0 !important; }
+.workbench-menu .ant-menu-item { margin: 3px 10px; width: calc(100% - 20px); border-radius: 3px; color: #d2dce6; }
+.workbench-menu .ant-menu-item-selected { background: #294867 !important; color: #fff !important; }
+.sider-footer { position: absolute; bottom: 18px; left: 20px; right: 20px; color: #91a4b8; font-size: 11px; line-height: 1.6; }
+.account-button { color: #33475b; }
+.stat-card { min-height: 112px; padding: 18px 20px; background: #fff; border: 1px solid #e5eaf0; }
+.dashboard-intro { margin-top: 24px; }
+.company-name { margin-bottom: 8px; font-size: 18px; font-weight: 650; color: #23384d; }
+.summary-secondary { display: flex; flex-wrap: wrap; gap: 24px; margin-top: 18px; color: #536579; font-size: 13px; }
+.table-subtext { margin-top: 4px; color: #8090a0; font-size: 12px; }
+@media (max-width: 900px) {
+  .sider-footer { display: none; }
+}
