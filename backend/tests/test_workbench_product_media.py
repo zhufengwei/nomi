@@ -272,6 +272,10 @@ def test_clean_application_asset_can_be_bound_and_served_as_product_image(monkey
                     {"id": application_id},
                 )
                 connection.execute(
+                    text("DELETE FROM product_image WHERE product_id = :product_id"),
+                    {"product_id": product_id},
+                )
+                connection.execute(
                     text("DELETE FROM supplier_application_attachment WHERE application_id = :id"),
                     {"id": application_id},
                 )
