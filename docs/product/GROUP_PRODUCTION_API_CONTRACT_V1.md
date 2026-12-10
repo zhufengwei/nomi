@@ -60,7 +60,10 @@
 | GET | `/workbench/group-productions/{id}/participants` | 发起企业 writer | 查看参与企业及意向 |
 | POST | `/workbench/group-productions/{id}/participants/{participant_id}/orders` | 发起企业 writer | 显式创建订单记录 |
 | GET | `/workbench/group-productions/{id}/orders` | 发起企业或对应买方 | 只返回本企业可见订单 |
-| POST | `/workbench/group-productions/{id}/orders/{order_id}/confirm` | 买方企业 writer | pending_confirmation → confirmed |\n| POST | `/workbench/group-productions/{id}/orders/{order_id}/cancel` | 买方或发起企业 writer | 仅取消 pending_confirmation |\n| POST | `/workbench/group-productions/{id}/orders/{order_id}/complete` | 发起企业 writer | confirmed → completed，需生产中/已完成 |\n| POST | `/workbench/group-productions/{id}/progress` | 发起企业 writer | 新增进度 |
+| POST | `/workbench/group-productions/{id}/orders/{order_id}/confirm` | 买方企业 writer | pending_confirmation → confirmed |
+| POST | `/workbench/group-productions/{id}/orders/{order_id}/cancel` | 买方或发起企业 writer | 仅取消 pending_confirmation |
+| POST | `/workbench/group-productions/{id}/orders/{order_id}/complete` | 发起企业 writer | confirmed → completed，需生产中/已完成 |
+| POST | `/workbench/group-productions/{id}/progress` | 发起企业 writer | 新增进度 |
 | GET | `/workbench/group-productions/{id}/progress` | 可见范围内成员 | 查看授权范围内进度 |
 
 实际权限还需按项目现有 permission code 机制落地；以上 writer 指 owner/admin/editor，不等于可跨企业访问。
