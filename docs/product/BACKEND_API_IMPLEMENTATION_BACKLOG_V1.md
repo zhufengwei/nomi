@@ -43,29 +43,28 @@
 
 **状态（2026-12-10）**：已新增 `workbench_members.py` 并注册，覆盖成员列表、邀请、待处理邀请、接受/拒绝、角色和状态变更；PostgreSQL 集成测试验证 owner 保护与跨账号接受。复用 `enterprise_membership`，当前一期仅邀请已注册且邮箱已验证的 NOMI 账号，不新增邀请 token 表，也不发送外部邮件。
 
-### 建议接口
+### 当前接口
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/workbench/organizations/{enterprise_id}/members` | 当前企业成员列表 |
-| POST | `/workbench/organizations/{enterprise_id}/invitations` | 创建邀请 |
-| GET | `/workbench/organizations/{enterprise_id}/invitations` | 邀请列表 |
-| POST | `/organization-invitations/{token}/accept` | 接受邀请 |
-| POST | `/workbench/organizations/{enterprise_id}/invitations/{id}/revoke` | 撤销邀请 |
-| PATCH | `/workbench/organizations/{enterprise_id}/members/{account_id}` | 变更成员角色/状态 |
-| DELETE | `/workbench/organizations/{enterprise_id}/members/{account_id}` | 移除成员 |
+| GET | `/workbench/members?enterprise_id=...` | 当前企业成员列表 |
+| POST | `/workbench/members/invitations` | 通过已验证邮箱邀请现有 NOMI 账号 |
+| GET | `/workbench/member-invitations` | 当前账号待处理邀请 |
+| POST | `/workbench/member-invitations/{membership_id}/accept` | 接受邀请 |
+| POST | `/workbench/member-invitations/{membership_id}/decline` | 拒绝邀请 |
+| PATCH | `/workbench/members/{membership_id}?enterprise_id=...` | 调整角色/状态（revoked 通过状态变更） |
 
 ### 规则
 - 复用现有 enterprise_membership，不新建重复成员主表；角色沿用 owner/admin/editor/viewer。
-- 复用 membership_status='invited' 作为待处理邀请；邀请对象必须先有 NOMI 账号，且 `user_account.email` 仅存放身份提供方验证过的邮箱。接受/拒绝要求当前登录 account_id 与邀请行 user_account_id 完全匹配。\n- 当前不发送外部邮件，也不生成可转发的 bearer invitation token；邀请在被邀请人登录后出现在站内待处理列表。若未来支持未注册邮箱邀请或邮件发送，再评估独立 invitation 表、token hash 和 expiry。
-- 只有 owner/admin 可管理成员；操作者不得授予高于自身可授予范围的角色。
-- 最后一个 active owner 不得被移除或降级。
-- 邀请令牌一次性、限时、不可明文写日志；重复邀请有幂等处理。
-- 邀请接受后需确认目标账号身份；邀请不能让用户自动加入未授权企业。
-- 角色/状态变更写平台/企业审计事件，记录操作者、目标、前后值和原因。
+- 复用 membership_status='invited' 作为待处理邀请；邀请对象必须先有 NOMI 账号，且 user_account.email 仅存放身份提供方验证过的邮箱。
+- 接受/拒绝要求当前登录 account_id 与邀请行 user_account_id 完全匹配；其他账号不能接受或拒绝。
+- 当前不发送外部邮件，也不生成可转发的 bearer invitation token；邀请在被邀请人登录后出现在站内待处理列表。未来支持未注册邮箱邀请或邮件发送时，再设计独立 invitation 表、token hash 和 expiry。
+- owner 可管理全部成员角色；admin 只能邀请 editor/viewer 并管理 editor/viewer；editor/viewer 不能管理成员。
+- owner 可以在存在其他 active owner 时自行降级；最后一个 active owner 不得降级、暂停或撤销。
+- revoked 成员不能直接恢复，必须重新邀请；suspended 成员可由 owner/admin 按权限恢复。
 - 平台人员的 platform role assignment 与企业成员关系严格分离。
 
-### 验收
-viewer 无写权限；跨企业成员不可见；邀请过期/撤销不可接受；最后 Owner 保护；重复提交不产生重复成员；并发角色变更返回 conflict。
+### 当前验收
+已覆盖已验证账号邀请、站内待处理邀请、接受/拒绝身份绑定、成员列表、owner 提升/降级、admin 权限边界和最后 owner 保护。外部邮件、未注册邮箱邀请、成员变更审计事件和浏览器 E2E 尚未实现。
 
 ## 3. P1 — 通用企业文件中心 API
 
