@@ -1,6 +1,6 @@
 # NOMI 项目记忆库
 
-版本：v1.1｜整理日期：2026-12-10｜仓库：zhufengwei/nomi
+版本：v1.2｜整理日期：2026-12-10｜仓库：zhufengwei/nomi
 
 本目录把跨会话形成的项目定位、用户决策、业务边界、数据原则、研发事实和待办集中保存，避免只依赖聊天记录。
 
@@ -30,9 +30,13 @@
 
 ## 当前快照（2026-12-10）
 - 产品名称：NOMI（诺米核心供应商入库系统）。
-- 官方仓库：https://github.com/zhufengwei/nomi，默认分支 main。
-- PR #2：供应商入库与核心工作台一期，Draft、未合并；HEAD 622c9d1185d9fdf7a1bfebaa2e41bdbb9d362e97。
-- PR #3：AI 团队协作协议，Draft、未合并；HEAD 86566bd3a526c6c5cbe93172d156f297a467174c。
-- PR #2 的 Frontend CI、Backend CI、database-schema 在该 HEAD 均报告成功；不代表浏览器 E2E、移动端视觉、OIDC、对象存储/扫描器或生产验收完成。
-- 已提出两项 P1：企业目录搜索结果字段披露绕过授权；前端依赖未锁定、CI 使用 npm install。修复状态需以最新代码复核。
+- 官方仓库：https://github.com/zhufengwei/nomi，默认分支 main，HEAD `57ae9a9ef90917c6cb01f4427f6b19d9c8eea946`。
+- PR #2：供应商入库与核心工作台一期，Draft、未合并；HEAD `622c9d1185d9fdf7a1bfebaa2e41bdbb9d362e97`。
+- PR #3：AI 团队协作协议，Draft、未合并；HEAD `86566bd3a526c6c5cbe93172d156f297a467174c`。
+- PR #4：AI 团队 GitHub Actions，Draft、未合并；HEAD `94d67a41e0e0240d1997bc56584f0ecb3d0a4193`，安全整改未完成。
+- PR #5：项目记忆文档，Draft、未合并；本文件所在分支。同步前 HEAD `b43a5bf15732abafeb1e3c9c38fd2ac608551773`，同步后以 PR #5 最新 commit 为准。
+- PR #6：TEAM-005 核心验收修复，Open、非 Draft、未合并；HEAD `196467768dfd86fcd508540a5c44d6d12c93158e`，base 为 PR #2。
+- PR #8：企业上传生命周期设计提案，Draft、未合并；HEAD `b42c47d9ac3a4f0ab6b0ee4533b41b243f7899d6`，base 为 PR #2。
+- PR #6 的 Backend CI run `48557129440` 与 Frontend CI run `48557129446` 在该 HEAD 均成功：空库迁移到 `0016`、113 passed（Linux CI）、lint/typecheck/4 项单测/构建通过；不代表浏览器 E2E、移动端视觉、OIDC、对象存储/扫描器或生产验收完成。
+- 已登记 P1：企业目录搜索结果字段披露绕过授权——已由 PR #6 修复并验证（生产未验证）；前端依赖未锁定、CI 使用 `npm install`——仍未解决。
 - 核心原则：企业自主申报、平台审核入库、字段授权披露、商业秘密默认私有；NOMI 当前不做第三方核验/认证/现场考察/检验。

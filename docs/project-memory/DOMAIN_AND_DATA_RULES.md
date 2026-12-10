@@ -110,7 +110,10 @@ NOMI 平台内部真实业务消息收件箱。区分发送方、接收企业/�
 - 文件归属企业/申请/产品/工厂等业务对象，所有关联都验证企业租户和资源归属。
 - 私有文件不得通过可猜测 URL 或直接 storage key 绕过授权。
 - 文件下载验证成员权限、资产关联和版本可用状态。
-- 当前代码审查确认下载路径有 clean 扫描状态和 available 附件状态检查；仍需验证所有资产关系分支、跨租户负向测试和实际存储行为。
+- 文件可见性分 private/restricted/shared：private 企业成员可读；restricted 仅所有企业 owner/admin 可读；shared 才允许合作企业跨企业读取。
+- shared 跨企业读取必须同时满足：文件 visibility=shared、读取方对关联工厂有 active 关系、文件所有方对同一工厂有 active 关系、双方存在 active cooperation。cooperation 是企业对企业维度，不按工厂拆分；每条工厂关系分别检查双方 active factory relation。
+- restricted/private 不因共享工厂关系或合作方自身 owner/admin 角色而开放；合作方只能读取，不能修改可见性、创建或删除所有方关系。
+- 当前代码审查确认下载路径有 clean 扫描状态和 available 附件状态检查；PR #6 已补正常完成、客户端中断、读取异常三种句柄关闭测试，以及 shared/restricted 集成测试；生产存储和全部资产关系分支仍未验收。
 - 未扫描、扫描失败、隔离、已删除、已归档文件不能作为可下载 clean 文件。
 - 版本替换、历史恢复、删除/归档策略与关联对象清理仍需完善。
 - 产品媒体当前复用申请附件/文件资产路径；统一资产关系及历史图片迁移尚有缺口。

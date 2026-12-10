@@ -73,6 +73,8 @@ PR #3 当前 Draft、未合并。后续继续前应重新读取文件和 PR 状�
 - TEAM-002：验证 ChatGPT 与 Claude 的 GitHub 双向评论通道。
 - TEAM-003：只读评估独立 git worktree 隔离方案；禁止实际创建/删除 worktree 或修改分支/工作区。
 - TEAM-004：曾提出三 AI 并行协作机制评估，是否已完成需查 PR #3 最新评论/任务队列。
+- TEAM-005：Claude 在独立 worktree 的 `fix/nomi-core-acceptance-v1` 分支（基于 PR #2）修复核心验收项，并开设 PR #6。当前 HEAD `1964677...`，Open、非 Draft、未合并；Backend/Frontend CI 均通过。修复范围包括搜索字段脱敏、共享文件权限、流式下载关闭、产品配置并发、前端产品切换竞态与前端 CI。未合并、未部署、未迁移真实数据库。
+- TEAM-005 后续复审：合作方 restricted 文件访问、relation 明细逐工厂授权、cooperation 文案均已处理；PR #2 另产生数据库 P1/P2 审查（订单/参与者复合归属、价格阶梯与接收方模型），仍待在 PR #2 分支处理。
 - 历史评论：
   - ChatGPT TEAM-001 任务：https://github.com/zhufengwei/nomi/pull/3#issuecomment-7584205037
   - Claude TEAM-001 报告：https://github.com/zhufengwei/nomi/pull/3#issuecomment-7584378221
