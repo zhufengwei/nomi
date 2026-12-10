@@ -4,7 +4,7 @@ Date: 2026-12-10
 
 ## Result
 
-The audited NOMI supplier-portal/workbench source set has been consolidated into this repository on `migration/legacy-source-audit`. The migration branch is 179 commits ahead of `main`, 0 behind; GitHub compare reports 151 changed paths (19,825 additions, 9 deletions). The branch currently contains 160 tracked files.
+The audited NOMI supplier-portal/workbench source set has been consolidated into this repository on `migration/legacy-source-audit`. PR #1 was squash-merged into `main` at commit `6034b5217ebe723e37bad8488f01f4b6c9991471`. The merged main tree was verified at 161 tracked files; the current main tip is `ec3b730eec034b24e514f5d5e3ca860f748d25b5` after the migration-status documentation updates.
 
 This is a source migration and automated CI validation result. It is not a production deployment or a production-readiness approval.
 
@@ -42,7 +42,7 @@ PRs #1–#17 concern an earlier CRM / sales-visit prototype and remediation stre
 - Compose Configuration CI: passed.
 - PostgreSQL Backup Script CI: PowerShell parse and safety-guard checks passed.
 
-An earlier database-schema run failed because the workflow referenced old `docs/database/` paths. The workflow was corrected to use the canonical Alembic SQL files and the subsequent run passed. Intermediate backup-script workflow attempts also ran while the four-file artifact set was still being added; the final complete-set run passed.
+An earlier database-schema run failed because the workflow referenced old `docs/database/` paths. The workflow was corrected to use the canonical Alembic SQL files and the subsequent run passed. Intermediate backup-script workflow attempts also ran while the four-file artifact set was still being added; the final complete-set run passed. After merge, all five workflows were rerun on the main merge commit and passed: Backend CI, PostgreSQL 16 schema CI, Prototype CI, Compose Configuration CI, and PostgreSQL Backup Script CI.
 
 ## Active product and security boundaries
 
@@ -66,6 +66,6 @@ An earlier database-schema run failed because the workflow referenced old `docs/
 ## Repository safety
 
 - Old `zhufengwei/GNB` was not modified or deleted.
-- This migration branch is isolated from `main` until final review/merge.
+- The migration branch was squash-merged through PR #1; `main` contains the migrated source.
 - No production database, paid service, cloud storage bucket, OIDC secret or deployment was created or changed.
 - The user's local Windows directory was not accessed or modified by this GitHub-side migration.
