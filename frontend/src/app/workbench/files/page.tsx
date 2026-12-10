@@ -71,7 +71,9 @@ export default function FilesPage() {
   }>({ enterpriseId: null, assetId: null, detail: null, loading: false, error: "" });
 
   const [uploadOpen, setUploadOpen] = useState(false);
-  const [applications, setApplications] = useState<ApplicationOption[]>([]);
+  const [applicationsState, setApplicationsState] = useState<{ enterpriseId: string | null; items: ApplicationOption[] }>({ enterpriseId: null, items: [] });
+  const applications = applicationsState.enterpriseId === selectedEnterpriseId ? applicationsState.items : [];
+  const [uploadContextEnterpriseId, setUploadContextEnterpriseId] = useState<string | null>(null);
   const [applicationsLoading, setApplicationsLoading] = useState(false);
   const [applicationId, setApplicationId] = useState<string>();
   const [stepCode, setStepCode] = useState<StepCode>("site_media");
@@ -134,11 +136,16 @@ export default function FilesPage() {
 
   async function openUpload() {
     if (!selectedEnterpriseId) return;
+    const enterpriseId = selectedEnterpriseId;
+    setUploadContextEnterpriseId(enterpriseId);
+    setApplicationsState({ enterpriseId, items: [] });
     setUploadOpen(true);
     setApplicationsLoading(true);
     try {
       const result = await apiFetch<{ items: ApplicationOption[] }>("supplier-applications");
-      setApplications((result.items || []).filter((item) => item.enterprise_id === selectedEnterpriseId && ["draft", "supplement_required"].includes(item.status)));
+      setApplicationsState((current) => current.enterpriseId === enterpriseId
+        ? { enterpriseId, items: (result.items || []).filter((item) => item.enterprise_id === enterpriseId && ["draft", "supplement_required"].includes(item.status)) }
+        : current);
     } catch (reason) {
       message.error(apiErrorMessage(reason));
     } finally {
@@ -147,7 +154,7 @@ export default function FilesPage() {
   }
 
   async function submitUpload() {
-    if (!selectedEnterpriseId || !applicationId || !selectedFile) {
+    if (!selectedEnterpriseId || uploadContextEnterpriseId !== selectedEnterpriseId || !applicationId || !selectedFile) {
       message.warning("请选择供应商申请和文件");
       return;
     }
@@ -175,6 +182,7 @@ export default function FilesPage() {
       });
       await uploadToIntent(intent.upload_path, intent.upload_token, selectedFile);
       setUploadOpen(false);
+      setUploadContextEnterpriseId(null);
       setSelectedFile(null);
       await loadFiles(selectedEnterpriseId);
       message.success("文件已上传，正在等待安全扫描；扫描 clean 后才可下载");
@@ -280,7 +288,7 @@ export default function FilesPage() {
           onRow={(record) => ({ onClick: () => void openFile(record.file_asset_id), style: { cursor: "pointer" } })} />
       </div>
 
-      <Modal title="上传企业文件" open={uploadOpen} onCancel={() => setUploadOpen(false)} onOk={() => void submitUpload()} confirmLoading={uploading} okText="上传文件" width={560}>
+      <Modal title="上传企业文件" open={uploadOpen && uploadContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setUploadOpen(false); setUploadContextEnterpriseId(null); }} onOk={() => void submitUpload()} confirmLoading={uploading} okText="上传文件" width={560}>
         <div className="invite-field">
           <Typography.Text strong>关联供应商申请</Typography.Text>
           <Select
