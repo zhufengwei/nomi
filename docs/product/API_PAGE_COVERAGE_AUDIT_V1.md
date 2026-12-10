@@ -201,3 +201,12 @@
 - ProductCreate 与 ProductUpdate 的子对象能力差异已通过 structure/commercial-terms 两个 API 初版补齐；浏览器 E2E 待完成。
 - file_asset ownership_scope 由 Alembic 0014 增加 applicant_owned；企业申请附件使用 enterprise_owned。
 
+
+
+## 伙伴目录披露撤回补充审计（2026-12-10）
+
+- 收藏列表此前直接返回目标企业 legal_name/country_code/registered_city，即使目标企业后来将目录可见性切换为 private，仍可能从既有收藏记录看到已撤回的公开字段。
+- 已调整 `GET /workbench/partners` 收藏列表：legal_name 仅在 visibility_scope=platform 且 searchable_fields 包含 name 时返回；地区字段仅在 location 被授权时返回。内部 note 仍归收藏企业所有，可见且可编辑。
+- 已调整 `POST /workbench/partners`：新建收藏仍要求目标企业 platform 可见；对既有收藏，仅允许更新内部 note，不因目标企业退出公开目录而锁死内部备注维护。
+- 新增集成测试覆盖目标企业撤回公开目录后字段隐藏、既有 note 保留与继续更新。
+- 前端伙伴列表对已撤回公开范围的企业显示中性提示，不猜测或复述被隐藏字段。
