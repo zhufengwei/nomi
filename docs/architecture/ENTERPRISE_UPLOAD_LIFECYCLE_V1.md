@@ -1,8 +1,9 @@
 # Enterprise Upload Lifecycle — Architecture Proposal v1
 
 > Status: proposed design; not implementation approval.
+> Revision 3 rebases this design onto PR #6 HEAD `8fcb02e9f3d392f3f47344421dda32b779ca540e` (base PR #2 `2e40d6261fa408ab2f6070c1145cb94410404a4b`, migrations `0022_group_order_integrity` → `0023_product_config_version` → `0024_file_visibility_shared`) and resolves the PR #6 integration review findings: application-coupled file center, shared historical version access, canonical version metadata, content immutability, and the scanner-worker boundary. Section 10 supersedes conflicting statements in earlier sections.
 > Revision 2 adds the canonical owner, version scan-state ownership, relation uniqueness, caller matrix, migration reconciliation and test plan required by PR #8 review comments #7587910583 and #7587921453.
-> Branch baseline: rebased onto `design/page-inventory-v1` at `9dc1aba` (includes PR #2 migrations 0015–0021, role separation and the compose CI fix). The previous divergence (ahead 4 / behind 11 at `9057a78`) is resolved; implementation must still not start from the old `622c9d1` base.
+> Branch baseline: rebased onto PR #6 `fix/nomi-core-acceptance-v1` at `8fcb02e`; PR #8 base branch changed to `fix/nomi-core-acceptance-v1`. Backup ref: `backup/pr8-before-design-rebase-cc69336` → `cc69336`.
 > Related: Issue #7, PR #2, PR #6.
 > Scope: enterprise-owned uploads for product media and future enterprise file use cases.
 
@@ -357,3 +358,298 @@ API-level:
 - Whether multiple concurrent scan policies are needed in the first release; if yes, the key changes before implementation.
 - Idempotent duplicate-relation response: always `409`, or `200` with the existing row under a documented idempotency key.
 - Retention/orphan reconciliation remains a separate design (item 12); this revision does not add object deletion.
+
+## 10. Revision 3 — PR #6 integration baseline (2026-12-11, DESIGN ONLY)
+
+This section supersedes conflicting statements in §2–§9. It is design evidence only: no code, DDL, migration or database was changed or executed for this revision.
+
+### 10.1 Baseline and evidence matrix
+
+- PR #8 branch rebased onto PR #6 `fix/nomi-core-acceptance-v1` HEAD `8fcb02e9f3d392f3f47344421dda32b779ca540e`; PR #8 base changed to `fix/nomi-core-acceptance-v1`.
+- PR #6 base / PR #2 HEAD: `2e40d6261fa408ab2f6070c1145cb94410404a4b`.
+- Backup ref before this design revision: `backup/pr8-before-design-rebase-cc69336` → `cc69336002283d1c1485b298a8ed7da22f61a463`.
+- Current migration chain at this baseline: `0021_product_image_asset → 0022_group_order_integrity → 0023_product_config_version → 0024_file_visibility_shared` (single head). Future design revisions must start after `0024` and must not rename or rewrite these.
+
+| Evidence | Fixed-SHA location | Fact used by this design |
+|---|---|---|
+| product-image DB trigger | `backend/alembic/versions/0021_product_image_asset.py:195-238` | `nomi_validate_product_image_asset()` requires a clean/available `supplier_application_attachment` joined to `supplier_application`; session-only assets fail. |
+| product-image binding | `backend/app/api/workbench_product_media.py:130-166` | `_get_clean_image_asset()` joins attachment/application; no attachment means 409. |
+| product-image list/content | `workbench_product_media.py:383-401`, `:508-541` | list and content re-check attachment clean/available; canonical state alone is insufficient today. |
+| file upload intent | `backend/app/api/workbench_files.py:23-32`, `:272-288` | `application_id` is required and an application from the enterprise must exist. |
+| owner resolution | `workbench_files.py:68-84` | owner is inferred from attachment→application or an explicit enterprise relation. |
+| shared reader | `workbench_files.py:91-122` | shared access derives the owner enterprise from attachment→application. |
+| clean-version checks | `workbench_files.py:201-233`, `:238-268` | clean/available and latest-clean both JOIN `supplier_application_attachment`. |
+| file detail | `workbench_files.py:349-440` | returns all versions to any caller passing visibility, with attachment-derived status. |
+| file download | `workbench_files.py:649-697` | accepts an arbitrary `version_id`, checking only that version's attachment clean state. |
+| legacy upload intent | `backend/app/api/supplier_attachments.py:173-193` | supplier upload intents require `draft`/`supplement_required` applications. |
+| callback | `backend/app/api/scanner_callbacks.py:24-27`, `:95-197` | callback requires `attachment_id`; state writes are attachment-first. |
+| job queue | `backend/app/storage/scan_jobs.py:30-206` | idempotency key, attempt, lease expiry and bounded retry already exist and must be reused. |
+| scanner implementation | `backend/app/storage/scanning.py:31-39` | default `UnavailableMalwareScanner` returns `UNAVAILABLE`; no real provider is wired. |
+| worker deployment | `docker-compose.yml:4-62` | only `postgres`, `db-roles`, `migrate`, `api`; no scanner worker service. |
+
+### 10.2 Why an API-only change is insufficient
+
+Removing `application_id` or relaxing one JOIN would leave four independent attachment dependencies: upload-intent creation, clean-state resolution, owner resolution/shared-reader authorization, and product-image write validation. The file center and product media would disagree about which versions are clean and who owns an asset. The design therefore introduces one canonical owner, one canonical version metadata row, and one canonical scan state, then switches every reader and writer to that contract.
+
+### 10.3 Canonical owner and privilege enforcement
+
+`file_asset.owner_enterprise_id` is the only persisted enterprise owner for `ownership_scope='enterprise_owned'`.
+
+- `CHECK (ownership_scope <> 'enterprise_owned' OR owner_enterprise_id IS NOT NULL)`.
+- Owner is written once at upload completion in the same transaction that creates `file_asset` and `file_asset_version`.
+- Runtime enforcement is privilege separation, not a trigger heuristic:
+  - `nomi_runtime` has no direct `INSERT` on `file_asset` or `file_asset_version`;
+  - upload completion calls `nomi_complete_upload_session(...)`, a `SECURITY DEFINER` function owned by the migration role with a fixed `search_path`;
+  - the function validates the session token hash, active writer membership, enterprise context, object checksum, scan prerequisites and target ownership before inserting;
+  - `nomi_maintenance` is `NOLOGIN`, is not granted to `nomi_runtime`, and runtime cannot `SET ROLE` to it;
+  - the owner-immutability trigger checks only `current_user = 'nomi_maintenance'`. It must **not** accept `current_setting('is_superuser') = 'on'` as a runtime bypass.
+- Existing PR #2 triggers `0018`/`0019`/`0020` currently include a `current_setting('is_superuser') = 'on'` branch. A future forward migration replaces that branch with the exact maintenance role; superuser repairs use `SET ROLE nomi_maintenance` or an audited maintenance procedure. This is a design requirement, not implemented in PR #6.
+- Owner reads use `fa.owner_enterprise_id`; attachments, `file_asset_relation`, factory relations and cooperation are additional shared-access paths only.
+- Backfill: exactly one distinct candidate owner is required. Zero or multiple candidates block the migration with row-level output; the migration never picks one silently. Candidate sources: attachment→application, explicit enterprise relation, factory relation→active enterprise, product relation→product enterprise, and `product_image.enterprise_id` when present.
+- Rollout ordering: deploy `nomi_complete_upload_session()` and switch every upload writer to it **before** revoking direct runtime `INSERT`/`UPDATE` privileges. The revoke and the code cutover ship in the same release (or a short dual-compatible window where runtime keeps only the function grant). A migration that revokes first would break the current upload API; this ordering is a hard gate.
+
+### 10.4 Canonical version metadata and immutability
+
+`file_asset_version` becomes the immutable content identity and metadata carrier:
+
+- Existing immutable identity fields: `file_asset_id`, `version_no`, `storage_key`, `sha256`, `byte_size`, `created_at`.
+- Add `original_name` and `detected_mime_type` (or an equivalent immutable version metadata table) written by upload completion. Today these values live only on `supplier_application_attachment` (`workbench_files.py:212`, product media `:136`), so session-only assets currently have no canonical filename/MIME.
+- A `BEFORE UPDATE OR DELETE` trigger on `file_asset_version` rejects changes to immutable columns and rejects deletes outside `nomi_maintenance`. New content creates a new version; old versions are never overwritten.
+- `file_asset.storage_key` / `file_asset.sha256` are legacy summary columns and are not authoritative for a version. The version row is authoritative.
+- Attachment columns `file_name`, `detected_mime_type`, `sha256` become legacy projections of the version metadata.
+- Backfill precheck: for a version with multiple attachment rows, differing `file_name` or `detected_mime_type` values block the migration and are listed; no arbitrary pick.
+
+### 10.5 Canonical scan state, deterministic backfill and state machine
+
+`file_asset_version_scan_state` is the single authoritative scan/availability record:
+
+- PK `file_asset_version_id`; `policy_code` audited. If concurrent policies become a requirement, a forward migration promotes the key to `(file_asset_version_id, policy_code)`.
+- `scan_status IN ('not_scanned','pending','clean','infected','error','unknown')`.
+- `availability_status IN ('unavailable','available','quarantined')`.
+- CHECK mapping: `clean→available`, `infected→quarantined`, all other scan states→`unavailable`.
+- Only an authenticated callback holding the live lease for the exact version/object/checksum may write `clean`/`infected`.
+- Readers never infer clean from an attachment, a relation, or the existence of a job.
+
+Backfill rules (deterministic, conservative, rerunnable):
+
+1. Precheck: for each version, collect all `(scan_status, attachment_status)` pairs from its attachment rows. If more than one distinct `scan_status` or more than one distinct `attachment_status` exists, the migration **fails closed** and prints version_id, attachment_id, both statuses, and counts. No `min()`, `max()`, `DISTINCT ON` or arbitrary aggregation may choose a winner.
+2. For a version with exactly one distinct pair, map only these recognized pairs:
+
+| Attachment pair | Canonical state |
+|---|---|
+| `clean` + `available` | `clean` / `available` |
+| `infected` + `quarantined` | `infected` / `quarantined` |
+| `pending` + `unavailable` | `pending` / `unavailable` |
+| `error` + `unavailable` | `error` / `unavailable` |
+| `not_scanned` + `unavailable` | `not_scanned` / `unavailable` |
+
+3. Any other single pair maps to `unknown` / `unavailable` and is written to a reconciliation report; it is never clean.
+4. A version with no attachment starts `not_scanned` / `unavailable`; if a `queued`/`submitted` job with a live lease exists, `pending` / `unavailable`.
+5. A version with `sha256 IS NULL` starts `not_scanned` / `unavailable` and cannot transition to clean until a reviewed repair writes a verified digest.
+6. `INSERT ... ON CONFLICT (file_asset_version_id) DO NOTHING` plus before/after counts makes reruns idempotent. A rerun must report the same counts and conflicts.
+
+State machine:
+
+```text
+not_scanned --upload completion--> pending --clean callback--> clean / available
+                                        |--infected callback--> infected / quarantined
+                                        |--error/retry limit--> error / unavailable
+clean --revoked policy / new reviewed verdict--> unavailable (forward repair only)
+```
+
+A clean verdict is never inferred from a job or attachment; a clean version never grants sharing.
+
+Relationship and constraint sketch:
+
+```text
+enterprise 1 --- * file_asset (owner_enterprise_id, visibility, ownership_scope)
+file_asset 1 --- * file_asset_version (immutable identity + metadata)
+file_asset_version 1 --- 1 file_asset_version_scan_state (canonical verdict)
+file_asset_version 1 --- * supplier_attachment_scan_job (version subject; attachment optional)
+supplier_attachment_scan_job 1 --- * scan_callback_evidence (unique event id, body hash)
+file_asset 1 --- * file_asset_relation (exactly one target: enterprise/factory/product)
+product_image * --- 1 file_asset_version (composite asset/version identity)
+supplier_application_attachment * --- 1 file_asset_version (legacy business projection)
+```
+
+Key constraints: one canonical scan row per version; `(file_asset_id, version_no)` unique; session job unique on `(file_asset_version_id, attempt_number)` where `attachment_id IS NULL`; callback event id unique; immutable version identity; owner required for `enterprise_owned`; relation partial unique indexes.
+
+### 10.6 Scan job, claim, lease, callback and idempotency
+
+- `supplier_attachment_scan_job.file_asset_version_id` becomes the primary subject. Add a single-column FK to `file_asset_version(id)`; make `attachment_id` nullable; add `CHECK (attachment_id IS NOT NULL OR file_asset_version_id IS NOT NULL)`.
+- Keep the existing composite attachment FK for legacy jobs. Add a partial unique index `(file_asset_version_id, attempt_number) WHERE attachment_id IS NULL` for session jobs. The existing idempotency key remains the delivery identity.
+- `enqueue_scan_job` reads `file_asset_version.sha256` in the same transaction; a NULL digest or a caller digest that differs from the version digest is rejected.
+- Claim uses `FOR UPDATE SKIP LOCKED` with a bounded lease (existing 15–900 second range); a crashed worker's lease expires and another worker can reclaim it; attempts are bounded and exhausted leases become `error`.
+- Callback must validate job id, provider, version id, storage object, event id, body hash, live lease, and digest equality:
+  `job.object_sha256 = attachment.sha256 = file_asset_version.sha256 = callback.object_sha256` (attachment leg omitted only when the job has no attachment; the other three still apply).
+- Callback writes canonical state and, when an attachment exists, the legacy projection in the same transaction. If the scanner is a separate service, a durable outbox plus reconciliation is required; the canonical row is the source of truth and the projection is idempotent.
+- Event IDs are unique; reuse with a different body/job/version/digest is a 409 conflict. A stale lease cannot write state.
+- Direct SQL negative tests must prove duplicate session jobs, duplicate callbacks, stale leases and digest mismatches are rejected by the database/controlled functions, not only by the API.
+
+### 10.7 Canonical file-center and product-media reader contract
+
+All readers and writers use one contract:
+
+- **Owner:** `file_asset.owner_enterprise_id = :enterprise_id`.
+- **Shared reader:** `fa.visibility='shared'` + active reader factory relation + active owner factory relation + active enterprise-pair cooperation. The owner enterprise is read from `fa.owner_enterprise_id`, never from an attachment.
+- **Clean state:** `file_asset_version_scan_state.scan_status='clean' AND availability_status='available'`.
+- **Version metadata:** `file_asset_version` (`id`, `version_no`, `storage_key`, `sha256`, `byte_size`, `original_name`, `detected_mime_type`).
+- A read-only view `v_file_asset_version_access` (design name) combines asset owner/visibility/archive, version metadata and canonical scan state. API queries must use this view or an equivalent single contract; no route may join attachment tables for ownership or clean-state decisions.
+- `workbench_files.py` rewrites:
+  - upload intent: enterprise-scoped session; `application_id` optional only on the legacy adapter;
+  - owner/shared/clean/latest/detail/download: owner + canonical state + version metadata;
+  - detail and download apply the historical-version policy in §10.8.
+- `workbench_product_media.py` rewrites `_get_clean_image_asset`, list and content to use the canonical contract. The `0021` trigger `nomi_validate_product_image_asset()` is replaced by an additive migration that validates: asset `ownership_scope='enterprise_owned'`, `owner_enterprise_id=NEW.enterprise_id`, asset/version composite identity, `storage_key` equality, canonical `clean/available`, image MIME, and non-archived asset. **No attachment is required.**
+- Legacy supplier-application attachment upload remains a compatibility caller: it still creates the attachment association and uses the same version/scan lifecycle. Platform review attachment reads keep attachment business scope but read scan verdict from canonical state.
+- Product media bind/list/content and file center download all use the same authorization and state checks; fixing one route is not sufficient.
+
+### 10.8 Shared historical version policy (Addendum-01)
+
+| Caller | Version metadata | Download |
+|---|---|---|
+| Owner enterprise member (role policy) | all versions, including pending/error/infected status | any `clean/available` version; historical versions allowed; failed/pending versions no content |
+| Same-enterprise member without owner role | all versions allowed by membership role | same as owner role; no extra grant from being merely a member |
+| Partner / shared reader | latest version metadata only; no historical version IDs | **latest clean/available version only**; explicit `version_id` different from the latest clean version returns 404 (not 403, to avoid existence leaks) |
+| Platform reviewer | per platform review scope | per platform review scope; this design does not broaden it |
+
+Explicit policy choices:
+
+1. **No fallback for partners.** If the latest version is `pending`, `error`, `infected` or unavailable, the partner sees status metadata but no downloadable content. Older clean versions are **not** served to partners. Trade-off: temporary loss of partner download availability while a newer version is scanning; benefit: a newer risky version cannot be hidden behind an older clean one. The owner still sees all versions and can download historical clean versions.
+2. **Server-side enforcement only.** Hiding links in the frontend is not a security control. `get_enterprise_file()` must not return historical version IDs to partners; `download_enterprise_file()` must resolve and compare the latest clean version server-side.
+3. **Revocation is immediate for new requests.** Visibility, relation, cooperation and membership are evaluated per request; no cached authorization. Revoking sharing invalidates all versions on the next request. An already-streaming response may finish; the design does not claim mid-stream cancellation.
+4. **TOCTOU semantics.** Authorization + version resolution occur in one transaction/snapshot; the object stream starts after commit. A concurrent new version does not change the resolved version for the in-flight request. A scan-state change after authorization may allow that one in-flight stream to complete; the next request is blocked. If strict pre-stream cancellation is required, the download handler must re-read canonical state immediately before opening the object and abort on change; this is an implementation choice to review.
+5. **Concurrency.** Two concurrent new-version appends must each get a unique `(file_asset_id, version_no)`; download resolves latest inside a transaction. A pending new version blocks partner fallback by design.
+
+### 10.9 Scanner worker boundary (honest status)
+
+Current repository fact: there is no runnable scanner worker.
+
+- `storage/scanning.py:31-39` — `UnavailableMalwareScanner` returns `UNAVAILABLE`; this is a fail-closed stub, not a scanner.
+- `docker-compose.yml:4-62` — services are `postgres`, `db-roles`, `migrate`, `api`; no worker service.
+- `scan_jobs.py` provides queue/claim/lease/retry primitives; an HTTP callback endpoint exists. These are contracts, not execution.
+
+Design requirement before any claim of end-to-end scanning:
+
+1. A worker runs in a named deployment/repository with a service identity (mTLS or HMAC), least-privilege storage read credentials and a scoped callback credential.
+2. It atomically claims a job, downloads the exact storage object, verifies `sha256` against the version digest, scans with the configured provider, and submits a signed callback with event id, body hash, job/version/object digest and lease.
+3. Timeouts, retries, lease expiry, poison-job termination, secret rotation and audit logging are specified and tested.
+4. If the provider or worker is unavailable/unconfigured, versions remain `pending` or `error`/`unavailable`; nothing becomes clean and no reader sees content.
+5. E2E acceptance requires a known-clean fixture, a known-infected fixture (e.g., EICAR), a provider verdict, callback verification, state transitions, retry/replay and revocation tests. Passing API/queue tests alone is not E2E.
+
+Until a worker and provider are deployed and this gate passes, the status is **WORKER NOT IMPLEMENTED / SCAN E2E NOT RUN**.
+
+### 10.10 Complete caller matrix
+
+| Caller | Legacy path | Target path | Owner decision | Scan/state source | Compatibility window |
+|---|---|---|---|---|---|
+| Supplier application attachment upload | `POST /supplier-applications/{id}/attachments` via `supplier_attachments.py:173-193` | same route, creates attachment association + version through shared completion service | application enterprise | canonical version state; attachment projection retained | keep until legacy screens retire |
+| Enterprise generic file upload | `POST /workbench/files/upload-intents` (`workbench_files.py:272-288`) | enterprise upload session; `application_id` optional legacy adapter | membership writer + session enterprise; owner persisted at completion | canonical `pending` | old shape accepted only through adapter |
+| Product image upload intent | `POST /workbench/products/{id}/images/upload-intents` | session path, product ownership | product enterprise writer | pending | legacy adapter optional |
+| Product image bind | `POST /workbench/products/{id}/images` | same route, canonical state | product/asset owner equality | canonical clean/available; no attachment | permanent |
+| Product image list/detail/content | `GET .../images`, `GET .../images/{id}/content` | same routes, canonical contract | product enterprise | canonical state + version metadata | permanent |
+| File center list | `GET /workbench/files` | same | owner or shared reader | latest/version canonical state | permanent |
+| File center detail | `GET /workbench/files/{asset_id}` | same; historical policy | owner vs partner | canonical state; version metadata filtered by caller | permanent |
+| File center download | `GET /workbench/files/{asset_id}/content` | same; latest-only for partner | owner or shared reader | canonical clean/available; explicit version policy | permanent |
+| File relation create/delete | `POST/DELETE .../relations` | same | owner/writer + target authorization | clean required only when exposing content | permanent |
+| File visibility update | `PATCH .../visibility` | same | owner/admin | none | permanent |
+| Shared reader | `SHARED_FILE_READER_SQL` (`workbench_files.py:91-122`) | owner from `fa.owner_enterprise_id` + active factory/cooperation | owner enterprise + reader relation | canonical state for content | permanent |
+| Platform review attachment read | platform application/review endpoints | same; scan verdict via canonical join | platform review scope | canonical state + legacy projection | keep |
+| Scan enqueue | `enqueue_scan_job` | version subject; attachment optional | n/a | version digest | dual-compatible |
+| Scan claim/lease | `claim_scan_jobs` | same, version jobs included | n/a | job/lease | dual-compatible |
+| Scan callback | `scanner_callbacks.py` | attachment optional; version mandatory | n/a | canonical state + projection | dual-compatible |
+| Retry/reconcile | `scan_jobs.py`, maintenance | bounded retry + orphan reconciliation | n/a | canonical state | new |
+| Product-image DB validation | `0021` trigger | replacement trigger on canonical state | asset owner equality | canonical clean/available | replace additively |
+
+### 10.11 Migration sequence after `0024` (illustrative numbers; design only)
+
+All migrations are additive and forward-only; no existing migration is rewritten. Final numbering is assigned after schema review.
+
+1. `0025_enterprise_upload_session` — session table with token hash, expiry, revocation, consumed fields, idempotency evidence.
+2. `0026_file_asset_version_metadata` — immutable `original_name` / `detected_mime_type`; backfill with conflict precheck.
+3. `0027_file_asset_owner_identity` — nullable owner column, deterministic backfill, then CHECK; exact maintenance-role trigger; privilege revokes and SECURITY DEFINER completion function.
+4. `0028_file_asset_version_scan_state` — table, deterministic backfill per §10.5, conflict precheck, mapping CHECK.
+5. `0029_scan_job_version_binding` — version FK, nullable attachment, partial unique index, digest-equality triggers.
+6. `0030_file_asset_version_immutability` — immutable-field trigger and delete guard.
+7. `0031_file_asset_relation_uniques` — three partial unique indexes after duplicate precheck.
+8. `0032_product_image_canonical_access` — replace `nomi_validate_product_image_asset()` with canonical owner/state validation; keep `0021` columns/FKs.
+9. `0033_legacy_trigger_role_cleanup` — remove `current_setting('is_superuser')` bypass from `0018`–`0020` triggers; exact `nomi_maintenance` check.
+10. `0034_file_asset_access_contract` — read-only view/function used by all readers; no data deletion.
+
+Per-phase gates: precheck counts, fail-closed conflicts, batch/lock strategy, before/after reconciliation counts, rerun idempotency, and a reviewed forward repair for anomalies. No downgrade; no production execution in this design.
+
+Backfill execution rules (design):
+
+- Run prechecks first and attach counts; any conflict blocks the phase.
+- Add nullable columns/tables without rewriting rows; backfill in primary-key batches (for example 5,000 rows) with `lock_timeout` and `statement_timeout`; record `before`, `updated`, `remaining`, `conflict` counts per batch.
+- Use `CREATE INDEX CONCURRENTLY` for new non-constraint indexes outside a transaction; add constraints with a validated `NOT VALID` step where appropriate, then `VALIDATE CONSTRAINT` after the backfill.
+- Every batch is rerunnable and keyed by immutable ids; `INSERT ... ON CONFLICT DO NOTHING` is the default for projection/state rows.
+- On failure, stop the phase, leave additive columns in place, and report the failing batch. Recovery is a reviewed forward repair; never delete rows or run a destructive downgrade.
+- Before enabling readers, run before/after counts per table and a checksum reconciliation for every product image and legacy attachment.
+
+### 10.12 Closure table for prior findings
+
+| Finding | Status in Revision 3 |
+|---|---|
+| DB-ARCH-001 — canonical owner | **DESIGN ADDRESSED** (§10.3); implementation not started |
+| DB-ARCH-001 — version scan state | **DESIGN ADDRESSED** (§10.5); implementation not started |
+| DB-ARCH-001 — job/callback/lease/idempotency | **DESIGN ADDRESSED** (§10.6); reuse existing primitives |
+| DB-ARCH-001 — relation uniqueness | **DESIGN ADDRESSED** (§9.4/§10.11); implementation not started |
+| DB-ARCH-001 — migration/backfill/rollback | **DESIGN ADDRESSED** (§10.5/§10.11); no execution |
+| DB-REVIEW-001 — owner first assignment privilege | **DESIGN ADDRESSED** (§10.3); exact DDL review pending |
+| DB-REVIEW-001 — superuser exemption | **DESIGN ADDRESSED** (§10.3); requires forward trigger cleanup `0033` |
+| DB-REVIEW-001 — scan-state backfill conflicts | **DESIGN ADDRESSED** (§10.5); fail-closed, no `min()` |
+| DB-REVIEW-001 — tenant isolation | **DESIGN ADDRESSED** (§10.7/§10.8); tests NOT RUN |
+| INT-1 — session-only product image | **DESIGN ADDRESSED** (§10.7); trigger replacement `0032` not implemented |
+| INT-2 — scanner worker absent | **DESIGN ADDRESSED AS BOUNDARY** (§10.9); worker/provider NOT IMPLEMENTED |
+| P1 — file center application coupling | **DESIGN ADDRESSED** (§10.2/§10.7); implementation not started |
+| Addendum-01 — shared historical versions | **DESIGN ADDRESSED** (§10.8); implementation not started |
+| Legacy supplier attachment compatibility | **DESIGN ADDRESSED** (§10.10); implementation not started |
+
+### 10.13 PostgreSQL 16 design test matrix (all NOT RUN)
+
+This task is design-only. Every row below is a planned test, not an executed result.
+
+| Area | Planned test | Expected |
+|---|---|---|
+| Owner | runtime INSERT into `file_asset`/`file_asset_version` | permission denied |
+| Owner | runtime UPDATE owner non-null or NULL→enterprise | trigger exception |
+| Owner | runtime attempts `SET ROLE nomi_maintenance` / sets `is_superuser` | fails or cannot satisfy exact-role trigger |
+| Owner | SECURITY DEFINER completion with missing/expired/foreign token | rejected |
+| Owner | legacy row with zero/multiple candidate owners | migration fail closed, row list |
+| Scan state | same version with conflicting attachment statuses (direct SQL) | migration fail closed; no clean chosen |
+| Scan state | mapping table pairs, unknown pair, NULL sha256 | deterministic mapping; never clean |
+| Scan state | rerun backfill | idempotent; counts stable |
+| Scan job | session-only job with NULL attachment | accepted |
+| Scan job | duplicate `(version, attempt)` session job | unique violation |
+| Scan job | two workers claim concurrently | one claim |
+| Scan job | expired lease reclaim; retry limit | reclaim then `error` |
+| Callback | duplicate exact event | idempotent |
+| Callback | same event id changed body/digest | 409 |
+| Callback | stale lease | rejected |
+| Callback | `job=attachment` digest but differs from version | rejected |
+| Callback | callback digest differs from version | rejected |
+| Content | UPDATE immutable version columns / DELETE version | rejected (except maintenance) |
+| Product image | session-only clean version binds/lists/downloads | succeeds |
+| Product image | pending/infected/error session version | rejected |
+| Product image | asset/version/enterprise/storage_key mismatch | rejected |
+| Historical | partner v1/v2 with v2 latest | sees/downloads v2 only; v1 → 404 |
+| Historical | partner when latest is pending/infected | no download; no fallback to old clean |
+| Historical | owner historical clean version | download succeeds |
+| Historical | revoke shared relation/cooperation/visibility | next request denied |
+| TOCTOU | new version appended during download resolution | resolved version stable for that request |
+| Tenant | cross-enterprise asset id / relation id / version id | 404/403; no existence leak |
+| Legacy | supplier attachment upload/list/detail/download | still works through canonical state |
+| Migration | empty DB `alembic upgrade head` | single head |
+| Migration | current head with legacy rows + conflicts | prechecks fail closed |
+| CI | backend/frontend/schema workflows | to be defined at implementation |
+
+### 10.14 Remaining risks and decisions
+
+- Scanner worker/provider identity, deployment repository, secrets and E2E fixtures remain external and unimplemented.
+- Session table/columns and token format are not final.
+- Whether multiple scan policies are needed in the first release; if yes, the scan-state key must change before implementation.
+- In-flight download versus immediate revocation: this design guarantees next-request revocation, not mid-stream interruption; a pre-stream recheck can tighten it.
+- Retention/orphan-object reconciliation remains a separate, conservative design; no eager deletion is introduced.
+- All DDL in the companion draft is illustrative and **NOT EXECUTED**; final DDL requires schema review and a forward-only migration plan.
+
+**Status:** Revision 3 is ready for independent design review. Implementation status remains **BLOCKED**: no owner/scan-state migration, no product-image trigger replacement, no scanner worker/provider, and no PG16/HTTP/E2E test has been executed for this design. Design completion is not implementation or acceptance.
