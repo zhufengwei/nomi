@@ -110,7 +110,7 @@
 |---|---|---|
 | 生产拼单列表/详情/创建/编辑/取消/参与意向/订单/进度 | 已新增 `workbench_group_productions.py` 并注册；复用 0013 四张表 | 初版 API 已实现；CI、PostgreSQL 端到端、并发和租户隔离测试待验收 |
 | 企业成员列表/邀请/接受/拒绝/角色状态管理 | `workbench_members.py` 已注册；复用 enterprise_membership；邀请仅限已注册且邮箱验证的账号 | 初版 API 与 PostgreSQL 集成测试已实现；外部邮件、未注册邮箱邀请和独立成员审计仍未实现 |
-| 通用企业文件中心 | 初始 SQL 已有 file_asset/file_asset_version/file_asset_relation；API 层目前主要是供应商申请附件路由 | 基于现有资产表实现统一查询、上传意图、关联、版本、披露与授权 API |
+| 通用企业文件中心 | 新增 `workbench_files.py`：列表/详情/版本状态、上传意图、企业/工厂/产品关联、private/restricted、clean 下载 | 初版 API 已实现；同企业申请上传依赖、版本上传替换和生产存储配置仍待完成 |
 | 产品图片绑定/产品媒体管理 | 新增 `workbench_product_media.py`：upload-intent、clean asset 绑定、列表、主图/排序、解绑、私有内容读取 | 初版已实现；上传仍依赖同企业 supplier_application；对象存储/scanner 生产配置和浏览器 E2E 待完成 |
 | 伙伴详情聚合 | 搜索结果与伙伴列表可用；未发现伙伴详情独立路由 | 可先由搜索/伙伴数据组合页面，但正式详情需字段授权方案 |
 | 平台核心供应商总览 | 目前平台侧列表主要是申请队列，不等于已入库供应商目录 | 需要核心供应商只读查询 API |
