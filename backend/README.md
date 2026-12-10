@@ -1,20 +1,23 @@
-# Nomi backend
+# NOMI backend
+
+FastAPI backend for the NOMI Core Supplier Network. Current stack: Python 3.13+, FastAPI, SQLAlchemy 2, Alembic and PostgreSQL 16.
 
 ## Local development
 
-Requires Python 3.13+ and PostgreSQL 16.
+From the repository root:
 
 ```powershell
 cd backend
 py -3.13 -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install -e ".[dev]"
+python -m pip install --upgrade pip
+pip install -e ".[dev]"
 Copy-Item .env.example .env
 ```
 
-Set `DATABASE_URL` in `.env` to a local PostgreSQL database. The example password is local-development-only.
+Set `DATABASE_URL` in `.env` to an empty local PostgreSQL 16 database. The example password is for local development only.
 
-Initialize an empty database:
+Initialize the database and start the API:
 
 ```powershell
 alembic upgrade head
@@ -22,84 +25,85 @@ uvicorn app.main:app --reload --port 8000
 ```
 
 Health endpoints:
+
 - `GET /api/v1/health`
 - `GET /api/v1/health/db`
 
-Identity:
-- `GET /api/v1/auth/me` — requires a verified OIDC bearer token.
+## Database migrations
 
-Supplier application draft workflow:
-- `POST /api/v1/supplier-applications` — create a draft; the applicant account is derived from the verified session.
-- `GET /api/v1/supplier-applications` — list only applications created by the current account.
-- `GET /api/v1/supplier-applications/{id}` — read the current account's application and seven step states.
-- `PUT /api/v1/supplier-applications/{id}/steps/{step_code}` — save one of the six editable data steps; each payload is limited to 200 KB.
-- `POST /api/v1/supplier-applications/{id}/submit` — require all six data steps to be complete, then create an immutable JSON snapshot with a SHA-256 digest and move the application to `submitted`.
-- `GET /api/v1/supplier-applications/{id}/revisions` — read the current account's immutable submission history and integrity digests.
+Alembic is the schema-change authority. Application startup does not run migrations automatically.
 
-Completed-step validation:
-- Enterprise requires a legal/company name and a two-letter country code.
-- Factory requires a factory/profile name.
-- Products requires at least one named product.
-- Equipment/capacity requires at least one equipment, process, or capacity item.
-- Quality/qualification requires a quality-management description or qualification/certificate declaration.
-- Site media requires a site description or a photo/media/attachment declaration.
+The current chain is:
 
-The same checks run at submission time. These checks validate payload completeness only; they do not verify the truth of claims, validate uploaded binaries, or replace evidence review. File upload and operator verification remain separate work.
+1. `0001_initial_schema` — empty-database baseline from canonical SQL bootstrap files 0001–0004.
+2. `0002_platform_ops_auth` — platform roles, permissions and assignments.
+3. `0003_attachment_metadata` — immutable file-asset/version links and attachment lifecycle metadata.
+4. `0004_supplier_upload_intents` — short-lived, single-use upload intents.
+5. `0005_upload_intent_link` — consumed intent to created attachment link.
+6. `0006_attachment_scan_jobs` — durable scan-job and callback ledger.
+7. `0007_scan_job_verdict` — scanner identity and terminal-verdict constraints.
+8. `0008_scan_dispatch_leases` — bounded dispatch leases and retry coordination.
+9. `0009_factory_directory` — opt-in enterprise directory visibility and partner bookmarks.
+10. `0010_platform_messages` — internal cooperation conversations and inbox state.
+11. `0011_product_factory_workbench` — product and factory workbench extensions.
+12. `0012_cooperation_relationships` — accepted enterprise cooperation relationships.
+13. `0013_group_production` — group-production collaboration records.
 
-Application ownership is enforced in every read/write query. Other accounts receive 404 for an application they do not own. Existing-factory applications additionally require an active enterprise membership with owner/admin/editor role and an active enterprise-factory relation. Draft editing is blocked after submission; review and admission actions are not yet exposed.
+For an existing database, do not run the initial bootstrap SQL manually or blindly stamp a revision. Inspect the actual schema and Alembic state first, then prepare a reviewed forward migration.
 
-Platform operator authorization:
-- Alembic head `0002_platform_ops_auth` adds `platform_role`, `platform_permission`, `platform_role_permission`, and `user_platform_role`.
-- The migration seeds four narrowly scoped roles and seven action permissions, but intentionally assigns **zero** users to platform roles.
-- The initial roles are `supplier_reviewer`, `supplier_decider`, `evidence_verifier`, and `platform_access_manager`; none is a universal super-admin.
-- Role assignments are separate from enterprise membership, have status/expiry/revocation fields, and support typed global, enterprise, or administrative-area scopes.
-- `app.core.platform_permissions.require_platform_permission` checks current, non-expired, active global grants in the database and denies by default. It does not trust token role claims or client-supplied role headers.
-- No review/admission endpoint is exposed until a controlled first-operator bootstrap and audited role-grant workflow are implemented.
+## API areas
 
-First platform operator bootstrap:
-1. Configure the chosen OIDC provider and complete a verified login for the intended operator so the account exists in `user_account`.
-2. An authorized deployment operator runs `backend/scripts/bootstrap_first_platform_operator.sql` with the exact `OIDC_PROVIDER_ID` and immutable OIDC subject. The script stops if the account is not uniquely active or any active platform role already exists.
-3. The script grants only the global `platform_access_manager` role and writes an audit event. It is deliberately not exposed as an HTTP endpoint.
-4. The bootstrap manager can grant/revoke reviewer, decision-maker, and evidence-verifier roles. The manager role itself cannot be granted or revoked through the API.
+- Identity: `GET /api/v1/auth/me` (requires a verified OIDC bearer token).
+- Supplier applications: create/list/read drafts, save six data steps, submit immutable revisions and read revision history.
+- Supplier attachments: create one-time upload intents, upload allowed PDF/JPEG/PNG files, list metadata and request authorized downloads.
+- Platform review: review queue, revision detail, attachment list/download and review transitions.
+- Platform access: manage narrowly scoped platform role assignments.
+- Factory workbench: enterprise directory/search, factory records, product records, internal messages and group production.
 
-Platform access management:
-- `GET /api/v1/platform/access/assignments` — list platform role assignments; requires `platform_access.manage`.
-- `POST /api/v1/platform/access/assignments` — grant `supplier_reviewer`, `supplier_decider`, or `evidence_verifier` to an active account; optional expiry must be timezone-aware.
-- `POST /api/v1/platform/access/assignments/{id}/revoke` — revoke an active assignment with a mandatory reason.
-- Grants and revocations write audit events in the same transaction. Expired grants are ineligible for authorization and are marked expired before a replacement is created.
+## Application access rules
 
-Platform supplier review API (requires a separately assigned global platform permission):
-- `GET /api/v1/platform/supplier-applications` — paginated queue of submitted and under-review applications; requires `supplier_application.read`.
-- `GET /api/v1/platform/supplier-applications/{id}` — current immutable revision and append-only review history; requires `supplier_application.read`.
-- `POST /api/v1/platform/supplier-applications/{id}/start-review` — submitted to under_review; requires `supplier_application.review`.
-- `POST /api/v1/platform/supplier-applications/{id}/request-supplement` — under_review to supplement_required; requires `supplier_application.request_supplement` and a reason.
-- `POST /api/v1/platform/supplier-applications/{id}/approve` and `/reject` — under_review to approved/rejected; require `supplier_application.decide`; rejection requires a reason.
-- Every transition locks the application, binds its event to the exact current immutable revision, and writes a platform audit event in the same transaction.
-- Approval is not supplier admission. No `supplier_admission`, enterprise, or factory master record is created by these review commands.
+- Applications without an enterprise link are visible only to their applicant account.
+- For enterprise-linked applications, active enterprise owners, admins and editors may read and write; active viewers may read but cannot write or submit.
+- Invited, suspended, revoked and unrelated accounts do not gain access.
+- Existing-factory applications additionally require an active enterprise-factory relationship.
+- Platform review is separate from enterprise membership and requires the corresponding platform permission.
 
-These endpoints are permission-gated but cannot yet be used by an operator until the first platform operator is provisioned through the controlled out-of-band bootstrap procedure. No public bootstrap endpoint exists.
+## Attachment security boundary
 
-## Identity integration boundary
+- Upload intents are short-lived and single-use; the bearer token is stored only as a hash.
+- Server-side validation checks allowed MIME signatures, file names, size and checksum metadata.
+- Local private storage enforces server-controlled keys, path traversal/symlink checks, private filesystem permissions, atomic publication and no-overwrite semantics.
+- Reviewer attachment access is bound to the exact immutable revision snapshot and matching asset version/checksum.
+- The default malware scanner is deliberately unavailable unless a trusted provider is configured. **Unavailable never means clean.** Downloads are denied unless the attachment is marked available and its scan status is clean.
+- The local adapter is development infrastructure, not a production object-storage configuration. Do not enable production uploads/downloads until private storage, a trusted scanner, retention policy and operational monitoring are configured.
 
-The backend now has a provider-neutral OIDC verification boundary:
-- `OIDC_ISSUER`, `OIDC_AUDIENCE`, and `OIDC_JWKS_URL` must be configured from the selected provider's official discovery metadata.
-- `OIDC_PROVIDER_ID` is Nomi's stable, short internal provider key; do not use email as an identity key.
-- Only RS256 tokens with valid signature, issuer, audience, expiry, issued-at time and subject are accepted.
-- `GET /api/v1/auth/me` resolves a verified `issuer + subject` identity to the internal `user_account` record.
-- First verified login creates only an internal account mapping. It does not create an enterprise, membership, factory claim or supplier admission.
-- Verified email is stored only when the provider asserts `email_verified=true`. An email collision with another identity returns HTTP 409 and requires explicit account linking.
-- Locked/disabled internal accounts are denied even if the external token is valid.
+## Product and evidence boundary
 
-No identity provider is selected or configured in this repository yet. The endpoint therefore returns HTTP 503 until the deployment environment is configured. Do not put provider secrets or tokens in Git.
+Enterprise/factory/product/capacity information is enterprise-declared. API validation checks payload shape and completeness; it does not establish that a claim is true. Submission is not admission. NOMI does not perform third-party factory verification, certification, field inspection or product testing in Phase 1.
 
-## Migration policy
+## Platform operator bootstrap
 
-- Alembic is the only supported schema upgrade path for the backend.
-- `0001_initial_schema` is an empty-database baseline that applies the reviewed 001–004 SQL in order.
-- Never run the baseline against a database containing business data.
-- Never use `stamp` unless the complete live schema has been independently fingerprinted and reconciled.
-- The initial revision is intentionally non-destructive and has no downgrade.
-- Later schema changes must be new immutable revisions; do not edit an applied revision.
-- Application startup does not execute migrations.
+The initial platform access manager is provisioned only through the controlled out-of-band SQL procedure in `backend/scripts/bootstrap_first_platform_operator.sql`, after the intended operator has completed verified OIDC login. The script refuses to proceed if the account is not uniquely active or an active platform role already exists. Never expose this operation as a public API.
 
-This remains an implementation foundation, not a production-ready supplier workflow. Review/admission commands, private object storage and upload authorization, broader enterprise membership administration, audit hardening and backup/restore drills remain gated work. A real identity provider must be selected and configured before external users can log in.
+The OIDC provider, issuer, audience, JWKS endpoint and production credentials are not provisioned in this repository. Configure them through deployment secrets before using authenticated workflows outside local tests.
+
+## Tests and lint
+
+```powershell
+pytest -q
+ruff check app tests alembic
+```
+
+The migration branch's GitHub Actions backend job has passed Alembic `upgrade head`, 81 tests and Ruff. PostgreSQL 16 schema assertions and prototype contract tests also pass. This is CI evidence, not a production deployment or backup/restore drill.
+
+## Production gates
+
+Before production use, configure and validate:
+
+1. OIDC provider and production secrets.
+2. Private object-storage provider and trusted malware scanner.
+3. Browser end-to-end tests and deployment-domain CORS allowlist.
+4. Backup/restore rehearsal, including object storage when enabled.
+5. Monitoring, retention, deletion and incident-response procedures.
+
+No production database, object-storage bucket, OIDC secret or deployment is created by the migration process.
