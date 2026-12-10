@@ -325,12 +325,15 @@ export default function EnrollmentPage() {
   const selectedApplication = applications.find((item) => item.id === selectedId);
   const currentOrganization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
   const canCreate = !selectedEnterpriseId || ["owner", "admin", "editor"].includes(currentOrganization?.membership_role || "viewer");
-  const currentStep = appState.detail?.steps.find((step) => step.step_code === activeStep);
+  const currentDetail = appState.applicationId === selectedId ? appState.detail : null;
+  const currentStep = currentDetail?.steps.find((step) => step.step_code === activeStep);
   const editable = selectedApplication ? ["draft", "supplement_required"].includes(selectedApplication.status) : false;
   const completedCount = stepItems.filter((item) =>
-    appState.detail?.steps.find((step) => step.step_code === item.key)?.step_status === "complete",
+    currentDetail?.steps.find((step) => step.step_code === item.key)?.step_status === "complete",
   ).length;
-  const currentAttachments = appState.attachments.filter((item) => item.step_code === activeStep);
+  const currentAttachments = appState.applicationId === selectedId
+    ? appState.attachments.filter((item) => item.step_code === activeStep)
+    : [];
   const stepIndex = stepItems.findIndex((item) => item.key === activeStep);
 
   const applicationColumns: ColumnsType<ApplicationSummary> = [
@@ -369,7 +372,7 @@ export default function EnrollmentPage() {
               <div><strong>申请资料填写</strong><div className="page-note">{selectedId} · {selectedApplication?.status || "加载中"}</div></div>
               <Space>
                 <Button onClick={() => void openRevisions()}>修订历史</Button>
-                {editable && <Button type="primary" disabled={completedCount !== stepItems.length} loading={saving} onClick={() => void submitApplication()}>提交申请</Button>}
+                {editable && <Button type="primary" disabled={appState.loading || appState.applicationId !== selectedId || completedCount !== stepItems.length} loading={saving} onClick={() => void submitApplication()}>提交申请</Button>}
               </Space>
             </div>
             {appState.error && <Alert type="error" showIcon message={appState.error} />}
