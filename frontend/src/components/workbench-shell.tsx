@@ -194,6 +194,7 @@ export function WorkbenchShell({ children }: { children: React.ReactNode }) {
       <Layout>
         <header className="app-topbar">
           <div className="topbar-left">
+            <Button type="link" onClick={() => router.push("/enroll")}>入库申请</Button>
             <span className="topbar-label">当前企业</span>
             <Select
               className="enterprise-select"
