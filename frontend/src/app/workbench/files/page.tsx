@@ -137,7 +137,7 @@ export default function FilesPage() {
     setApplicationsLoading(true);
     try {
       const result = await apiFetch<{ items: ApplicationOption[] }>("supplier-applications");
-      setApplications((result.items || []).filter((item) => item.enterprise_id === selectedEnterpriseId));
+      setApplications((result.items || []).filter((item) => item.enterprise_id === selectedEnterpriseId && ["draft", "supplement_required"].includes(item.status)));
     } catch (reason) {
       message.error(apiErrorMessage(reason));
     } finally {
