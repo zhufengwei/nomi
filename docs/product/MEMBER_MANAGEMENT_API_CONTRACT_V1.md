@@ -1,0 +1,58 @@
+# NOMI 企业成员管理 API 契约 V1.0
+
+- 代码：`backend/app/api/workbench_members.py`
+- 状态：已实现初版；以 PostgreSQL 16 Backend CI 结果为准
+- 数据模型：复用 `enterprise_membership`，不新增成员主表。
+
+## 1. 账号邀请边界
+
+一期只支持邀请**已注册 NOMI 且已验证邮箱**的账号：
+- 邀请人提交目标邮箱和成员角色。
+- 服务端按验证邮箱查找 user_account。
+- 创建 membership_status='invited' 的成员关系记录，并记录 invited_by。
+- 被邀请人登录后通过 GET /workbench/member-invitations 查看邀请。
+- 接受/拒绝必须由同一 user_account_id 执行；其他账号拿到 membership_id 也不能代替接受。
+- 当前不发送外部邮件，不生成 bearer token，不支持未注册邮箱邀请。产品页面必须明确提示被邀请人先注册并验证邮箱。
+
+## 2. API
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/workbench/members?enterprise_id=...` | 列表 |
+| POST | `/workbench/members/invitations` | 邀请 |
+| GET | `/workbench/member-invitations` | 当前账号待处理邀请 |
+| POST | `/workbench/member-invitations/{membership_id}/accept` | 接受 |
+| POST | `/workbench/member-invitations/{membership_id}/decline` | 拒绝 |
+| PATCH | `/workbench/members/{membership_id}?enterprise_id=...` | 修改角色/状态 |
+
+## 3. 权限矩阵
+
+| 操作者 | 邀请 | 管理 editor/viewer | 管理 admin/owner |
+|---|---|---|---|
+| owner | admin/editor/viewer | 是 | 是 |
+| admin | editor/viewer | 是 | 否 |
+| editor | 否 | 否 | 否 |
+| viewer | 否 | 否 | 否 |
+
+- 目标成员必须属于 enterprise_id 指定的企业。
+- 所有成员管理操作都要求操作者拥有 active membership。
+- owner 可在存在其他 active owner 时调整自己的角色；最后一个 active owner 不得降级、暂停或撤销。
+- admin 不得修改自己的成员关系。
+- revoked 成员不可直接恢复；必须重新邀请。
+- pending invited 成员只能由被邀请账号接受或拒绝，不能通过通用 PATCH 绕过流程。
+
+## 4. 数据安全与事务
+
+- enterprise_id 和 membership_id 均由服务端做租户归属校验。
+- 邀请账号必须通过验证邮箱匹配，不接受客户端提供 user_account_id。
+- 同一账号同一企业不能重复拥有 active membership；重复待处理邀请返回 409。
+- 邀请创建在事务内锁定目标 user_account 并再次检查 active/pending 状态，避免并发重复邀请。
+- 角色/状态修改锁定 membership 行；最后 owner 检查在同一事务内执行。
+- 角色、状态和接受/拒绝结果由数据库现有 check constraints 限制。
+
+## 5. 已知限制与后续
+
+- 尚未实现外部邮件投递、未注册邮箱邀请、邀请过期时间和独立邀请 token。
+- 尚未建立企业成员变更事件表；当前不能宣称有完整成员审计历史。
+- 浏览器端成员工作台与端到端流程尚未实现。
+- 后续若启用外部邀请，需新增一次性 token hash、expires_at、revoked_at、accepted_at，并对邮件服务做独立配置与安全评审。
