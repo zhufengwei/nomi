@@ -8,8 +8,8 @@ from pydantic import ValidationError
 from app.api.workbench_group_productions import (
     GroupParticipantCreate,
     GroupProductionCreate,
-    GroupProgressCreate,
     GroupProductionUpdate,
+    GroupProgressCreate,
 )
 from app.main import create_app
 
@@ -20,8 +20,8 @@ def valid_group_payload() -> dict:
         "factory_profile_id": uuid4(),
         "product_id": uuid4(),
         "title": "Joint production run",
-        "target_quantity": Decimal("1000"),
-        "minimum_quantity": Decimal("200"),
+        "target_quantity": Decimal(1000),
+        "minimum_quantity": Decimal(200),
         "quantity_unit": "pieces",
         "visibility_scope": "platform",
     }
@@ -40,7 +40,7 @@ def test_group_production_create_normalizes_required_text() -> None:
 
 def test_group_production_create_rejects_invalid_quantity_range() -> None:
     payload = valid_group_payload()
-    payload["minimum_quantity"] = Decimal("1200")
+    payload["minimum_quantity"] = Decimal(1200)
 
     with pytest.raises(ValidationError):
         GroupProductionCreate.model_validate(payload)
