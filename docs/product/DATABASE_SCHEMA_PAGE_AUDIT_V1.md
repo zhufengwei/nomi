@@ -43,7 +43,7 @@
 
 ### 3.1 通用文件资产底座
 初始 SQL 已有：
-- file_asset：storage_key、原始名称、MIME、大小、SHA-256、上传账号、ownership_scope、visibility、归档时间。ownership_scope 由开发分支 0014 扩展 applicant_owned。
+- file_asset：storage_key、原始名称、MIME、大小、SHA-256、上传账号、ownership_scope、visibility、归档时间。开发分支 Alembic 0014 将 applicant_owned 加入 ownership_scope check；企业申请附件写 enterprise_owned，未绑定企业的申请附件写 applicant_owned。ownership_scope 由开发分支 0014 扩展 applicant_owned。
 - file_asset_version：file_asset_id、version_no、storage_key、SHA-256、大小。
 - file_asset_relation：file_asset_id、relation_type，且 enterprise_id/factory_profile_id/product_id 三者恰好一项非空。
 
@@ -52,7 +52,7 @@
 ### 3.2 申请附件与上传意图
 - supplier_application_attachment 增加 file_asset/file_asset_version 引用、类别、状态、MIME、哈希、扫描状态、验证/过期/删除时间。
 - supplier_attachment_upload_intent 绑定 application_id 和 step_code，是短期、单次使用的申请附件上传意图。
-- 上传 token 只保存 SHA-256，不保存明文。
+- 上传 token 只保存 SHA-256，不保存明文。上传时按 supplier_application.enterprise_id 设置 file_asset.ownership_scope，避免附件上传代码与数据库 scope check 不一致。
 - 申请附件状态/扫描状态有 DB check constraints。
 
 因此不能直接把 supplier_attachment_upload_intent 当作企业通用上传意图复用；可抽取通用安全上传服务，但业务授权和对象绑定需分别实现。
