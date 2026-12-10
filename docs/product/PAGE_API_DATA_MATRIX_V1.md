@@ -59,8 +59,8 @@
 | WB-02 | 企业搜索 | `GET /workbench/search` | enterprise、factory、product、directory visibility | API 已有；筛选/分页/字段可见性需浏览器验收 |
 | WB-03 | 搜索详情 | 当前有搜索结果和目录资料接口；无独立完整企业详情路由证据 | directory profile、企业/工厂/产品公开字段 | 部分/缺失：不得用前端拼出未授权字段 |
 | WB-04 | 产品列表 | `GET /workbench/products` | product、product_factory | API 已有 |
-| WB-05 | 产品新建/编辑 | `POST/PUT /workbench/products`；`PUT /{id}/structure`；`PUT /{id}/commercial-terms` | product、category、factory relation、models、variants、specifications、MOQs、price tiers | **部分已实现**：新增版本保护的结构与商业条款编辑 API；产品图片写接口仍缺 |
-| WB-06~07 | 产品详情、型号规格 | `GET /workbench/products/{id}`；`PUT /{id}/structure`；`PUT /{id}/commercial-terms` | product model/variant/specification/MOQ/price tier | **初版已实现**：稳定 ID、版本冲突和引用保护已覆盖；待 CI/浏览器 E2E |
+| WB-05 | 产品新建/编辑 | `POST/PUT /workbench/products`；`PUT /{id}/structure`；`PUT /{id}/commercial-terms` | product、category、factory relation、models、variants、specifications、MOQs、price tiers | **初版已实现**：结构和商业条款分阶段保存，使用 expected_updated_at 防止覆盖；待 CI/E2E |
+| WB-06~07 | 产品详情、型号规格、图片 | `GET /workbench/products/{id}`；structure/commercial-terms；images upload-intent/bind/list/patch/delete/content | product model/variant/specification/MOQ/price tier/image/file_asset | **初版已实现**：产品结构、商业条款、clean 图片绑定与私有读取；上传依赖同企业申请附件，待 CI/E2E |
 | WB-08~09 | 合作消息收件箱/详情 | `GET /workbench/messages`、`GET /{conversation_id}` | conversation、message | API 已有 |
 | WB-10 | 发起合作请求 | `POST /workbench/messages` | conversation、participant、message | API 已有；真实接收方权限、去重和业务关联需 E2E 验证 |
 | WB-11~13 | 生产拼单 | `workbench_group_productions.py` 已注册，覆盖拼单、参与意向、订单、状态迁移、进度 | 0013 已创建四张业务表 | **初版已实现**：待 CI、PostgreSQL 端到端、并发和租户隔离验收 |
