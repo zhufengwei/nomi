@@ -71,3 +71,9 @@ a { color: inherit; text-decoration: none; }
 .message-row:hover { background: #f8fafc; }
 .message-thread { margin: 18px 0 22px; }
 .message-bubble { padding: 10px 12px; background: #f3f6f9; border: 1px solid #e7edf2; color: #34485b; white-space: pre-wrap; line-height: 1.65; }
+
+.product-image-grid { display: flex; flex-wrap: wrap; gap: 16px; }
+.product-image-item { width: 128px; }
+.detail-subsection { padding: 12px 0; border-bottom: 1px solid #edf0f3; }
+.variant-line { margin: 10px 0 0 14px; padding-left: 12px; border-left: 2px solid #e7edf2; }
+.invite-field { display: grid; gap: 8px; margin: 16px 0; }
