@@ -303,7 +303,7 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
             )
             assert equipment_updated.status_code == 200, equipment_updated.text
             assert equipment_updated.json()["equipment_name"] == "CNC lathe v2"
-            assert str(equipment_updated.json()["quantity"]) == "3"
+            assert float(equipment_updated.json()["quantity"]) == 3.0
 
             capacity_created = client.post(
                 f"/api/v1/workbench/factories/{owner_factory}/capacity",
@@ -334,7 +334,7 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
                 },
             )
             assert capacity_updated.status_code == 200, capacity_updated.text
-            assert str(capacity_updated.json()["quantity"]) == "1250"
+            assert float(capacity_updated.json()["quantity"]) == 1250.0
             assert capacity_updated.json()["capacity_type"] == "actual_output"
 
             cross_tenant_equipment = client.put(
