@@ -69,7 +69,7 @@
 | WB-17 | 产能申报 | `GET/POST /workbench/factories/{factory_id}/capacity` | factory capacity declarations | API 已有；企业自述，不自动推算 |
 | WB-18 | 客户与合作伙伴列表 | `GET/POST/DELETE /workbench/partners` | partner bookmarks、active cooperation relationships | 已有收藏与有效合作关系列表；不等于完整 CRM/联系人管理 |
 | WB-19 | 合作伙伴详情 | 当前无独立完整伙伴详情路由；可从搜索/伙伴列表读取部分信息 | enterprise、directory visibility、relationship | 部分：详情聚合、披露字段和联系人资料需核对/开发 |
-| WB-20~21 | 资料与文件 | 目前明确存在的是供应商申请附件接口 | attachment、file asset/version、scan status | 部分/缺失：通用企业文件中心 API 未见 |
+| WB-20~21 | 资料与文件 | `GET/POST /workbench/files`、detail、relations、visibility、content | file_asset/version/relation、supplier_application_attachment | 初版已实现：上传依赖同企业申请，clean 下载，private/restricted；版本替换/E2E 待完成 |
 | WB-22~24 | 组织成员、邀请、角色管理 | `GET/POST /workbench/members`、`GET /workbench/member-invitations`、accept/decline、PATCH member | enterprise_membership、user_account | **初版已实现**：仅站内邀请已注册且邮箱验证的账号；待 E2E 验收 |
 | WB-25 | 企业/工厂切换 | `GET /workbench/organizations`；工厂列表接口 | enterprise membership、factory profile | 部分：企业切换有数据基础，工厂上下文切换需确认 |
 
@@ -98,7 +98,7 @@
 | P0 | 可信扫描器未配置 | ENR-08、ADM-04、WB 文件中心 | 未 clean 一律禁止下载；unavailable 不得视为 clean |
 | P1 | 拼单 API 初版已注册，待集成验收 | WB-11~13 | 基于既有四表补齐状态/权限/并发测试及浏览器联调 |
 | P1 | 组织成员管理 API 初版已实现，待浏览器 E2E | WB-22~24 | 补齐页面、错误状态与权限联调；未来再扩展未注册邮箱邀请/邮件投递 |
-| P1 | 通用企业文件中心 API 未见 | WB-20~21 | 定义文件归属、授权、版本、扫描和下载范围 |
+| P1 | 通用文件中心初版已实现，仍缺版本替换/生产存储 | WB-20~21 | 完成独立上传入口、版本管理、归档恢复和浏览器 E2E |
 | P1 | 企业搜索详情 API 不完整 | WB-03 | 明确可见字段、详情权限、产品和工厂关联数据 |
 | P1 | 产品配置 API 初版已实现；UI 与图片 API 待开发 | WB-05~07 | 完成产品结构/商业条款编辑器；图片 API 需先统一文件资产关系 |
 | P1 | 平台运营 dashboard/供应商管理 API 缺失 | ADM-01、ADM-09~12 | 定义真实统计口径和平台管理边界 |
