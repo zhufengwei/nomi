@@ -147,7 +147,7 @@ export default function PartnersPage() {
           loading={loading}
           pagination={{ pageSize: 10 }}
           columns={[
-            { title: "合作企业", dataIndex: "legal_name", key: "legal_name", render: (value: string) => <Button type="link" onClick={() => setPartnerDetailId(relationships.find((item) => item.legal_name === value)?.enterprise_id || null)}>{value}</Button> },
+            { title: "合作企业", dataIndex: "legal_name", key: "legal_name", render: (value: string, row) => <Button type="link" onClick={() => setPartnerDetailId(row.enterprise_id)}>{value}</Button> },
             { title: "关系类型", dataIndex: "relationship_type", key: "relationship_type" },
             { title: "方向", dataIndex: "direction", key: "direction", render: (value: string) => <Tag>{value === "initiated" ? "我方发起" : "对方发起"}</Tag> },
             { title: "建立时间", dataIndex: "accepted_at", key: "accepted_at", render: (value?: string) => value ? new Date(value).toLocaleDateString() : "—" },
