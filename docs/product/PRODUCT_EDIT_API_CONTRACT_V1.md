@@ -2,7 +2,7 @@
 
 - 代码：`backend/app/api/workbench_product_configuration.py`
 - 数据表：product、product_factory_relation、product_model、product_variant、product_variant_specification、product_moq、product_price_tier
-- 状态：初版已实现；以最新 Backend CI/Schema CI 结果为准，浏览器编辑器尚未完成
+- 状态：后端初版与前端产品基本资料/型号规格/MOQ价格编辑器已实现；以最新 CI 结果为准，浏览器 E2E 待验收
 - 设计目标：创建后的产品型号、规格、MOQ、价格阶梯可完整维护；保持稳定 ID、租户隔离和并发保护。
 
 ## 1. 当前代码事实
@@ -50,7 +50,7 @@
 2. 再保存工厂、型号、variant、规格；成功后使用响应返回的 model_id/variant_id 更新本地状态。
 3. 最后保存 MOQ 与价格阶梯，并引用稳定 ID。
 4. 任一请求返回 409，提示刷新和重新合并；不得自动用旧数据重试覆盖。
-5. 图片媒体 API 已实现；当前前端支持图片上传/绑定、型号/variant 关联、主图设置、删除与受控读取；排序/标题编辑待做。
+5. 图片媒体 API 已实现；前端支持上传/绑定、型号/variant 关联、主图设置、说明/排序编辑、删除与受控读取。
 6. 未披露价格与无权限价格应分别呈现，不得把私有价格渲染到公共搜索结果。
 
 ## 5. 测试要求
@@ -69,6 +69,6 @@
 ## 6. 当前实现限制
 
 - structure 与 commercial-terms 是两个有版本保护的保存阶段，前端需按顺序调用。
-- 当前正式前端已支持产品创建、基本字段编辑、列表/详情、图片上传/绑定/主图设置/删除与受控读取；型号/规格、MOQ/价格阶梯编辑器仍待实现。
+- 当前正式前端已支持产品创建、基本字段编辑、型号/规格、MOQ/价格阶梯编辑、图片上传/绑定/主图设置/说明/排序/删除与受控读取；仍待浏览器 E2E。
 - 产品媒体 API 已实现，但上传依赖同企业 supplier_application；生产对象存储/scanner 与浏览器上传 E2E 尚未完成。
 - product_image 与 file_asset/version 通过 storage_key 和 file_asset_relation 关联，尚未引入直接 FK；历史图片数据迁移策略需单独评估。
