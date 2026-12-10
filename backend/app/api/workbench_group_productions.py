@@ -900,6 +900,8 @@ async def create_group_order(
             raise HTTPException(status_code=404, detail="Participant not found")
         if participant["status"] != "confirmed":
             raise HTTPException(status_code=409, detail="Only confirmed participation can become an order")
+        if participant["group_status"] not in {"target_reached", "confirmed"}:
+            raise HTTPException(status_code=409, detail="Group must reach its target before order creation")
         existing_order = await session.execute(
             text("SELECT 1 FROM group_production_order WHERE participant_id = :participant_id"),
             {"participant_id": participant_id},
@@ -917,6 +919,10 @@ async def create_group_order(
                 participant["expected_delivery_date"].isoformat()
                 if participant["expected_delivery_date"] else None
             ),
+            "target_quantity": str(participant["target_quantity"]),
+            "minimum_quantity": str(participant["minimum_quantity"]),
+            "quantity_unit": participant["quantity_unit"],
+            "visibility_scope": participant["visibility_scope"],
             "buyer_enterprise_id": str(participant["buyer_enterprise_id"]),
             "quantity": str(payload.order_quantity),
             "quantity_unit": participant["quantity_unit"],
@@ -1023,6 +1029,39 @@ async def complete_group_production(
     return await _transition_group_status(
         group_id, enterprise_id, account, session, "in_production", "completed"
     )
+
+
+
+
+@router.get("/{group_id}/orders")
+async def list_group_orders(
+    group_id: UUID,
+    enterprise_id: UUID,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    await _membership_role(session, account["id"], enterprise_id)
+    await _get_visible_group(session, group_id, enterprise_id)
+    result = await session.execute(
+        text(
+            """
+            SELECT o.id::text AS order_id, o.participant_id::text AS participant_id,
+                   o.buyer_enterprise_id::text AS buyer_enterprise_id,
+                   o.order_quantity, o.quantity_unit, o.order_status,
+                   o.terms_snapshot, o.created_at, o.updated_at
+            FROM group_production_order o
+            JOIN group_production gp ON gp.id = o.group_production_id
+            WHERE o.group_production_id = :group_id
+              AND (
+                    gp.enterprise_id = :enterprise_id
+                    OR o.buyer_enterprise_id = :enterprise_id
+              )
+            ORDER BY o.created_at DESC
+            """
+        ),
+        {"group_id": group_id, "enterprise_id": enterprise_id},
+    )
+    return {"items": [dict(row) for row in result.mappings().all()]}
 
 
 @router.post("/{group_id}/progress", status_code=status.HTTP_201_CREATED)
