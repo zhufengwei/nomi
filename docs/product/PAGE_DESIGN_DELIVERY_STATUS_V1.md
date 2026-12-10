@@ -14,7 +14,7 @@
 | SITE_MAP_AND_FLOWS_V1.md | 角色入口、导航、业务流程 | 已建立 |
 | UI_DESIGN_SYSTEM_V1.md | 视觉与组件规范 | 已建立 |
 | CORE_PAGE_SPECS_BATCH1_V1.md | 入库门户、工作台主要页面、审核页面 | 已建立，字段级核对仍需继续 |
-| CORE_PAGE_SPECS_BATCH2_V1.md | 拼单、组织成员、文件中心、平台运营、官网页面 | 已建立 |
+| CORE_PAGE_SPECS_BATCH2_V1.md | 拼单、组织成员、文件中心、平台运营、官网页面 | 已建立 |\n| CORE_PAGE_SPECS_BATCH3_V1.md | 客户与合作伙伴、企业/工厂上下文切换 | 已建立 |
 | FORM_FIELD_CATALOG_V1.md | 关键表单字段、校验、来源、披露边界 | 已建立；需逐项与 API schema/数据库核对 |
 | PAGE_STATE_CATALOG_V1.md | 全局状态、表单状态、业务异常状态、验收用例 | 已建立 |
 
