@@ -303,16 +303,19 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
 
             # Directory opt-out must revoke public name/location fields, but retain
             # the owner's private bookmark note and allow editing that existing note.
-            hidden_profile = client.put(
-                "/api/v1/workbench/directory-profile",
-                headers=headers,
-                json={
-                    "enterprise_id": str(listed_enterprise),
-                    "visibility_scope": "private",
-                    "searchable_fields": [],
-                },
-            )
-            assert hidden_profile.status_code == 200, hidden_profile.text
+            # Simulate the target enterprise's own administrator withdrawing
+            # directory visibility; the current enterprise must not be able to do this.
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        """
+                        UPDATE enterprise_directory_profile
+                        SET visibility_scope='private', searchable_fields='[]'::jsonb
+                        WHERE enterprise_id=:enterprise_id
+                        """
+                    ),
+                    {"enterprise_id": listed_enterprise},
+                )
 
             partners = client.get(
                 "/api/v1/workbench/partners",
