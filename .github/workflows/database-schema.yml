@@ -4,6 +4,7 @@ on:
   push:
     branches: ["**"]
     paths:
+      - "backend/alembic/versions/**"
       - "backend/alembic/sql/**"
       - "docker-compose.yml"
       - "docker-compose.schema-test.yml"
@@ -11,6 +12,7 @@ on:
   pull_request:
     branches: ["**"]
     paths:
+      - "backend/alembic/versions/**"
       - "backend/alembic/sql/**"
       - "docker-compose.yml"
       - "docker-compose.schema-test.yml"

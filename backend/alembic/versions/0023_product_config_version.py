@@ -1,15 +1,15 @@
 """Add a monotonic configuration version for product optimistic locking.
 
-Revision ID: 0022_product_config_version
-Revises: 0021_product_image_asset
+Revision ID: 0023_product_config_version
+Revises: 0022_group_order_integrity
 """
 
 import sqlalchemy as sa
 
 from alembic import op
 
-revision = "0022_product_config_version"
-down_revision = "0021_product_image_asset"
+revision = "0023_product_config_version"
+down_revision = "0022_group_order_integrity"
 branch_labels = None
 depends_on = None
 
