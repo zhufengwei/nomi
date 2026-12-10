@@ -107,6 +107,56 @@ async def _product_row(
     return dict(row)
 
 
+
+
+async def _get_clean_image_asset(
+    session: AsyncSession,
+    enterprise_id: UUID,
+    file_asset_id: UUID,
+    file_asset_version_id: UUID,
+    *,
+    for_update: bool = False,
+) -> dict[str, Any]:
+    lock = "FOR UPDATE OF a, fa" if for_update else ""
+    result = await session.execute(
+        text(
+            f"""
+            SELECT fa.id, fav.id AS version_id, fav.storage_key,
+                   fa.original_name, fa.mime_type, fav.byte_size, fav.sha256,
+                   a.detected_mime_type
+            FROM supplier_application_attachment a
+            JOIN supplier_application sa ON sa.id = a.application_id
+            JOIN file_asset fa ON fa.id = a.file_asset_id
+            JOIN file_asset_version fav
+              ON fav.id = a.file_asset_version_id AND fav.file_asset_id = fa.id
+            WHERE sa.enterprise_id = :enterprise_id
+              AND a.file_asset_id = :file_asset_id
+              AND a.file_asset_version_id = :version_id
+              AND a.deleted_at IS NULL
+              AND a.attachment_status = 'available'
+              AND a.scan_status = 'clean'
+              AND a.detected_mime_type IN ('image/jpeg', 'image/png')
+              AND fa.ownership_scope = 'enterprise_owned'
+              AND fa.archived_at IS NULL
+            LIMIT 1
+            {lock}
+            """
+        ),
+        {
+            "enterprise_id": enterprise_id,
+            "file_asset_id": file_asset_id,
+            "version_id": file_asset_version_id,
+        },
+    )
+    asset = result.mappings().one_or_none()
+    if asset is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Only an image asset from this enterprise with a clean scan can be attached",
+        )
+    return dict(asset)
+
+
 async def _assert_model_variant(
     session: AsyncSession,
     product_id: UUID,
@@ -200,47 +250,25 @@ async def bind_product_image(
     await _assert_model_variant(
         session, product_id, payload.model_id, payload.variant_id
     )
-    asset_result = await session.execute(
-        text(
-            """
-            SELECT fa.id, fav.id AS version_id, fav.storage_key,
-                   fa.original_name, fa.mime_type, fav.byte_size, fav.sha256,
-                   a.detected_mime_type, a.attachment_status, a.scan_status
-            FROM supplier_application_attachment a
-            JOIN supplier_application sa ON sa.id = a.application_id
-            JOIN file_asset fa ON fa.id = a.file_asset_id
-            JOIN file_asset_version fav
-              ON fav.id = a.file_asset_version_id AND fav.file_asset_id = fa.id
-            WHERE sa.enterprise_id = :enterprise_id
-              AND a.file_asset_id = :file_asset_id
-              AND a.file_asset_version_id = :version_id
-              AND a.deleted_at IS NULL
-              AND a.attachment_status = 'available'
-              AND a.scan_status = 'clean'
-              AND a.detected_mime_type IN ('image/jpeg', 'image/png')
-              AND fa.ownership_scope = 'enterprise_owned'
-              AND fa.archived_at IS NULL
-            LIMIT 1
-            """
-        ),
-        {
-            "enterprise_id": payload.enterprise_id,
-            "file_asset_id": payload.file_asset_id,
-            "version_id": payload.file_asset_version_id,
-        },
+    await _get_clean_image_asset(
+        session,
+        payload.enterprise_id,
+        payload.file_asset_id,
+        payload.file_asset_version_id,
     )
-    asset = asset_result.mappings().one_or_none()
-    if asset is None:
-        raise HTTPException(
-            status_code=409,
-            detail="Only an image asset from this enterprise with a clean scan can be attached",
-        )
     await session.commit()
     async with session.begin():
         await _require_writer(session, account["id"], payload.enterprise_id)
         await _product_row(session, product_id, payload.enterprise_id)
         await _assert_model_variant(
             session, product_id, payload.model_id, payload.variant_id
+        )
+        asset = await _get_clean_image_asset(
+            session,
+            payload.enterprise_id,
+            payload.file_asset_id,
+            payload.file_asset_version_id,
+            for_update=True,
         )
         duplicate = await session.execute(
             text("SELECT 1 FROM product_image WHERE storage_key = :storage_key"),
@@ -332,6 +360,8 @@ async def list_product_images(
             JOIN file_asset_version fav ON fav.storage_key = pi.storage_key
             JOIN file_asset fa ON fa.id = fav.file_asset_id
             WHERE pi.product_id = :product_id
+              AND fa.ownership_scope = 'enterprise_owned'
+              AND fa.archived_at IS NULL
               AND EXISTS (
                   SELECT 1
                   FROM supplier_application_attachment a
@@ -368,6 +398,7 @@ async def update_product_image(
     await session.commit()
     async with session.begin():
         await _require_writer(session, account["id"], enterprise_id)
+        await _product_row(session, product_id, enterprise_id)
         if values.get("is_primary") is True:
             await session.execute(
                 text("UPDATE product_image SET is_primary = FALSE WHERE product_id = :product_id"),
