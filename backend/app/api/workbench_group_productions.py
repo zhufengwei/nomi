@@ -1,3 +1,4 @@
+import json
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Annotated, Any, Literal
@@ -17,18 +18,6 @@ router = APIRouter(
 )
 
 WRITER_ROLES = {"owner", "admin", "editor"}
-GROUP_PUBLIC_STATES = {"open", "target_reached", "confirmed", "in_production", "completed"}
-PROGRESS_CODES = {
-    "planning",
-    "material_preparation",
-    "production",
-    "quality_check",
-    "ready_to_ship",
-    "shipped",
-    "completed",
-}
-
-
 class GroupProductionCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -915,7 +904,7 @@ async def create_group_order(
                 "buyer_enterprise_id": participant["buyer_enterprise_id"],
                 "order_quantity": payload.order_quantity,
                 "quantity_unit": participant["quantity_unit"],
-                "terms_snapshot": __import__("json").dumps(snapshot),
+                "terms_snapshot": json.dumps(snapshot),
             },
         )
         return dict(result.mappings().one())
