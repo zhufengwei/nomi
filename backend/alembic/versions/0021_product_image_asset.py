@@ -10,8 +10,11 @@ leaving the media path outside the unified asset and scan lifecycle.
 
 This migration persists enterprise_id, file_asset_id and file_asset_version_id,
 adds identity foreign keys, and validates at write time that the version belongs
-to a clean, available attachment of the product's enterprise. Legacy rows are
-backfilled by storage_key; unmatched or inconsistent rows block the migration.
+to a clean, available attachment of the product's enterprise. storage_key must
+equal the referenced version's storage_key; original_filename, mime_type,
+size_bytes and checksum_sha256 remain display snapshots taken at bind time,
+while the ids and version storage_key are the canonical identity. Legacy rows
+are backfilled by storage_key; unmatched or inconsistent rows block the migration.
 
 Public product-media rendering is NOT introduced here. Product images remain
 enterprise-authenticated private content until a separate derivative/public
@@ -135,6 +138,25 @@ def upgrade() -> None:
             "Run backend/scripts/audit_product_image_assets.sql and reconcile explicitly."
         )
 
+    storage_key_mismatches = bind.execute(
+        sa.text(
+            """
+            SELECT count(*)
+            FROM product_image AS image
+            JOIN file_asset_version AS version
+              ON version.id = image.file_asset_version_id
+            WHERE version.storage_key <> image.storage_key
+            """
+        )
+    ).scalar_one()
+    if storage_key_mismatches:
+        raise RuntimeError(
+            "Cannot bind product images to file assets: "
+            f"{storage_key_mismatches} image(s) store a storage_key different from the "
+            "referenced version. Run backend/scripts/audit_product_image_assets.sql and "
+            "reconcile explicitly; the migration does not overwrite identity fields."
+        )
+
     op.alter_column("product_image", "enterprise_id", nullable=False)
     op.alter_column("product_image", "file_asset_id", nullable=False)
     op.alter_column("product_image", "file_asset_version_id", nullable=False)
@@ -180,6 +202,7 @@ def upgrade() -> None:
                     JOIN file_asset_version AS version
                       ON version.id = NEW.file_asset_version_id
                      AND version.file_asset_id = asset.id
+                     AND version.storage_key = NEW.storage_key
                     JOIN supplier_application_attachment AS attachment
                       ON attachment.file_asset_id = asset.id
                      AND attachment.file_asset_version_id = version.id

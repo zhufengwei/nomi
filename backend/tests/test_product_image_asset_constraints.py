@@ -229,6 +229,19 @@ def test_product_image_requires_clean_enterprise_attachment() -> None:
                 storage_key=storage_a,
             )
 
+            # A row whose ids are valid but whose storage_key does not match the
+            # referenced version must be rejected: storage_key is identity, not
+            # free display text.
+            with pytest.raises(ProgrammingError), connection.begin_nested():
+                _insert_image(
+                    connection,
+                    product_id=product_a,
+                    enterprise_id=enterprise_a,
+                    asset_id=asset_a,
+                    version_id=version_a,
+                    storage_key=f"tampered-storage-{suffix}",
+                )
+
             # The same file asset cannot be bound twice, even through a different
             # clean version and storage key. This is a database invariant, not
             # only the API duplicate SELECT.

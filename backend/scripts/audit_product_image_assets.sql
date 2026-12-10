@@ -50,6 +50,22 @@ WHERE NOT EXISTS (
       AND attachment.deleted_at IS NULL
 );
 
+SELECT 'product_image_storage_key_mismatch' AS finding, count(*) AS row_count
+FROM product_image AS image
+JOIN file_asset_version AS version
+  ON version.id = image.file_asset_version_id
+WHERE version.storage_key <> image.storage_key;
+
+SELECT image.id AS product_image_id,
+       image.file_asset_version_id,
+       image.storage_key AS product_image_storage_key,
+       version.storage_key AS version_storage_key
+FROM product_image AS image
+JOIN file_asset_version AS version
+  ON version.id = image.file_asset_version_id
+WHERE version.storage_key <> image.storage_key
+ORDER BY image.id;
+
 SELECT 'product_image_file_asset_duplicate' AS finding, count(*) AS row_count
 FROM (
     SELECT file_asset_id
