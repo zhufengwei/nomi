@@ -344,6 +344,21 @@ def test_clean_application_asset_can_be_bound_and_served_as_product_image(monkey
             assert viewer_file_list.status_code == 200
             assert all(item["file_asset_id"] != str(asset_id) for item in viewer_file_list.json()["items"])
 
+            viewer_images = client.get(
+                f"/api/v1/workbench/products/{product_id}/images",
+                params={"enterprise_id": str(enterprise_id)},
+                headers=viewer_headers,
+            )
+            assert viewer_images.status_code == 200
+            assert viewer_images.json()["items"] == []
+
+            viewer_image_content = client.get(
+                f"/api/v1/workbench/products/{product_id}/images/{image_id}/content",
+                params={"enterprise_id": str(enterprise_id)},
+                headers=viewer_headers,
+            )
+            assert viewer_image_content.status_code == 403
+
             file_content = client.get(
                 f"/api/v1/workbench/files/{asset_id}/content",
                 params={"enterprise_id": str(enterprise_id)},
