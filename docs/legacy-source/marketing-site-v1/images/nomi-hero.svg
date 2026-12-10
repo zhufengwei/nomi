@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 610" role="img" aria-labelledby="t d">
+<title id="t">NOMI factory inspection</title><desc id="d">A factory inspector reviewing a checklist inside a modern industrial production facility, illustrated in NOMI's ivory, sage, navy and muted gold palette.</desc>
+<defs>
+ <linearGradient id="bg" x2="0" y2="1"><stop stop-color="#f4f4ed"/><stop offset="1" stop-color="#e5ebe3"/></linearGradient>
+ <linearGradient id="steel" x2="0" y2="1"><stop stop-color="#dce4dc"/><stop offset="1" stop-color="#aabbb0"/></linearGradient>
+ <linearGradient id="pipe" x2="0" y2="1"><stop stop-color="#718b80"/><stop offset="1" stop-color="#405f58"/></linearGradient>
+ <linearGradient id="uniform" x2="1" y2="1"><stop stop-color="#344e5c"/><stop offset="1" stop-color="#1e3542"/></linearGradient>
+ <pattern id="windows" width="72" height="58" patternUnits="userSpaceOnUse"><path d="M0 0H72V58H0Z" fill="none" stroke="#f8f8f1" stroke-width="5"/></pattern>
+</defs>
+<rect width="1600" height="610" fill="url(#bg)"/>
+<path d="M0 0H1600V610H0Z" fill="#fff" opacity=".13"/>
+<!-- high factory roof and distant glazing -->
+<path d="M0 48H1600M0 100H1600M0 154H1600M0 210H1600" stroke="#c5d0c7" stroke-width="14" opacity=".62"/>
+<path d="M90 0V610M330 0V610M590 0V610M850 0V610M1110 0V610M1370 0V610" stroke="#c5d0c7" stroke-width="13" opacity=".48"/>
+<path d="M0 218H1600V526H0Z" fill="#dbe4dc" opacity=".45"/>
+<path d="M0 218H1600V526H0Z" fill="url(#windows)" opacity=".56"/>
+<!-- rear pipework -->
+<g fill="none" stroke-linecap="round" stroke-linejoin="round">
+ <path d="M0 285H205Q235 285 235 255V130Q235 105 260 105H420Q450 105 450 135V210H620" stroke="#9eafa5" stroke-width="30"/>
+ <path d="M0 285H205Q235 285 235 255V130Q235 105 260 105H420Q450 105 450 135V210H620" stroke="#dfe6df" stroke-width="12"/>
+ <path d="M660 0V130Q660 162 692 162H820V235Q820 260 845 260H1020" stroke="#7d968b" stroke-width="28"/>
+ <path d="M660 0V130Q660 162 692 162H820V235Q820 260 845 260H1020" stroke="#d8e0d8" stroke-width="10"/>
+ <path d="M1120 0V105Q1120 140 1155 140H1330Q1360 140 1360 175V282H1600" stroke="#a6b7ac" stroke-width="32"/>
+ <path d="M1120 0V105Q1120 140 1155 140H1330Q1360 140 1360 175V282H1600" stroke="#e8ece5" stroke-width="12"/>
+ <path d="M0 420H190Q225 420 225 385V345H395Q430 345 430 380V475H660" stroke="#718b80" stroke-width="22"/>
+ <path d="M0 420H190Q225 420 225 385V345H395Q430 345 430 380V475H660" stroke="#d4ded5" stroke-width="8"/>
+ <path d="M1020 610V460Q1020 425 1055 425H1210Q1240 425 1240 395V350H1600" stroke="#718b80" stroke-width="24"/>
+ <path d="M1020 610V460Q1020 425 1055 425H1210Q1240 425 1240 395V350H1600" stroke="#d4ded5" stroke-width="9"/>
+</g>
+<!-- pressure vessels -->
+<g stroke="#718a7f" stroke-width="5">
+ <rect x="118" y="94" width="154" height="378" rx="20" fill="url(#steel)"/>
+ <ellipse cx="195" cy="100" rx="77" ry="19" fill="#e8ede6"/>
+ <ellipse cx="195" cy="470" rx="77" ry="17" fill="#9eafa4"/>
+ <rect x="135" y="180" width="120" height="44" rx="6" fill="#879f93"/>
+ <circle cx="195" cy="248" r="26" fill="#edf0e8"/><path d="M195 248l11-15" stroke="#b58e59" stroke-width="5"/>
+ <rect x="1330" y="165" width="168" height="305" rx="20" fill="url(#steel)"/>
+ <ellipse cx="1414" cy="170" rx="84" ry="19" fill="#edf0e8"/>
+ <ellipse cx="1414" cy="470" rx="84" ry="17" fill="#a2b4a8"/>
+ <rect x="1350" y="260" width="128" height="48" rx="5" fill="#849d91"/>
+ <circle cx="1414" cy="352" r="25" fill="#edf0e8"/><path d="M1414 352l12-12" stroke="#b58e59" stroke-width="5"/>
+ <rect x="970" y="90" width="118" height="300" rx="17" fill="#cbd7ce"/>
+ <ellipse cx="1029" cy="95" rx="59" ry="15" fill="#eef0e9"/>
+ <ellipse cx="1029" cy="390" rx="59" ry="14" fill="#9eafa5"/>
+</g>
+<!-- ladders and platforms -->
+<g fill="none" stroke="#536e64" stroke-width="7">
+ <path d="M100 105V490M286 105V490M100 132H286M100 166H286M100 200H286M100 234H286M100 268H286M100 302H286M100 336H286M100 370H286M100 404H286"/>
+ <path d="M70 112H310M70 128H310M930 150H1125M930 165H1125M955 150V185M1100 150V185"/>
+ <path d="M1290 240H1535M1290 255H1535M1310 240V280M1515 240V280"/>
+</g>
+<!-- valve wheels -->
+<g fill="none" stroke="#536e64" stroke-width="6">
+ <circle cx="340" cy="286" r="23"/><path d="M340 258V314M312 286H368M320 266L360 306M360 266L320 306"/>
+ <circle cx="1210" cy="352" r="21"/><path d="M1210 326V378M1184 352H1236M1192 334L1228 370M1228 334L1192 370"/>
+</g>
+<!-- yellow safety rails, muted champagne -->
+<g fill="none" stroke="#c2a16e" stroke-width="10" stroke-linecap="round">
+ <path d="M850 300H1165M850 300V355M1165 300V355M850 326H1165"/>
+ <path d="M1250 465H1580M1250 465V515M1580 465V515M1250 490H1580"/>
+</g>
+<!-- inspector foreground -->
+<g transform="translate(470 72)">
+ <!-- legs -->
+ <path d="M130 400H212L202 520H145Z" fill="#243d49"/>
+ <path d="M214 400H286L315 520H245Z" fill="#263f4b"/>
+ <path d="M142 514h68v20h-78q-12-8 10-20M255 514h66q12 12-2 20h-65Z" fill="#253640"/>
+ <!-- torso -->
+ <path d="M112 208Q150 182 193 185Q244 181 288 214L320 410H80Z" fill="url(#uniform)"/>
+ <path d="M130 210L162 410M268 210L239 410" stroke="#d6dcd0" stroke-width="17"/>
+ <path d="M145 210L170 246L197 210" fill="none" stroke="#9eb2a7" stroke-width="8"/>
+ <path d="M201 210L228 246L257 210" fill="none" stroke="#9eb2a7" stroke-width="8"/>
+ <path d="M83 348H316" stroke="#c4a16c" stroke-width="9"/>
+ <!-- neck and face -->
+ <path d="M169 150H228V206H169Z" fill="#b98063"/>
+ <path d="M140 93Q155 54 200 55Q249 58 258 103L249 157Q225 191 192 183Q153 174 140 139Z" fill="#d69a77"/>
+ <path d="M145 124Q158 145 192 145Q225 145 253 121L249 157Q225 190 192 183Q153 174 145 145Z" fill="#c48669" opacity=".45"/>
+ <path d="M154 113h26M215 113h24" stroke="#344e5c" stroke-width="5" stroke-linecap="round"/>
+ <!-- hard hat -->
+ <path d="M130 99Q136 34 198 30Q259 33 268 99L250 111H145Z" fill="#f1f0e7" stroke="#879c91" stroke-width="5"/>
+ <path d="M125 99H272" stroke="#c1a06d" stroke-width="10" stroke-linecap="round"/>
+ <path d="M188 34V18H213V35" fill="none" stroke="#879c91" stroke-width="6"/>
+ <!-- arms -->
+ <path d="M104 226Q75 238 60 282L112 331L145 304L128 265" fill="#314d5b"/>
+ <path d="M285 225Q324 245 334 286L286 326L258 302L270 266" fill="#314d5b"/>
+ <path d="M60 282L116 315M334 286L286 316" stroke="#d69a77" stroke-width="23" stroke-linecap="round"/>
+ <!-- clipboard -->
+ <g transform="translate(250 264) rotate(8)">
+  <rect x="0" y="0" width="112" height="150" rx="8" fill="#f4f2e9" stroke="#8da296" stroke-width="5"/>
+  <rect x="38" y="-9" width="38" height="18" rx="4" fill="#8da296"/>
+  <path d="M19 42H91M19 64H91M19 86H91M19 108H74" stroke="#9dafa5" stroke-width="7" stroke-linecap="round"/>
+  <path d="M18 63l9 9 17-21" fill="none" stroke="#b99561" stroke-width="6"/>
+ </g>
+</g>
+<!-- foreground floor -->
+<path d="M0 548H1600" stroke="#aebdb2" stroke-width="7"/>
+<path d="M0 580H1600" stroke="#d2dbd2" stroke-width="3"/>
+<path d="M0 610H1600V548H0Z" fill="#d8e1d8" opacity=".5"/>
+<g fill="#b99a68"><circle cx="395" cy="554" r="5"/><circle cx="1240" cy="554" r="5"/></g>
+</svg>
