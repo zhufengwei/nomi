@@ -239,7 +239,8 @@ Add a dedicated, version-scoped canonical scan record:
 - `availability_status`: `unavailable` | `available` | `quarantined`.
 - CHECK enforces the mapping: `clean → available`, `infected → quarantined`, all other scan states → `unavailable`.
 - Stores `provider_code`, `policy_code`, `verdict_at`, `verified_at`, `last_scan_job_id`, `updated_at`.
-- Only an authenticated callback holding the live job lease for the exact version/object/checksum may transition a row to `clean`/`available` or `infected`/`quarantined`.
+- `file_asset_version.sha256` is the **single canonical content identity**. `supplier_application_attachment.sha256` and `supplier_attachment_scan_job.object_sha256` are projections of that value, not independent identities. Upload completion computes the SHA-256 server-side for every new version and stores it there; a client-supplied digest is only an expected-value check. A version whose `sha256` is NULL is legacy and cannot be marked clean/available.
+- Only an authenticated callback holding the live job lease for the exact version/object/checksum may transition a row to `clean`/`available` or `infected`/`quarantined`. The callback must prove `job.object_sha256 = attachment.sha256 = file_asset_version.sha256 = callback.object_sha256`; matching only job and attachment is insufficient because both could disagree with the immutable version record.
 - `supplier_application_attachment.status/scan_status` becomes a **legacy business projection**. When the callback's job still has an `attachment_id`, the canonical state and the attachment projection are updated in the same transaction. If a durable outbox is needed for cross-service updates, it is added explicitly; the canonical row is the source of truth.
 - Reader queries no longer require a `supplier_application_attachment` row. They join `file_asset_version_scan_state` and require `scan_status='clean' AND availability_status='available'`; attachment joins remain only where a business purpose or legacy response needs attachment metadata.
 - Clean scan never grants sharing: visibility, owner identity and cooperation/factory relations remain separate authorization inputs.
@@ -249,8 +250,9 @@ Add a dedicated, version-scoped canonical scan record:
 - `supplier_attachment_scan_job.file_asset_version_id` already exists and is NOT NULL. Add a single-column FK to `file_asset_version(id)` so a job can exist without an attachment (the current composite FK is skipped when `attachment_id` is NULL because of MATCH SIMPLE).
 - Make `attachment_id` nullable. Check: `attachment_id IS NULL OR file_asset_version_id = (the attachment's version)`; the existing composite FK continues to enforce the pair when both are present.
 - Add a partial unique index on `(file_asset_version_id, attempt_number) WHERE attachment_id IS NULL` so session jobs cannot be duplicated by retries. The existing unique key remains for attachment-bound jobs.
-- `enqueue_scan_job()` accepts a version subject; attachment-bound callers pass both. A version with an active (queued/submitted) job is not enqueued again; a terminal clean/infected state is not re-enqueued without an explicit policy decision.
-- `ScannerCallback` no longer requires `attachment_id`. It must validate job ID, provider, version ID, storage object, checksum, event ID, body hash and live lease. Attachment projection update happens only when the job carries an attachment.
+- `enqueue_scan_job()` accepts a version subject; attachment-bound callers pass both. The expected digest is read from `file_asset_version.sha256` in the same transaction, never from the caller or attachment row alone. A version with NULL `sha256`, or one whose attachment/job digest disagrees with it, is not enqueued. A version with an active (queued/submitted) job is not enqueued again; a terminal clean/infected state is not re-enqueued without an explicit policy decision.
+- `ScannerCallback` no longer requires `attachment_id`. It must JOIN `file_asset_version` and validate job ID, provider, version ID, storage object, event ID, body hash and live lease, plus all four digest values: `job.object_sha256 = attachment.sha256 = file_asset_version.sha256 = callback.object_sha256`. When the job has no attachment, the attachment leg is omitted but the other three must still match. Attachment projection update happens only when the job carries an attachment.
+- DB-level guard: triggers on `supplier_application_attachment` and `supplier_attachment_scan_job` reject a non-NULL version link whose digest differs from `file_asset_version.sha256` (or whose version digest is NULL). The controlled enqueue/callback entry points must still perform the same checks; the trigger is an invariant, not the only validation.
 
 ### 9.4 Relation identity uniqueness
 
@@ -289,7 +291,7 @@ Every file-center, product-media, scanner and legacy-attachment caller must be a
 | `GET /workbench/products/{id}/images` and product detail images | product enterprise | canonical state per bound version | none required |
 | `GET /workbench/products/{id}/images/{image_id}/content` | product enterprise + visibility | canonical state per bound version | none required |
 | scan enqueue | n/a | version subject; attachment optional | session jobs have no attachment |
-| scan callback | n/a | job/version/object/checksum/lease; writes canonical state and optional projection | optional |
+| scan callback | n/a | job/version/object/lease plus `job = attachment = version = callback` digest equality; writes canonical state and optional projection | optional |
 | supplier application attachment list/detail | application enterprise (legacy behavior) | legacy attachment projection for compatibility screens | required by design |
 
 Owner mutation (visibility, relations, unbind) must never require a clean version unless the operation exposes content; binding and download always do.
@@ -303,12 +305,15 @@ Phase 0 — read-only prechecks (attach counts to Issue #7 before any DDL):
 3. Attachments for the same version with conflicting `scan_status` / `attachment_status`.
 4. Assets with no `file_asset_version` at all (cannot have a canonical scan state).
 5. Product images (when PR #2 is present) whose asset/enterprise disagrees with the resolved owner.
+6. Attachments with `file_asset_version_id` set whose `sha256` differs from `file_asset_version.sha256`, including versions whose `sha256` is NULL. Output attachment_id, version_id and both hashes; fail closed.
+7. Scan jobs whose `object_sha256` differs from the referenced version's `sha256`, including NULL version hashes. Output job_id, version_id and both hashes; fail closed.
+8. Legacy versions referenced by any attachment/job but carrying NULL `sha256`: these cannot participate in the canonical scan lifecycle until a verified digest is recorded through a reviewed repair.
 
 Phase 1 — owner column, nullable, no constraint change; deterministic backfill per §9.1; repeat until counts are zero. Then add the owner-required CHECK and the immutability trigger.
 
-Phase 2 — create `file_asset_version_scan_state`; backfill one row per version from its attachments. A version with no attachment gets `not_scanned/unavailable` (or `pending` if a live job exists). Conflicting attachments block. Then switch readers to canonical state; keep attachment projection writes.
+Phase 2 — create `file_asset_version_scan_state`; first reconcile prechecks 6–8, then backfill one row per version from its attachments. A version with no attachment gets `not_scanned/unavailable` (or `pending` if a live job exists). Conflicting attachments or checksum mismatches block. Then switch readers to canonical state; keep attachment projection writes.
 
-Phase 3 — scan job: add version FK, make `attachment_id` nullable, add the partial unique index, deploy dual-compatible enqueue/callback, then enable session jobs.
+Phase 3 — scan job: add version FK, make `attachment_id` nullable, add the partial unique index, add the digest-equality triggers on attachment/job, deploy dual-compatible enqueue/callback, then enable session jobs. The enqueue transaction reads the digest from `file_asset_version.sha256`; the callback joins the version and requires all four digests to match before any clean/available transition.
 
 Phase 4 — relation partial unique indexes after dedupe.
 
@@ -326,6 +331,11 @@ SQL-level:
 - ordinary runtime role has no direct INSERT on `file_asset` / `file_asset_version`; the SECURITY DEFINER completion function rejects a missing/expired/foreign session token;
 - the NOLOGIN `nomi_maintenance` role can perform the reviewed owner repair, and the positive path succeeds;
 - canonical scan state mapping CHECK; clean/infected/unavailable transitions; one row per version;
+- attachment insert/update with a version link whose `sha256` differs from `file_asset_version.sha256` is rejected; NULL version digest is rejected;
+- scan job insert/update whose `object_sha256` differs from the version digest is rejected; NULL version digest is rejected;
+- callback with `job.object_sha256 = attachment.sha256` but both different from `file_asset_version.sha256` cannot set clean/available;
+- callback with callback digest different from the version digest cannot set clean/available; the fully matching positive path succeeds;
+- session job enqueue reads the expected digest from `file_asset_version.sha256`; a caller-supplied conflicting digest is rejected;
 - session job with NULL attachment accepted; duplicate `(version, attempt)` rejected; composite attachment job still enforced;
 - direct duplicate `file_asset_relation` insert rejected by each partial unique index;
 - migration/backfill: zero/multi-owner fixtures block; conflicting scan fixtures block; deterministic rerun is idempotent.
