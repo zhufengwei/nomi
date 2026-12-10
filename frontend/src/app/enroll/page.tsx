@@ -384,6 +384,20 @@ export default function EnrollmentPage() {
         return;
       }
     }
+    setStepDraftCache((current) => ({
+      ...current,
+      [activeStep]: {
+        values: draftValues,
+        structured: Object.fromEntries(
+          Object.entries(structuredDrafts).filter(([key]) =>
+            (activeStep === "products" && key === "products")
+            || (activeStep === "equipment_capacity" && ["equipment", "capacity_records"].includes(key))
+            || (activeStep === "quality_qualification" && key === "qualifications")
+            || (activeStep === "site_media" && key === "site_photos"),
+          ),
+        ),
+      },
+    }));
     setSaving(true);
     try {
       await apiFetch(`supplier-applications/${selectedId}/steps/${activeStep}`, {
