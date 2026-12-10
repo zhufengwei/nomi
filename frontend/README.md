@@ -23,18 +23,32 @@ npm run dev
 - NOMI_OIDC_AUTHORIZATION_ENDPOINT：OIDC 授权端点。
 - NOMI_OIDC_TOKEN_ENDPOINT：OIDC Token 端点。
 - NOMI_OIDC_CLIENT_ID：OIDC 公共客户端 ID。
-- NOMI_OIDC_ISSUER：预期 ID Token issuer，用于 BFF 附加校验。
+- NOMI_OIDC_ISSUER：预期 ID Token issuer；BFF 检查 issuer/audience/nonce/expiry，后端负责验签和完整 claims 校验。
 - NOMI_OIDC_REDIRECT_URI：必须与身份提供商登记的回调地址完全一致。
 - NOMI_OIDC_SCOPE：默认 openid profile email。
 
-## 已实现
+## 已实现的前端页面与流程
 
-- OIDC Authorization Code + PKCE 登录跳转、回调、nonce/state 校验。
-- HttpOnly ID Token cookie；浏览器不接触 token，也不将 token 写入 localStorage/sessionStorage。
+- OIDC Authorization Code + PKCE 登录跳转、回调、state/nonce 校验。
+- HttpOnly ID Token cookie；浏览器不接触 token，不将 token 写入 localStorage/sessionStorage。
 - Next.js BFF 将授权请求转发至 FastAPI；后端继续验证 ID Token 签名、issuer、audience 与有效期。
-- 企业工作台框架、企业上下文切换、退出登录。
-- 工作台概览、产品目录、生产拼单、组织成员、企业文件列表（当前为查询与展示页）。
+- 企业工作台框架、企业上下文切换、退出登录；没有企业的账号可在站内查看并接受/拒绝成员邀请。
+- 工作台概览。
+- 产品目录列表与详情抽屉：实际生产工厂、型号/规格、MOQ、价格披露、产品图片受控读取。
+- 工厂列表与详情抽屉：生产地点、设备登记、企业申报产能记录。
+- 合作消息：收件箱/已发送、详情、已读、回复、接受/拒绝请求。
+- 生产拼单：创建草稿、发布、参与意向、确认/拒绝/撤回、独立订单创建/买方确认/取消/完成、生产进度记录。
+- 组织成员：成员列表、邀请已注册且邮箱验证的 NOMI 账号、撤销待处理邀请、站内接受/拒绝邀请。
+- 企业文件列表：查看文件资产、版本与扫描状态。
 
-## 尚未开放
+## 尚未开放或仍待验收
 
-产品创建/编辑表单、图片上传交互、拼单发起与参与操作、成员邀请/角色变更、文件上传与关联管理仍需逐页完成浏览器端交互和 E2E 验收。OIDC 未配置时登录入口会明确提示配置阻塞，不提供假登录或模拟业务数据。
+- 产品创建/编辑表单、型号/规格/MOQ/价格阶梯编辑器、图片上传管理器。
+- 工厂新建、设备新增、产能新增和修改页面。
+- 企业搜索、伙伴详情/收藏管理的完整交互。
+- 文件上传、版本替换、文件关联与披露范围管理的完整前端交互。
+- 平台运营与审核工作台页面。
+- 真实浏览器 E2E、移动端视觉验收。
+- 生产 OIDC、对象存储和可信扫描器配置。
+
+列表页和详情页不代表全部页面完成。OIDC 未配置时登录入口会明确提示配置阻塞，不提供假登录或模拟业务数据。
