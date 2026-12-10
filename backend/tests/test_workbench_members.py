@@ -15,6 +15,7 @@ def test_member_management_routes_are_registered() -> None:
     paths = set(create_app().openapi()["paths"])
     assert "/api/v1/workbench/members" in paths
     assert "/api/v1/workbench/members/invitations" in paths
+    assert "/api/v1/workbench/members/invitations/{membership_id}/revoke" in paths
     assert "/api/v1/workbench/member-invitations/{membership_id}/accept" in paths
 
 
@@ -171,6 +172,24 @@ def test_enterprise_member_invitation_acceptance_and_owner_protection(monkeypatc
                 json={"membership_role": "viewer"},
             )
             assert last_owner_self_demote.status_code == 409
+
+            second_invitation = client.post(
+                "/api/v1/workbench/members/invitations",
+                headers=invitee_headers,
+                json={
+                    "enterprise_id": str(enterprise_id),
+                    "email": outsider.json()["email"],
+                    "membership_role": "viewer",
+                },
+            )
+            assert second_invitation.status_code == 201, second_invitation.text
+            revoked = client.post(
+                f"/api/v1/workbench/members/invitations/{second_invitation.json()['membership_id']}/revoke",
+                params={"enterprise_id": str(enterprise_id)},
+                headers=invitee_headers,
+            )
+            assert revoked.status_code == 200, revoked.text
+            assert revoked.json()["membership_status"] == "revoked"
 
             admin_cannot_manage_owner = client.patch(
                 f"/api/v1/workbench/members/{membership_id}",
