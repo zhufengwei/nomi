@@ -459,13 +459,26 @@ async def list_partner_bookmarks(
             """
             SELECT
                 b.target_enterprise_id::text AS enterprise_id,
-                e.legal_name,
-                e.country_code,
-                e.registered_city,
+                CASE
+                    WHEN d.visibility_scope = 'platform' AND d.searchable_fields ? 'name'
+                    THEN e.legal_name
+                    ELSE NULL
+                END AS legal_name,
+                CASE
+                    WHEN d.visibility_scope = 'platform' AND d.searchable_fields ? 'location'
+                    THEN e.country_code
+                    ELSE NULL
+                END AS country_code,
+                CASE
+                    WHEN d.visibility_scope = 'platform' AND d.searchable_fields ? 'location'
+                    THEN e.registered_city
+                    ELSE NULL
+                END AS registered_city,
                 b.note,
                 b.created_at
             FROM enterprise_partner_bookmark b
             JOIN enterprise e ON e.id = b.target_enterprise_id
+            LEFT JOIN enterprise_directory_profile d ON d.enterprise_id = e.id
             WHERE b.owner_enterprise_id = :enterprise_id
             ORDER BY b.created_at DESC
             """
