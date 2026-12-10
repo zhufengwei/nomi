@@ -11,6 +11,13 @@ from app.core.identity import VerifiedIdentity
 from app.main import create_app
 
 
+def test_member_management_routes_are_registered() -> None:
+    paths = set(create_app().openapi()["paths"])
+    assert "/api/v1/workbench/members" in paths
+    assert "/api/v1/workbench/members/invitations" in paths
+    assert "/api/v1/workbench/member-invitations/{membership_id}/accept" in paths
+
+
 def test_member_schemas_validate_email_and_update_intent() -> None:
     invite = MemberInvitationCreate(
         enterprise_id=uuid4(),
