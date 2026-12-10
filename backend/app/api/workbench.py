@@ -279,7 +279,8 @@ async def search_enterprises(
                     e.id = :enterprise_id
                     OR (
                       d.visibility_scope = 'platform'
-                      AND d.searchable_fields ? 'name'
+                      AND d.searchable_fields
+                          ?| ARRAY['name', 'location', 'business_types', 'products']::text[]
                     )
                   )
             ),
@@ -287,9 +288,11 @@ async def search_enterprises(
                 SELECT
                     'enterprise'::text AS entity_type,
                     e.id::text AS entity_id,
-                    e.legal_name AS name,
+                    CASE WHEN e.is_own OR e.searchable_fields ? 'name'
+                         THEN e.legal_name ELSE NULL END AS name,
                     e.id::text AS enterprise_id,
-                    e.legal_name AS enterprise_name,
+                    CASE WHEN e.is_own OR e.searchable_fields ? 'name'
+                         THEN e.legal_name ELSE NULL END AS enterprise_name,
                     CASE WHEN e.is_own OR e.searchable_fields ? 'location'
                          THEN COALESCE(e.registered_city, e.registered_admin_area_1)
                          ELSE NULL END AS location,
@@ -338,9 +341,11 @@ async def search_enterprises(
                 SELECT DISTINCT
                     'factory'::text AS entity_type,
                     fp.id::text AS entity_id,
-                    fp.profile_name AS name,
+                    CASE WHEN e.is_own OR e.searchable_fields ? 'name'
+                         THEN fp.profile_name ELSE NULL END AS name,
                     e.id::text AS enterprise_id,
-                    e.legal_name AS enterprise_name,
+                    CASE WHEN e.is_own OR e.searchable_fields ? 'name'
+                         THEN e.legal_name ELSE NULL END AS enterprise_name,
                     CASE WHEN e.is_own OR e.searchable_fields ? 'location'
                          THEN COALESCE(loc.city, e.registered_city)
                          ELSE NULL END AS location,
@@ -386,9 +391,11 @@ async def search_enterprises(
                 SELECT
                     'product'::text AS entity_type,
                     p.id::text AS entity_id,
-                    p.product_name AS name,
+                    CASE WHEN e.is_own OR e.searchable_fields ? 'products'
+                         THEN p.product_name ELSE NULL END AS name,
                     e.id::text AS enterprise_id,
-                    e.legal_name AS enterprise_name,
+                    CASE WHEN e.is_own OR e.searchable_fields ? 'name'
+                         THEN e.legal_name ELSE NULL END AS enterprise_name,
                     CASE WHEN e.is_own OR e.searchable_fields ? 'location'
                          THEN e.registered_city ELSE NULL END AS location,
                     'product'::text AS summary
