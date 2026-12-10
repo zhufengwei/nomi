@@ -1,7 +1,7 @@
 "use client";
 
 import {
-  Alert, Descriptions, Drawer, Image, List, Space, Spin, Table, Tag, Typography,
+  Alert, App as AntApp, Button, Descriptions, Drawer, Image, Input, List, Modal, Select, Space, Spin, Table, Tag, Typography,
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useEffect, useState } from "react";
@@ -20,6 +20,7 @@ interface ProductRow {
   price_tier_count: number;
   updated_at: string;
 }
+interface FactoryOption { factory_id: string; profile_name: string; }
 interface ProductImage {
   image_id: string;
   original_filename: string;
@@ -59,10 +60,27 @@ interface ProductState {
 }
 
 export default function ProductsPage() {
-  const { selectedEnterpriseId } = useAuth();
+  const { selectedEnterpriseId, organizations } = useAuth();
+  const { message } = AntApp.useApp();
   const [state, setState] = useState<ProductState>({ enterpriseId: null, items: [], error: "" });
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
   const [selectedProductEnterpriseId, setSelectedProductEnterpriseId] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createLoading, setCreateLoading] = useState(false);
+  const [factories, setFactories] = useState<FactoryOption[]>([]);
+  const [createName, setCreateName] = useState("");
+  const [createCategory, setCreateCategory] = useState("");
+  const [createMaterial, setCreateMaterial] = useState("");
+  const [createBrand, setCreateBrand] = useState("");
+  const [createDescription, setCreateDescription] = useState("");
+  const [createFactoryId, setCreateFactoryId] = useState<string>();
+  const [editOpen, setEditOpen] = useState(false);
+  const [editLoading, setEditLoading] = useState(false);
+  const [editName, setEditName] = useState("");
+  const [editCategory, setEditCategory] = useState("");
+  const [editMaterial, setEditMaterial] = useState("");
+  const [editBrand, setEditBrand] = useState("");
+  const [editDescription, setEditDescription] = useState("");
   const [detailState, setDetailState] = useState<{
     enterpriseId: string | null;
     productId: string | null;
@@ -81,6 +99,99 @@ export default function ProductsPage() {
       });
     return () => { active = false; };
   }, [selectedEnterpriseId]);
+
+  async function openCreateProduct() {
+    if (!selectedEnterpriseId) return;
+    setCreateOpen(true);
+    try {
+      const result = await apiFetch<{ items: FactoryOption[] }>(
+        `workbench/factories?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`,
+      );
+      setFactories(result.items || []);
+    } catch (reason) {
+      message.error(apiErrorMessage(reason));
+    }
+  }
+
+  async function createProduct() {
+    if (!selectedEnterpriseId || !createName.trim() || !createFactoryId) {
+      message.warning("请填写产品名称并选择实际生产工厂");
+      return;
+    }
+    setCreateLoading(true);
+    try {
+      const result = await apiFetch<{ product_id: string }>("workbench/products", {
+        method: "POST",
+        body: JSON.stringify({
+          enterprise_id: selectedEnterpriseId,
+          product_name: createName.trim(),
+          category_name: createCategory.trim() || null,
+          material: createMaterial.trim() || null,
+          brand_name: createBrand.trim() || null,
+          description: createDescription.trim() || null,
+          factory_relations: [{ factory_id: createFactoryId, production_relation_type: "self_manufactured" }],
+        }),
+      });
+      setCreateOpen(false);
+      setCreateName("");
+      setCreateCategory("");
+      setCreateMaterial("");
+      setCreateBrand("");
+      setCreateDescription("");
+      setCreateFactoryId(undefined);
+      await loadProducts(selectedEnterpriseId);
+      await openProduct(result.product_id);
+      message.success("产品档案已创建");
+    } catch (reason) {
+      message.error(apiErrorMessage(reason));
+    } finally {
+      setCreateLoading(false);
+    }
+  }
+
+  function startEditBasics() {
+    if (!detail) return;
+    setEditName(detail.product_name);
+    setEditCategory(detail.categories[0]?.category_name || "");
+    setEditMaterial(detail.material || "");
+    setEditBrand(detail.brand_name || "");
+    setEditDescription(detail.description || "");
+    setEditOpen(true);
+  }
+
+  async function saveProductBasics() {
+    if (!selectedEnterpriseId || !detail || !editName.trim()) {
+      message.warning("产品名称不能为空");
+      return;
+    }
+    setEditLoading(true);
+    try {
+      await apiFetch(`workbench/products/${detail.product_id}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          enterprise_id: selectedEnterpriseId,
+          product_name: editName.trim(),
+          category_name: editCategory.trim() || null,
+          material: editMaterial.trim() || null,
+          brand_name: editBrand.trim() || null,
+          description: editDescription.trim() || null,
+        }),
+      });
+      setEditOpen(false);
+      await loadProducts(selectedEnterpriseId);
+      await openProduct(detail.product_id);
+      message.success("产品基本资料已更新");
+    } catch (reason) {
+      message.error(apiErrorMessage(reason));
+    } finally {
+      setEditLoading(false);
+    }
+  }
+
+  async function loadProducts(enterpriseId: string) {
+    const data = await apiFetch<{ items: ProductRow[] }>(`workbench/products?enterprise_id=${encodeURIComponent(enterpriseId)}`);
+    setState({ enterpriseId, items: data.items || [], error: "" });
+  }
 
   async function openProduct(productId: string) {
     if (!selectedEnterpriseId) return;
@@ -111,6 +222,8 @@ export default function ProductsPage() {
   const detail = detailMatches ? detailState.detail : null;
   const detailLoading = detailMatches && detailState.loading;
   const detailError = detailMatches ? detailState.error : "";
+  const organization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
+  const canWrite = ["owner", "admin", "editor"].includes(organization?.membership_role || "viewer");
   const current = state.enterpriseId === selectedEnterpriseId;
   const items = current ? state.items : [];
   const loading = Boolean(selectedEnterpriseId && !current);
@@ -133,7 +246,7 @@ export default function ProductsPage() {
           <Typography.Title level={2}>产品中心</Typography.Title>
           <Typography.Paragraph>查看企业产品目录、型号规格、MOQ、价格披露与产品图片。</Typography.Paragraph>
         </div>
-        <Tag color="blue">企业内部资料</Tag>
+        <Space>{canWrite && <Button type="primary" onClick={() => void openCreateProduct()}>新建产品</Button>}<Tag color="blue">企业内部资料</Tag></Space>
       </div>
       {error && <Alert className="page-error" type="error" showIcon message={error} />}
       <div className="content-panel">
@@ -156,6 +269,7 @@ export default function ProductsPage() {
       >
         {detailLoading ? <Spin /> : detailError ? <Alert type="error" showIcon message={detailError} /> : detail ? (
           <Space direction="vertical" size={22} style={{ width: "100%" }}>
+            {canWrite && <div><Button onClick={startEditBasics}>编辑基本资料</Button></div>}
             <Descriptions column={1} size="small" bordered items={[
               { key: "name", label: "产品名称", children: detail.product_name },
               { key: "category", label: "产品分类", children: detail.categories.map((item) => item.category_name).join("、") || "未分类" },
@@ -212,6 +326,26 @@ export default function ProductsPage() {
           </Space>
         ) : null}
       </Drawer>
+      <Modal title="新建产品档案" open={createOpen} onCancel={() => setCreateOpen(false)} onOk={() => void createProduct()} confirmLoading={createLoading} okText="创建产品" width={620}>
+        <div className="invite-field"><Typography.Text strong>产品名称</Typography.Text><Input value={createName} onChange={(event) => setCreateName(event.target.value)} maxLength={300} /></div>
+        <div className="form-grid-two">
+          <div className="invite-field"><Typography.Text strong>分类</Typography.Text><Input value={createCategory} onChange={(event) => setCreateCategory(event.target.value)} maxLength={160} /></div>
+          <div className="invite-field"><Typography.Text strong>材质</Typography.Text><Input value={createMaterial} onChange={(event) => setCreateMaterial(event.target.value)} maxLength={240} /></div>
+          <div className="invite-field"><Typography.Text strong>品牌</Typography.Text><Input value={createBrand} onChange={(event) => setCreateBrand(event.target.value)} maxLength={240} /></div>
+          <div className="invite-field"><Typography.Text strong>实际生产工厂</Typography.Text><Select style={{ width: "100%" }} value={createFactoryId} onChange={setCreateFactoryId} options={factories.map((item) => ({ value: item.factory_id, label: item.profile_name }))} /></div>
+        </div>
+        <div className="invite-field"><Typography.Text strong>产品描述</Typography.Text><Input.TextArea rows={3} value={createDescription} onChange={(event) => setCreateDescription(event.target.value)} /></div>
+        <Typography.Paragraph className="page-note">新产品必须关联当前企业已登记的实际生产工厂。型号、规格、MOQ 和价格阶梯可在后续配置阶段补充。</Typography.Paragraph>
+      </Modal>
+      <Modal title="编辑产品基本资料" open={editOpen} onCancel={() => setEditOpen(false)} onOk={() => void saveProductBasics()} confirmLoading={editLoading} okText="保存">
+        <div className="invite-field"><Typography.Text strong>产品名称</Typography.Text><Input value={editName} onChange={(event) => setEditName(event.target.value)} maxLength={300} /></div>
+        <div className="form-grid-two">
+          <div className="invite-field"><Typography.Text strong>分类</Typography.Text><Input value={editCategory} onChange={(event) => setEditCategory(event.target.value)} maxLength={160} /></div>
+          <div className="invite-field"><Typography.Text strong>材质</Typography.Text><Input value={editMaterial} onChange={(event) => setEditMaterial(event.target.value)} maxLength={240} /></div>
+          <div className="invite-field"><Typography.Text strong>品牌</Typography.Text><Input value={editBrand} onChange={(event) => setEditBrand(event.target.value)} maxLength={240} /></div>
+        </div>
+        <div className="invite-field"><Typography.Text strong>产品描述</Typography.Text><Input.TextArea rows={3} value={editDescription} onChange={(event) => setEditDescription(event.target.value)} /></div>
+      </Modal>
     </>
   );
 }
