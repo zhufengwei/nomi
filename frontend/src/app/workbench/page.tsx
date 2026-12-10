@@ -14,6 +14,12 @@ interface Summary {
   unread_conversation_count: number;
 }
 
+interface SummaryState {
+  enterpriseId: string | null;
+  data: Summary;
+  error: string;
+}
+
 const emptySummary: Summary = {
   product_count: 0,
   factory_count: 0,
@@ -25,23 +31,23 @@ const emptySummary: Summary = {
 
 export default function WorkbenchHomePage() {
   const { selectedEnterpriseId, organizations } = useAuth();
-  const [summary, setSummary] = useState<Summary>(emptySummary);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [state, setState] = useState<SummaryState>({ enterpriseId: null, data: emptySummary, error: "" });
 
   useEffect(() => {
     if (!selectedEnterpriseId) return;
     let active = true;
-    setLoading(true);
-    setError("");
     apiFetch<Summary>(`workbench/summary?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`)
-      .then((data) => { if (active) setSummary(data); })
-      .catch((reason: unknown) => { if (active) setError(apiErrorMessage(reason)); })
-      .finally(() => { if (active) setLoading(false); });
+      .then((data) => { if (active) setState({ enterpriseId: selectedEnterpriseId, data, error: "" }); })
+      .catch((reason: unknown) => {
+        if (active) setState({ enterpriseId: selectedEnterpriseId, data: emptySummary, error: apiErrorMessage(reason) });
+      });
     return () => { active = false; };
   }, [selectedEnterpriseId]);
 
   const current = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
+  const summary = state.enterpriseId === selectedEnterpriseId ? state.data : emptySummary;
+  const loading = Boolean(selectedEnterpriseId && state.enterpriseId !== selectedEnterpriseId);
+  const error = state.enterpriseId === selectedEnterpriseId ? state.error : "";
   const stats = [
     ["产品档案", summary.product_count],
     ["关联工厂", summary.factory_count],
