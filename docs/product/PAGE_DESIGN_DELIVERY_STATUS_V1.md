@@ -24,6 +24,7 @@
 | GROUP_PRODUCTION_API_CONTRACT_V1.md | 拼单 API、状态机、权限、事务与验收契约 | 已建立并按初版代码更新；待集成验收 |
 | MEMBER_MANAGEMENT_API_CONTRACT_V1.md | 企业成员邀请、接受/拒绝、角色状态权限契约 | 已建立并与初版 API 对齐；待浏览器 E2E |
 | PRODUCT_EDIT_API_CONTRACT_V1.md | 产品型号、规格、MOQ、价格阶梯完整编辑契约 | 已更新为两个真实 API；初版实现待 CI/集成验收 |
+| PRODUCT_MEDIA_API_CONTRACT_V1.md | 产品图片上传、clean 绑定、私有内容读取契约 | 已建立并与初版 API 对齐；待 CI/集成验收 |
 
 ## 2. 页面交付状态定义
 
