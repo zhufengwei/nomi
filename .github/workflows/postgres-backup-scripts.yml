@@ -1,0 +1,57 @@
+name: PostgreSQL Backup Script CI
+
+on:
+  pull_request:
+    paths:
+      - "scripts/backup-postgres.ps1"
+      - "scripts/restore-postgres.ps1"
+      - "docs/deployment/backup-restore.md"
+      - ".github/workflows/postgres-backup-scripts.yml"
+  push:
+    branches:
+      - "**"
+    paths:
+      - "scripts/backup-postgres.ps1"
+      - "scripts/restore-postgres.ps1"
+      - "docs/deployment/backup-restore.md"
+      - ".github/workflows/postgres-backup-scripts.yml"
+
+jobs:
+  powershell-parse:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse PowerShell scripts
+        shell: pwsh
+        run: |
+          $files = @(
+            "scripts/backup-postgres.ps1",
+            "scripts/restore-postgres.ps1"
+          )
+          foreach ($file in $files) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile(
+              (Join-Path $PWD $file),
+              [ref]$tokens,
+              [ref]$errors
+            ) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_.Message }
+              throw "PowerShell parse failed: $file"
+            }
+            Write-Host "PowerShell syntax OK: $file"
+          }
+      - name: Verify safety guards are present
+        shell: pwsh
+        run: |
+          $backup = Get-Content "scripts/backup-postgres.ps1" -Raw
+          $restore = Get-Content "scripts/restore-postgres.ps1" -Raw
+          if ($backup -notmatch "Get-FileHash" -or $backup -notmatch "pg_dump") {
+            throw "Backup checksum or pg_dump guard is missing."
+          }
+          if ($restore -notmatch "Get-FileHash" -or
+              $restore -notmatch 'RESTORE \$db' -or
+              $restore -notmatch "--single-transaction") {
+            throw "Restore checksum, confirmation, or transaction guard is missing."
+          }

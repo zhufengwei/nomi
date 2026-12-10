@@ -1,0 +1,80 @@
+name: PostgreSQL 16 schema validation
+
+on:
+  push:
+    branches:
+      - feat/nomi-portal-ui-prototype
+  workflow_dispatch:
+
+jobs:
+  schema-bootstrap:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: nomi_schema_test
+          POSTGRES_USER: nomi_test
+          POSTGRES_PASSWORD: local_schema_test_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nomi_test -d nomi_schema_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply base schema
+        env:
+          PGPASSWORD: local_schema_test_only
+        run: |
+          psql -h localhost -U nomi_test -d nomi_schema_test -v ON_ERROR_STOP=1 -f docs/database/001_enterprise_factory_base.sql
+          psql -h localhost -U nomi_test -d nomi_schema_test -v ON_ERROR_STOP=1 -f docs/database/002_product_catalog.sql
+      - name: Apply supplier and capability schema
+        env:
+          PGPASSWORD: local_schema_test_only
+        run: |
+          psql -h localhost -U nomi_test -d nomi_schema_test -v ON_ERROR_STOP=1 -f docs/database/003_supplier_enrollment_capability_extension.sql
+      - name: Apply identity, geography and AI schema
+        env:
+          PGPASSWORD: local_schema_test_only
+        run: |
+          psql -h localhost -U nomi_test -d nomi_schema_test -v ON_ERROR_STOP=1 -f docs/database/004_identity_geography_research_ai.sql
+      - name: Assert schema invariants
+        env:
+          PGPASSWORD: local_schema_test_only
+        run: |
+          psql -h localhost -U nomi_test -d nomi_schema_test -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            table_count integer;
+          BEGIN
+            SELECT count(*) INTO table_count
+            FROM information_schema.tables
+            WHERE table_schema='public' AND table_type='BASE TABLE';
+            IF table_count <> 84 THEN
+              RAISE EXCEPTION 'Expected 84 public base tables, got %', table_count;
+            END IF;
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_constraint
+              WHERE conrelid='operator_research_note'::regclass
+                AND contype='c'
+                AND pg_get_constraintdef(oid) LIKE '%operator_private%'
+            ) THEN
+              RAISE EXCEPTION 'operator_research_note private-only check is missing';
+            END IF;
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_indexes
+              WHERE schemaname='public' AND indexname='uq_supplier_admission_enterprise_factory'
+            ) THEN
+              RAISE EXCEPTION 'Supplier admission factory uniqueness index is missing';
+            END IF;
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_indexes
+              WHERE schemaname='public' AND indexname='uq_supplier_admission_enterprise_only'
+            ) THEN
+              RAISE EXCEPTION 'Supplier admission enterprise uniqueness index is missing';
+            END IF;
+          END $$;
+          SQL

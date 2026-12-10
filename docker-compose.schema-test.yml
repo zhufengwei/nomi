@@ -1,0 +1,25 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: nomi-schema-test-postgres
+    environment:
+      POSTGRES_DB: nomi_schema_test
+      POSTGRES_USER: nomi_schema_test
+      POSTGRES_PASSWORD: nomi_schema_test_only
+    ports:
+      - "55432:5432"
+    volumes:
+      - nomi_schema_test_data:/var/lib/postgresql/data
+      - ./docs/database/001_enterprise_factory_base.sql:/docker-entrypoint-initdb.d/001_enterprise_factory_base.sql:ro
+      - ./docs/database/002_product_catalog.sql:/docker-entrypoint-initdb.d/002_product_catalog.sql:ro
+      - ./docs/database/003_supplier_enrollment_capability_extension.sql:/docker-entrypoint-initdb.d/003_supplier_enrollment_capability_extension.sql:ro
+      - ./docs/database/004_identity_geography_research_ai.sql:/docker-entrypoint-initdb.d/004_identity_geography_research_ai.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nomi_schema_test -d nomi_schema_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  nomi_schema_test_data:
+    name: nomi_schema_test_data

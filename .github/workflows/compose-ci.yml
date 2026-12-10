@@ -1,0 +1,50 @@
+name: Compose Configuration CI
+
+on:
+  pull_request:
+    paths:
+      - "docker-compose.yml"
+      - ".env.example"
+      - "backend/Dockerfile"
+      - ".github/workflows/compose-ci.yml"
+  push:
+    branches:
+      - "**"
+    paths:
+      - "docker-compose.yml"
+      - ".env.example"
+      - "backend/Dockerfile"
+      - ".github/workflows/compose-ci.yml"
+
+jobs:
+  compose-config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Compose configuration with safe test values
+        env:
+          POSTGRES_PASSWORD: ci_local_password
+          CORS_ORIGINS: '["http://localhost:3000"]'
+        run: docker compose --env-file .env.example config --quiet
+      - name: Ensure schema is not bootstrapped from legacy design SQL
+        run: |
+          if grep -q "docker-entrypoint-initdb.d" docker-compose.yml; then
+            echo "Legacy SQL init mounts must not bypass Alembic."
+            exit 1
+          fi
+          grep -q "alembic upgrade head" docker-compose.yml
+          grep -q "nomi_supplier_postgres_data" docker-compose.yml
+      - name: Build API container image
+        run: docker build --tag nomi-supplier-api:ci ./backend
+      - name: Start fresh PostgreSQL and API stack
+        env:
+          POSTGRES_PASSWORD: ci_local_password
+          CORS_ORIGINS: '["http://localhost:3000"]'
+        run: docker compose --env-file .env.example up --build -d --wait --wait-timeout 120
+      - name: Verify API and database health
+        run: |
+          curl --fail --silent --show-error http://localhost:8000/api/v1/health
+          curl --fail --silent --show-error http://localhost:8000/api/v1/health/db
+      - name: Stop test stack
+        if: always()
+        run: docker compose --env-file .env.example down --volumes --remove-orphans

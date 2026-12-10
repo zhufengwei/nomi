@@ -1,0 +1,141 @@
+name: database-schema
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "backend/alembic/sql/**"
+      - "docker-compose.yml"
+      - "docker-compose.schema-test.yml"
+      - ".github/workflows/database-schema.yml"
+  pull_request:
+    branches: ["**"]
+    paths:
+      - "backend/alembic/sql/**"
+      - "docker-compose.yml"
+      - "docker-compose.schema-test.yml"
+      - ".github/workflows/database-schema.yml"
+  workflow_dispatch:
+
+jobs:
+  postgres16-schema:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: nomi_schema_test
+          POSTGRES_USER: nomi_schema_test
+          POSTGRES_PASSWORD: nomi_schema_test_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nomi_schema_test -d nomi_schema_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Apply schema in dependency order
+        env:
+          PGPASSWORD: nomi_schema_test_only
+        run: |
+          set -euo pipefail
+          for file in \
+            backend/alembic/sql/0001_001_enterprise_factory_base.sql \
+            backend/alembic/sql/0002_002_product_catalog.sql \
+            backend/alembic/sql/0003_003_supplier_enrollment_capability_extension.sql \
+            backend/alembic/sql/0004_004_identity_geography_research_ai.sql \
+            backend/alembic/sql/0005_005_platform_operations_authorization.sql
+          do
+            echo "Applying $file"
+            psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 -f "$file"
+          done
+      - name: Assert schema shape and security constraints
+        env:
+          PGPASSWORD: nomi_schema_test_only
+        run: |
+          set -euo pipefail
+          psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            table_count integer;
+            invalid_fk_count integer;
+            admission_index_count integer;
+            private_check_count integer;
+            platform_table_count integer;
+            seeded_role_count integer;
+            seeded_permission_count integer;
+            assigned_role_count integer;
+            scoped_fk_count integer;
+          BEGIN
+            SELECT count(*) INTO table_count
+            FROM information_schema.tables
+            WHERE table_schema='public' AND table_type='BASE TABLE';
+            IF table_count <> 88 THEN
+              RAISE EXCEPTION 'Expected 88 public tables, got %', table_count;
+            END IF;
+
+            SELECT count(*) INTO invalid_fk_count
+            FROM pg_constraint
+            WHERE contype='f' AND NOT convalidated;
+            IF invalid_fk_count <> 0 THEN
+              RAISE EXCEPTION 'Found % unvalidated foreign keys', invalid_fk_count;
+            END IF;
+
+            SELECT count(*) INTO admission_index_count
+            FROM pg_indexes
+            WHERE schemaname='public'
+              AND indexname IN ('uq_supplier_admission_enterprise_factory','uq_supplier_admission_enterprise_only');
+            IF admission_index_count <> 2 THEN
+              RAISE EXCEPTION 'Expected both partial supplier admission unique indexes';
+            END IF;
+
+            SELECT count(*) INTO private_check_count
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid=c.conrelid
+            WHERE t.relname='operator_research_note'
+              AND c.contype='c'
+              AND pg_get_constraintdef(c.oid) ILIKE '%operator_private%';
+            IF private_check_count < 1 THEN
+              RAISE EXCEPTION 'operator_research_note private-only CHECK is missing';
+            END IF;
+
+            SELECT count(*) INTO platform_table_count
+            FROM information_schema.tables
+            WHERE table_schema='public'
+              AND table_name IN ('platform_role','platform_permission','platform_role_permission','user_platform_role');
+            IF platform_table_count <> 4 THEN
+              RAISE EXCEPTION 'Expected four platform authorization tables, got %', platform_table_count;
+            END IF;
+
+            SELECT count(*) INTO seeded_role_count FROM platform_role;
+            IF seeded_role_count <> 4 THEN
+              RAISE EXCEPTION 'Expected four baseline platform roles, got %', seeded_role_count;
+            END IF;
+
+            SELECT count(*) INTO seeded_permission_count FROM platform_permission;
+            IF seeded_permission_count <> 7 THEN
+              RAISE EXCEPTION 'Expected seven baseline platform permissions, got %', seeded_permission_count;
+            END IF;
+
+            SELECT count(*) INTO assigned_role_count FROM user_platform_role;
+            IF assigned_role_count <> 0 THEN
+              RAISE EXCEPTION 'Migration must not assign platform roles to any user';
+            END IF;
+
+            SELECT count(*) INTO scoped_fk_count
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid=c.conrelid
+            WHERE t.relname='user_platform_role' AND c.contype='f'
+              AND c.conname IN (
+                'user_platform_role_scope_enterprise_id_fkey',
+                'user_platform_role_scope_admin_area_id_fkey'
+              );
+            IF scoped_fk_count <> 2 THEN
+              RAISE EXCEPTION 'Typed platform role scope foreign keys are missing';
+            END IF;
+          END $$;
+          SQL

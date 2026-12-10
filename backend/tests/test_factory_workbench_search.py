@@ -1,0 +1,400 @@
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
+
+from app.core.config import get_settings
+from app.core.identity import VerifiedIdentity
+from app.main import create_app
+
+
+def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
+    subject = f"workbench-search-{uuid4()}"
+
+    def fake_verify(_token, _settings):
+        return VerifiedIdentity(
+            issuer="https://identity.example.test/",
+            subject=subject,
+            email=f"{subject}@example.test",
+            email_verified=True,
+            display_name="Factory Workbench Tester",
+        )
+
+    monkeypatch.setattr("app.core.auth.verify_identity_token", fake_verify)
+    engine = create_engine(get_settings().database_url.replace("+asyncpg", "+psycopg"))
+    enterprise_ids: list[str] = []
+    factory_ids: list[str] = []
+    facility_ids: list[str] = []
+
+    try:
+        with TestClient(create_app()) as client:
+            identity = client.get(
+                "/api/v1/auth/me",
+                headers={"Authorization": "Bearer workbench-token"},
+            )
+            assert identity.status_code == 200, identity.text
+            account_id = identity.json()["id"]
+
+            with engine.begin() as connection:
+                owner_enterprise = connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise
+                            (legal_name, country_code, registered_city)
+                        VALUES ('Owner Factory Group', 'CN', 'Huzhou')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                listed_enterprise = connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise
+                            (legal_name, country_code, registered_city)
+                        VALUES ('Listed Precision Works', 'CN', 'Suzhou')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                private_enterprise = connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise (legal_name, country_code)
+                        VALUES ('Private Hidden Works', 'CN')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                enterprise_ids.extend(
+                    [str(owner_enterprise), str(listed_enterprise), str(private_enterprise)]
+                )
+
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_membership
+                            (user_account_id, enterprise_id, membership_role,
+                             membership_status, joined_at)
+                        VALUES (CAST(:account_id AS uuid), :enterprise_id,
+                                'owner', 'active', now())
+                        """
+                    ),
+                    {"account_id": account_id, "enterprise_id": owner_enterprise},
+                )
+
+                listed_factory = connection.execute(
+                    text(
+                        """
+                        INSERT INTO factory_profile (profile_name)
+                        VALUES ('Listed Huzhou Factory')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                private_factory = connection.execute(
+                    text(
+                        """
+                        INSERT INTO factory_profile (profile_name)
+                        VALUES ('Private Huzhou Factory')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                factory_ids.extend([str(listed_factory), str(private_factory)])
+
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_factory_relation
+                            (enterprise_id, factory_profile_id, relation_type)
+                        VALUES
+                            (:enterprise_id, :factory_id, 'owner'),
+                            (:private_enterprise_id, :private_factory_id, 'owner')
+                        """
+                    ),
+                    {
+                        "enterprise_id": listed_enterprise,
+                        "factory_id": listed_factory,
+                        "private_enterprise_id": private_enterprise,
+                        "private_factory_id": private_factory,
+                    },
+                )
+                listed_facility = connection.execute(
+                    text(
+                        """
+                        INSERT INTO facility
+                            (facility_name, country_code, city, address_line)
+                        VALUES ('Listed Production Site', 'CN', 'Huzhou', 'Industrial Road')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                private_facility = connection.execute(
+                    text(
+                        """
+                        INSERT INTO facility
+                            (facility_name, country_code, city, address_line)
+                        VALUES ('Private Production Site', 'CN', 'Huzhou', 'Hidden Road')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                facility_ids.extend([str(listed_facility), str(private_facility)])
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO factory_profile_facility
+                            (factory_profile_id, facility_id, relation_type)
+                        VALUES
+                            (:listed_factory, :listed_facility, 'production_site'),
+                            (:private_factory, :private_facility, 'production_site')
+                        """
+                    ),
+                    {
+                        "listed_factory": listed_factory,
+                        "listed_facility": listed_facility,
+                        "private_factory": private_factory,
+                        "private_facility": private_facility,
+                    },
+                )
+
+                listed_product = connection.execute(
+                    text(
+                        """
+                        INSERT INTO product (enterprise_id, product_name)
+                        VALUES (:enterprise_id, 'Industrial Connector')
+                        RETURNING id
+                        """
+                    ),
+                    {"enterprise_id": listed_enterprise},
+                ).scalar_one()
+                private_product = connection.execute(
+                    text(
+                        """
+                        INSERT INTO product (enterprise_id, product_name)
+                        VALUES (:enterprise_id, 'Industrial Connector')
+                        RETURNING id
+                        """
+                    ),
+                    {"enterprise_id": private_enterprise},
+                ).scalar_one()
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO product_factory_relation
+                            (product_id, factory_profile_id, production_relation_type)
+                        VALUES
+                            (:listed_product, :listed_factory, 'self_manufactured'),
+                            (:private_product, :private_factory, 'self_manufactured')
+                        """
+                    ),
+                    {
+                        "listed_product": listed_product,
+                        "listed_factory": listed_factory,
+                        "private_product": private_product,
+                        "private_factory": private_factory,
+                    },
+                )
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_directory_profile
+                            (enterprise_id, visibility_scope, searchable_fields,
+                             updated_by_account_id)
+                        VALUES
+                            (:enterprise_id, 'platform',
+                             '["name", "business_types", "location", "products"]'::jsonb,
+                             CAST(:account_id AS uuid))
+                        """
+                    ),
+                    {"enterprise_id": listed_enterprise, "account_id": account_id},
+                )
+
+            headers = {"Authorization": "Bearer workbench-token"}
+            organizations = client.get("/api/v1/workbench/organizations", headers=headers)
+            assert organizations.status_code == 200, organizations.text
+            assert any(
+                item["enterprise_id"] == str(owner_enterprise)
+                for item in organizations.json()["items"]
+            )
+
+            products = client.get(
+                "/api/v1/workbench/search",
+                params={
+                    "enterprise_id": str(owner_enterprise),
+                    "q": "Industrial Connector",
+                    "entity_type": "product",
+                },
+                headers=headers,
+            )
+            assert products.status_code == 200, products.text
+            assert products.json()["total"] == 1
+            assert products.json()["items"][0]["enterprise_id"] == str(listed_enterprise)
+            assert products.json()["items"][0]["name"] == "Industrial Connector"
+
+            factories = client.get(
+                "/api/v1/workbench/search",
+                params={
+                    "enterprise_id": str(owner_enterprise),
+                    "q": "Huzhou",
+                    "entity_type": "factory",
+                },
+                headers=headers,
+            )
+            assert factories.status_code == 200, factories.text
+            assert [item["name"] for item in factories.json()["items"]] == [
+                "Listed Huzhou Factory"
+            ]
+
+            hidden = client.get(
+                "/api/v1/workbench/search",
+                params={
+                    "enterprise_id": str(owner_enterprise),
+                    "q": "Private Hidden",
+                    "entity_type": "enterprise",
+                },
+                headers=headers,
+            )
+            assert hidden.status_code == 200
+            assert hidden.json()["total"] == 0
+
+            own_profile = client.get(
+                "/api/v1/workbench/directory-profile",
+                params={"enterprise_id": str(owner_enterprise)},
+                headers=headers,
+            )
+            assert own_profile.status_code == 200
+            assert own_profile.json()["visibility_scope"] == "private"
+
+            changed_profile = client.put(
+                "/api/v1/workbench/directory-profile",
+                headers=headers,
+                json={
+                    "enterprise_id": str(owner_enterprise),
+                    "visibility_scope": "platform",
+                    "searchable_fields": ["name", "products"],
+                },
+            )
+            assert changed_profile.status_code == 200, changed_profile.text
+            assert changed_profile.json()["visibility_scope"] == "platform"
+
+            bookmarked = client.post(
+                "/api/v1/workbench/partners",
+                headers=headers,
+                json={
+                    "enterprise_id": str(owner_enterprise),
+                    "target_enterprise_id": str(listed_enterprise),
+                    "note": "Potential manufacturing partner",
+                },
+            )
+            assert bookmarked.status_code == 201, bookmarked.text
+            partners = client.get(
+                "/api/v1/workbench/partners",
+                params={"enterprise_id": str(owner_enterprise)},
+                headers=headers,
+            )
+            assert partners.status_code == 200
+            assert partners.json()["items"][0]["enterprise_id"] == str(listed_enterprise)
+
+            removed = client.delete(
+                f"/api/v1/workbench/partners/{listed_enterprise}",
+                params={"enterprise_id": str(owner_enterprise)},
+                headers=headers,
+            )
+            assert removed.status_code == 204
+
+            denied = client.get(
+                "/api/v1/workbench/search",
+                params={
+                    "enterprise_id": str(private_enterprise),
+                    "q": "Private",
+                    "entity_type": "enterprise",
+                },
+                headers=headers,
+            )
+            assert denied.status_code == 403
+    finally:
+        with engine.begin() as connection:
+            if enterprise_ids:
+                connection.execute(
+                    text(
+                        """
+                        DELETE FROM enterprise_partner_bookmark
+                        WHERE owner_enterprise_id = ANY(CAST(:ids AS uuid[]))
+                           OR target_enterprise_id = ANY(CAST(:ids AS uuid[]))
+                        """
+                    ),
+                    {"ids": enterprise_ids},
+                )
+                connection.execute(
+                    text(
+                        """
+                        DELETE FROM enterprise_directory_profile
+                        WHERE enterprise_id = ANY(CAST(:ids AS uuid[]))
+                        """
+                    ),
+                    {"ids": enterprise_ids},
+                )
+                connection.execute(
+                    text(
+                        """
+                        DELETE FROM product_factory_relation
+                        WHERE factory_profile_id = ANY(CAST(:factory_ids AS uuid[]))
+                        """
+                    ),
+                    {"factory_ids": factory_ids},
+                )
+                connection.execute(
+                    text(
+                        """
+                        DELETE FROM product
+                        WHERE enterprise_id = ANY(CAST(:ids AS uuid[]))
+                        """
+                    ),
+                    {"ids": enterprise_ids},
+                )
+                connection.execute(
+                    text(
+                        """
+                        DELETE FROM factory_profile_facility
+                        WHERE factory_profile_id = ANY(CAST(:factory_ids AS uuid[]))
+                        """
+                    ),
+                    {"factory_ids": factory_ids},
+                )
+                connection.execute(
+                    text("DELETE FROM facility WHERE id = ANY(CAST(:facility_ids AS uuid[]))"),
+                    {"facility_ids": facility_ids},
+                )
+                connection.execute(
+                    text(
+                        """
+                        DELETE FROM enterprise_factory_relation
+                        WHERE enterprise_id = ANY(CAST(:ids AS uuid[]))
+                        """
+                    ),
+                    {"ids": enterprise_ids},
+                )
+                connection.execute(
+                    text(
+                        """
+                        DELETE FROM factory_profile
+                        WHERE id = ANY(CAST(:factory_ids AS uuid[]))
+                        """
+                    ),
+                    {"factory_ids": factory_ids},
+                )
+                connection.execute(
+                    text(
+                        """
+                        DELETE FROM enterprise_membership
+                        WHERE enterprise_id = ANY(CAST(:ids AS uuid[]))
+                        """
+                    ),
+                    {"ids": enterprise_ids},
+                )
+                connection.execute(
+                    text("DELETE FROM enterprise WHERE id = ANY(CAST(:ids AS uuid[]))"),
+                    {"ids": enterprise_ids},
+                )
+        engine.dispose()

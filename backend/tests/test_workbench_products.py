@@ -1,0 +1,294 @@
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
+
+from app.core.config import get_settings
+from app.core.identity import VerifiedIdentity
+from app.main import create_app
+
+
+def test_product_center_creates_models_specs_moq_and_private_price_tiers(monkeypatch) -> None:
+    subject = f"product-owner-{uuid4()}"
+
+    def fake_verify(_token, _settings):
+        return VerifiedIdentity(
+            issuer="https://identity.example.test/",
+            subject=subject,
+            email=f"{subject}@example.test",
+            email_verified=True,
+            display_name="Product Center Tester",
+        )
+
+    monkeypatch.setattr("app.core.auth.verify_identity_token", fake_verify)
+    engine = create_engine(get_settings().database_url.replace("+asyncpg", "+psycopg"))
+    enterprise_id = None
+    factory_id = None
+    facility_id = None
+    product_id = None
+
+    try:
+        with TestClient(create_app()) as client:
+            identity = client.get(
+                "/api/v1/auth/me",
+                headers={"Authorization": "Bearer product-token"},
+            )
+            assert identity.status_code == 200
+            account_id = identity.json()["id"]
+
+            with engine.begin() as connection:
+                enterprise_id = connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise (legal_name, country_code)
+                        VALUES ('Product Center Enterprise', 'CN')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_membership
+                            (user_account_id, enterprise_id, membership_role,
+                             membership_status, joined_at)
+                        VALUES (CAST(:account_id AS uuid), :enterprise_id,
+                                'owner', 'active', now())
+                        """
+                    ),
+                    {"account_id": account_id, "enterprise_id": enterprise_id},
+                )
+                factory_id = connection.execute(
+                    text("INSERT INTO factory_profile (profile_name) VALUES ('Product Factory') RETURNING id")
+                ).scalar_one()
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_factory_relation
+                            (enterprise_id, factory_profile_id, relation_type)
+                        VALUES (:enterprise_id, :factory_id, 'owner')
+                        """
+                    ),
+                    {"enterprise_id": enterprise_id, "factory_id": factory_id},
+                )
+                facility_id = connection.execute(
+                    text(
+                        """
+                        INSERT INTO facility
+                            (facility_name, facility_kind, country_code, city, address_line)
+                        VALUES ('Product Factory Site', 'factory', 'CN', 'Huzhou', 'Industrial Road')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO factory_profile_facility
+                            (factory_profile_id, facility_id, relation_type)
+                        VALUES (:factory_id, :facility_id, 'production_site')
+                        """
+                    ),
+                    {"factory_id": factory_id, "facility_id": facility_id},
+                )
+
+            headers = {"Authorization": "Bearer product-token"}
+            created = client.post(
+                "/api/v1/workbench/products",
+                headers=headers,
+                json={
+                    "enterprise_id": str(enterprise_id),
+                    "product_name": "Industrial Sealing Ring",
+                    "category_name": "Sealing Components",
+                    "description": "Industrial elastomer sealing ring",
+                    "material": "NBR",
+                    "brand_name": "NOMI",
+                    "factory_relations": [
+                        {
+                            "factory_id": str(factory_id),
+                            "production_relation_type": "self_manufactured",
+                        }
+                    ],
+                    "models": [
+                        {
+                            "model_code": "SR-100",
+                            "model_name": "Standard model",
+                            "variants": [
+                                {
+                                    "variant_code": "SR-100-10",
+                                    "variant_name": "10 mm",
+                                    "specifications": [
+                                        {
+                                            "attribute_name": "Inner diameter",
+                                            "attribute_value": "10",
+                                            "unit_code": "mm",
+                                        },
+                                        {
+                                            "attribute_name": "Material hardness",
+                                            "attribute_value": "70",
+                                            "unit_code": "Shore A",
+                                        },
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                    "moqs": [
+                        {
+                            "model_index": 0,
+                            "variant_index": 0,
+                            "minimum_quantity": 100,
+                            "unit_code": "pieces",
+                            "note": "Per selected variant",
+                        }
+                    ],
+                    "price_tiers": [
+                        {
+                            "model_index": 0,
+                            "variant_index": 0,
+                            "minimum_quantity": 100,
+                            "maximum_quantity": 999,
+                            "currency_code": "usd",
+                            "price_amount": 1.25,
+                            "price_unit_code": "piece",
+                            "visibility_scope": "private",
+                        }
+                    ],
+                },
+            )
+            assert created.status_code == 201, created.text
+            product_id = created.json()["product_id"]
+
+            detail = client.get(
+                f"/api/v1/workbench/products/{product_id}",
+                params={"enterprise_id": str(enterprise_id)},
+                headers=headers,
+            )
+            assert detail.status_code == 200, detail.text
+            body = detail.json()
+            assert body["product_name"] == "Industrial Sealing Ring"
+            assert body["material"] == "NBR"
+            assert body["categories"][0]["category_name"] == "Sealing Components"
+            assert body["factories"][0]["factory_id"] == str(factory_id)
+            assert body["models"][0]["variants"][0]["specifications"][0]["attribute_name"] == (
+                "Inner diameter"
+            )
+            assert str(body["moqs"][0]["minimum_quantity"]) == "100.000000"
+            assert body["price_tiers"][0]["currency_code"] == "USD"
+            assert body["price_tiers"][0]["visibility_scope"] == "private"
+
+            listed = client.get(
+                "/api/v1/workbench/products",
+                params={"enterprise_id": str(enterprise_id)},
+                headers=headers,
+            )
+            assert listed.status_code == 200
+            assert listed.json()["items"][0]["product_id"] == product_id
+            assert listed.json()["items"][0]["model_count"] == 1
+
+            updated = client.put(
+                f"/api/v1/workbench/products/{product_id}",
+                headers=headers,
+                json={
+                    "enterprise_id": str(enterprise_id),
+                    "product_name": "Industrial Sealing Ring V2",
+                    "category_name": "Industrial Seals",
+                    "description": "Updated description",
+                    "material": "EPDM",
+                    "brand_name": "NOMI",
+                },
+            )
+            assert updated.status_code == 200, updated.text
+            assert updated.json()["product_name"] == "Industrial Sealing Ring V2"
+
+            invalid_factory = client.post(
+                "/api/v1/workbench/products",
+                headers=headers,
+                json={
+                    "enterprise_id": str(enterprise_id),
+                    "product_name": "Invalid Factory Product",
+                    "factory_relations": [
+                        {
+                            "factory_id": str(uuid4()),
+                            "production_relation_type": "self_manufactured",
+                        }
+                    ],
+                },
+            )
+            assert invalid_factory.status_code == 422
+    finally:
+        with engine.begin() as connection:
+            if product_id:
+                connection.execute(
+                    text("DELETE FROM product_price_tier WHERE product_id = CAST(:id AS uuid)"),
+                    {"id": product_id},
+                )
+                connection.execute(
+                    text("DELETE FROM product_moq WHERE product_id = CAST(:id AS uuid)"),
+                    {"id": product_id},
+                )
+                connection.execute(
+                    text(
+                        """
+                        DELETE FROM product_variant_specification
+                        WHERE variant_id IN (
+                            SELECT id FROM product_variant
+                            WHERE product_id = CAST(:id AS uuid)
+                        )
+                        """
+                    ),
+                    {"id": product_id},
+                )
+                connection.execute(
+                    text("DELETE FROM product_variant WHERE product_id = CAST(:id AS uuid)"),
+                    {"id": product_id},
+                )
+                connection.execute(
+                    text("DELETE FROM product_model WHERE product_id = CAST(:id AS uuid)"),
+                    {"id": product_id},
+                )
+                connection.execute(
+                    text("DELETE FROM product_factory_relation WHERE product_id = CAST(:id AS uuid)"),
+                    {"id": product_id},
+                )
+                connection.execute(
+                    text("DELETE FROM product_enterprise_category WHERE product_id = CAST(:id AS uuid)"),
+                    {"id": product_id},
+                )
+                connection.execute(
+                    text("DELETE FROM product WHERE id = CAST(:id AS uuid)"),
+                    {"id": product_id},
+                )
+            if enterprise_id:
+                connection.execute(
+                    text("DELETE FROM enterprise_product_category WHERE enterprise_id = :id"),
+                    {"id": enterprise_id},
+                )
+            if factory_id:
+                connection.execute(
+                    text("DELETE FROM factory_profile_facility WHERE factory_profile_id = :id"),
+                    {"id": factory_id},
+                )
+                if facility_id:
+                    connection.execute(
+                        text("DELETE FROM facility WHERE id = :id"),
+                        {"id": facility_id},
+                    )
+                connection.execute(
+                    text("DELETE FROM enterprise_factory_relation WHERE factory_profile_id = :id"),
+                    {"id": factory_id},
+                )
+                connection.execute(
+                    text("DELETE FROM factory_profile WHERE id = :id"),
+                    {"id": factory_id},
+                )
+            if enterprise_id:
+                connection.execute(
+                    text("DELETE FROM enterprise_membership WHERE enterprise_id = :id"),
+                    {"id": enterprise_id},
+                )
+                connection.execute(
+                    text("DELETE FROM enterprise WHERE id = :id"),
+                    {"id": enterprise_id},
+                )
+        engine.dispose()

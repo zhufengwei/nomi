@@ -1,0 +1,36 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node
+node_modules/
+.next/
+out/
+dist/
+build/
+coverage/
+
+# Local data and uploads
+data/
+uploads/
+storage/
+*.sqlite
+*.db
+
+# Editors and OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
