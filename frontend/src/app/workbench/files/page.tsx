@@ -84,7 +84,7 @@ export default function FilesPage() {
   const [products, setProducts] = useState<ProductOption[]>([]);
   const [relationType, setRelationType] = useState<RelationType>("enterprise_document");
   const [relationTarget, setRelationTarget] = useState<string>();
-  const [visibilityState, setVisibilityState] = useState<{ enterpriseId: string | null; assetId: string | null; value: "private" | "restricted" }>({ enterpriseId: null, assetId: null, value: "private" });
+  const [visibilityState, setVisibilityState] = useState<{ enterpriseId: string | null; assetId: string | null; value: "private" | "restricted" | "shared" }>({ enterpriseId: null, assetId: null, value: "private" });
   const visibility = visibilityState.enterpriseId === selectedEnterpriseId && visibilityState.assetId === selectedAssetId
     ? visibilityState.value
     : "private";
@@ -123,7 +123,7 @@ export default function FilesPage() {
       ]);
       setFactories(factoryData.items || []);
       setProducts(productData.items || []);
-      setVisibilityState({ enterpriseId, assetId, value: detail.visibility === "restricted" ? "restricted" : "private" });
+      setVisibilityState({ enterpriseId, assetId, value: detail.visibility === "restricted" ? "restricted" : detail.visibility === "shared" ? "shared" : "private" });
       setDetailState((current) => current.enterpriseId === enterpriseId && current.assetId === assetId
         ? { enterpriseId, assetId, detail, loading: false, error: "" }
         : current);
@@ -271,7 +271,7 @@ export default function FilesPage() {
     { title: "大小", dataIndex: "byte_size", key: "byte_size", render: (value: number) => value < 1024 * 1024 ? `${(value / 1024).toFixed(1)} KB` : `${(value / 1024 / 1024).toFixed(1)} MB` },
     { title: "版本", dataIndex: "version_count", key: "version_count" },
     { title: "扫描状态", dataIndex: "scan_status", key: "scan_status", render: (value?: string) => <Tag color={value === "clean" ? "success" : "default"}>{value || "未扫描"}</Tag> },
-    { title: "披露范围", dataIndex: "visibility", key: "visibility", render: (value: string) => value === "restricted" ? "受限" : "企业内部" },
+    { title: "披露范围", dataIndex: "visibility", key: "visibility", render: (value: string) => ({ restricted: "受限", shared: "合作企业可见" } as Record<string, string>)[value] || "企业内部" },
   ];
 
   return (
@@ -341,7 +341,7 @@ export default function FilesPage() {
               { key: "mime", label: "文件类型", children: detail.mime_type },
               { key: "size", label: "文件大小", children: `${(detail.byte_size / 1024).toFixed(1)} KB` },
               { key: "hash", label: "SHA-256", children: <span className="hash-text">{detail.sha256}</span> },
-              { key: "visibility", label: "披露范围", children: detail.visibility === "restricted" ? "受限（仅所有者/管理员）" : "企业内部" },
+              { key: "visibility", label: "披露范围", children: detail.visibility === "restricted" ? "受限（仅所有者/管理员）" : detail.visibility === "shared" ? "合作企业可见（需有效合作关系）" : "企业内部" },
             ]} />
             <section>
               <Typography.Title level={5}>文件版本</Typography.Title>
@@ -397,7 +397,7 @@ export default function FilesPage() {
               <section>
                 <Typography.Title level={5}>披露范围</Typography.Title>
                 <Space>
-                  <Select value={visibility} onChange={(value) => selectedEnterpriseId && selectedAssetId && setVisibilityState({ enterpriseId: selectedEnterpriseId, assetId: selectedAssetId, value: value as "private" | "restricted" })} options={[{ value: "private", label: "企业内部" }, { value: "restricted", label: "仅所有者/管理员" }]} />
+                  <Select value={visibility} onChange={(value) => selectedEnterpriseId && selectedAssetId && setVisibilityState({ enterpriseId: selectedEnterpriseId, assetId: selectedAssetId, value: value as "private" | "restricted" | "shared" })} options={[{ value: "private", label: "企业内部" }, { value: "restricted", label: "仅所有者/管理员" }, { value: "shared", label: "合作企业可见" }]} />
                   <Button onClick={() => void saveVisibility()} loading={saving}>保存</Button>
                 </Space>
               </section>
