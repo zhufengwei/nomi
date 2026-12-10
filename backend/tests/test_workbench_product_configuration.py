@@ -34,6 +34,20 @@ def test_product_configuration_schemas_reject_invalid_terms() -> None:
         )
 
 
+def test_product_structure_rejects_naive_expected_version() -> None:
+    with pytest.raises(ValidationError):
+        ProductStructureUpdate.model_validate(
+            {
+                "enterprise_id": str(uuid4()),
+                "expected_updated_at": "2026-12-10T10:00:00",
+                "factory_relations": [
+                    {"factory_id": str(uuid4()), "production_relation_type": "self_manufactured"}
+                ],
+                "models": [],
+            }
+        )
+
+
 def test_product_configuration_routes_are_registered() -> None:
     paths = set(create_app().openapi()["paths"])
     assert "/api/v1/workbench/products/{product_id}/structure" in paths
