@@ -58,4 +58,4 @@ Date: 2026-12-10
 
 ## Decision
 
-The source/dependency gaps identified in the first import report have been closed and the automated migration checks have passed. The branch is ready for final merge review into `main`; it is **not** a production launch approval. Old GNB remains unchanged.
+The source/dependency gaps identified in the first import report have been closed. PR #1 was squash-merged into `main` at commit `6034b5217ebe723e37bad8488f01f4b6c9991471`; the merged `main` tree was verified. This completes the source migration, but it is **not** a production launch approval. Old GNB remains unchanged.
