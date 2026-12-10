@@ -9,7 +9,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.workbench_products import FactoryProductRelation, VariantSpecificationInput, _require_writer
+from app.api.workbench_products import (
+    FactoryProductRelation,
+    VariantSpecificationInput,
+    _require_writer,
+)
 from app.core.auth import get_current_account
 from app.db.session import get_db_session
 
