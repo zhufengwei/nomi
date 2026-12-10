@@ -1,10 +1,11 @@
 "use client";
 
-import { Alert, App as AntApp, Button, Input, Select, Table, Tag, Typography } from "antd";
+import { Alert, App as AntApp, Button, Input, Select, Space, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useState } from "react";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
 import { useAuth } from "@/components/auth-provider";
+import { PartnerDetailDrawer } from "@/components/partner-detail-drawer";
 
 interface SearchResult {
   entity_type: "enterprise" | "factory" | "product";
@@ -27,6 +28,7 @@ export default function SearchPage() {
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [partnerDetailId, setPartnerDetailId] = useState<string | null>(null);
   const organization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
   const canWrite = ["owner", "admin", "editor"].includes(organization?.membership_role || "viewer");
 
@@ -71,8 +73,11 @@ export default function SearchPage() {
     { title: "类型", dataIndex: "entity_type", key: "entity_type", render: (value: string) => <Tag>{({ enterprise: "企业", factory: "工厂", product: "产品" } as Record<string, string>)[value] || value}</Tag> },
     { title: "位置", dataIndex: "location", key: "location", render: (value?: string) => value || "企业未披露" },
     { title: "摘要", dataIndex: "summary", key: "summary", render: (value?: string) => value || "—" },
-    { title: "操作", key: "actions", render: (_, row) => canWrite && row.entity_type === "enterprise" && row.enterprise_id !== selectedEnterpriseId
-      ? <Button type="link" onClick={() => void addPartner(row.enterprise_id)}>收藏企业</Button> : "—" },
+    { title: "操作", key: "actions", render: (_, row) => <Space>
+      <Button type="link" onClick={() => setPartnerDetailId(row.enterprise_id)}>企业资料</Button>
+      {canWrite && row.entity_type === "enterprise" && row.enterprise_id !== selectedEnterpriseId
+        ? <Button type="link" onClick={() => void addPartner(row.enterprise_id)}>收藏企业</Button> : null}
+    </Space> },
   ];
 
   return (
@@ -122,6 +127,7 @@ export default function SearchPage() {
           scroll={{ x: 850 }}
         />
       </div>
+      <PartnerDetailDrawer open={Boolean(partnerDetailId)} enterpriseId={partnerDetailId} onClose={() => setPartnerDetailId(null)} />
     </>
   );
 }
