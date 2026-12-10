@@ -63,9 +63,13 @@ export default function ProductsPage() {
   const [state, setState] = useState<ProductState>({ enterpriseId: null, items: [], error: "" });
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
   const [selectedProductEnterpriseId, setSelectedProductEnterpriseId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<ProductDetail | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
-  const [detailError, setDetailError] = useState("");
+  const [detailState, setDetailState] = useState<{
+    enterpriseId: string | null;
+    productId: string | null;
+    detail: ProductDetail | null;
+    loading: boolean;
+    error: string;
+  }>({ enterpriseId: null, productId: null, detail: null, loading: false, error: "" });
 
   useEffect(() => {
     if (!selectedEnterpriseId) return;
@@ -82,21 +86,31 @@ export default function ProductsPage() {
     if (!selectedEnterpriseId) return;
     setSelectedProductId(productId);
     setSelectedProductEnterpriseId(selectedEnterpriseId);
-    setDetail(null);
-    setDetailError("");
-    setDetailLoading(true);
+    setDetailState({ enterpriseId: selectedEnterpriseId, productId, detail: null, loading: true, error: "" });
     try {
       const result = await apiFetch<ProductDetail>(
         `workbench/products/${productId}?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`,
       );
-      setDetail(result);
+      setDetailState((current) =>
+        current.enterpriseId === selectedEnterpriseId && current.productId === productId
+          ? { ...current, detail: result, loading: false }
+          : current,
+      );
     } catch (reason) {
-      setDetailError(apiErrorMessage(reason));
-    } finally {
-      setDetailLoading(false);
+      setDetailState((current) =>
+        current.enterpriseId === selectedEnterpriseId && current.productId === productId
+          ? { ...current, error: apiErrorMessage(reason), loading: false }
+          : current,
+      );
     }
   }
 
+  const detailMatches = detailState.enterpriseId === selectedEnterpriseId
+    && detailState.enterpriseId === selectedProductEnterpriseId
+    && detailState.productId === selectedProductId;
+  const detail = detailMatches ? detailState.detail : null;
+  const detailLoading = detailMatches && detailState.loading;
+  const detailError = detailMatches ? detailState.error : "";
   const current = state.enterpriseId === selectedEnterpriseId;
   const items = current ? state.items : [];
   const loading = Boolean(selectedEnterpriseId && !current);
@@ -137,7 +151,7 @@ export default function ProductsPage() {
       <Drawer
         title={detail?.product_name || "产品详情"}
         open={Boolean(selectedProductId && selectedProductEnterpriseId === selectedEnterpriseId)}
-        onClose={() => { setSelectedProductId(null); setSelectedProductEnterpriseId(null); setDetail(null); }}
+        onClose={() => { setSelectedProductId(null); setSelectedProductEnterpriseId(null); }}
         width={760}
       >
         {detailLoading ? <Spin /> : detailError ? <Alert type="error" showIcon message={detailError} /> : detail ? (
