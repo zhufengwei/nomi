@@ -199,7 +199,7 @@ export default function EnrollmentPage() {
   function renderStructuredList(
     title: string,
     listKey: string,
-    fields: { key: string; label: string }[],
+    fields: { key: string; label: string; type?: string; options?: { value: string; label: string }[] }[],
     defaults: Record<string, string>,
   ) {
     const rows = structuredDrafts[listKey] || [];
@@ -220,11 +220,22 @@ export default function EnrollmentPage() {
                 <Col xs={24} md={12} key={field.key}>
                   <div className="invite-field">
                     <Typography.Text>{field.label}</Typography.Text>
-                    <Input
-                      value={row[field.key] || ""}
-                      onChange={(event) => updateStructuredRow(listKey, index, { [field.key]: event.target.value })}
-                      disabled={!editable}
-                    />
+                    {field.options ? (
+                      <Select
+                        style={{ width: "100%" }}
+                        value={row[field.key] || undefined}
+                        options={field.options}
+                        onChange={(value) => updateStructuredRow(listKey, index, { [field.key]: value })}
+                        disabled={!editable}
+                      />
+                    ) : (
+                      <Input
+                        type={field.type || "text"}
+                        value={row[field.key] || ""}
+                        onChange={(event) => updateStructuredRow(listKey, index, { [field.key]: event.target.value })}
+                        disabled={!editable}
+                      />
+                    )}
                   </div>
                 </Col>
               ))}
@@ -318,6 +329,29 @@ export default function EnrollmentPage() {
     } catch {
       message.error("资料字段格式不正确，请检查必填名称、数量和单位。");
       return;
+    }
+    if (stepStatus === "complete" && activeStep === "products") {
+      const products = (structuredDrafts.products || []).filter((row) => row.product_name?.trim());
+      if (!products.length || products.some((row) => !row.production_factory_name?.trim())) {
+        message.warning("请至少添加一个产品，并填写该产品的实际生产工厂");
+        return;
+      }
+    }
+    if (stepStatus === "complete" && activeStep === "equipment_capacity") {
+      const equipment = structuredDrafts.equipment || [];
+      const capacity = structuredDrafts.capacity_records || [];
+      if (!equipment.some((row) => row.equipment_name?.trim()) && !capacity.some((row) => row.quantity?.trim())) {
+        message.warning("请至少登记一项设备或一条产能记录");
+        return;
+      }
+      if (equipment.some((row) => row.equipment_name?.trim() && (!row.quantity?.trim() || !Number.isFinite(Number(row.quantity)) || Number(row.quantity) <= 0))) {
+        message.warning("设备数量必须是大于零的数字");
+        return;
+      }
+      if (capacity.some((row) => row.quantity?.trim() && (!Number.isFinite(Number(row.quantity)) || Number(row.quantity) < 0 || !row.quantity_unit?.trim() || !row.period_type?.trim()))) {
+        message.warning("产能记录请填写有效数量、单位和周期");
+        return;
+      }
     }
     setSaving(true);
     try {
@@ -510,18 +544,26 @@ export default function EnrollmentPage() {
                       { key: "equipment_name", label: "设备名称（必填）" },
                       { key: "brand", label: "品牌" },
                       { key: "model", label: "型号" },
-                      { key: "quantity", label: "数量" },
-                      { key: "equipment_status", label: "使用状态（in_use / idle / stopped / unknown）" },
+                      { key: "quantity", label: "数量", type: "number" },
+                      { key: "equipment_status", label: "使用状态", options: [
+                        { value: "in_use", label: "使用中" }, { value: "idle", label: "闲置" },
+                        { value: "stopped", label: "停用" }, { value: "unknown", label: "未知" },
+                      ] },
                     ], { equipment_category: "", equipment_name: "", brand: "", model: "", quantity: "1", equipment_status: "unknown" })}
                     {renderStructuredList("产能记录", "capacity_records", [
                       { key: "product_name", label: "对应产品" },
-                      { key: "capacity_type", label: "记录类型（normal / actual_output）" },
-                      { key: "quantity", label: "数量" },
+                      { key: "capacity_type", label: "记录类型", options: [
+                        { value: "normal", label: "常规产能" }, { value: "actual_output", label: "实际产量" },
+                      ] },
+                      { key: "quantity", label: "数量", type: "number" },
                       { key: "quantity_unit", label: "单位" },
-                      { key: "period_type", label: "周期（day / month / year / period）" },
-                      { key: "period_start", label: "周期开始日期" },
-                      { key: "period_end", label: "周期结束日期" },
-                      { key: "statistic_date", label: "统计日期" },
+                      { key: "period_type", label: "周期", options: [
+                        { value: "day", label: "每日" }, { value: "month", label: "每月" },
+                        { value: "year", label: "每年" }, { value: "period", label: "自定义周期" },
+                      ] },
+                      { key: "period_start", label: "周期开始日期", type: "date" },
+                      { key: "period_end", label: "周期结束日期", type: "date" },
+                      { key: "statistic_date", label: "统计日期", type: "date" },
                     ], { product_name: "", capacity_type: "normal", quantity: "", quantity_unit: "件", period_type: "month", period_start: "", period_end: "", statistic_date: "" })}
                   </>}
                   {activeStep === "quality_qualification" && renderStructuredList("质量资质", "qualifications", [
