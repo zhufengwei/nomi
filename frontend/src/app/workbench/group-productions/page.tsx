@@ -586,6 +586,9 @@ export default function GroupProductionsPage() {
                         <Button key="confirm" type="link" loading={busy} onClick={() => void orderAction(order.order_id, "confirm")}>确认订单</Button>,
                         <Button key="cancel" type="link" danger loading={busy} onClick={() => void orderAction(order.order_id, "cancel")}>取消</Button>,
                       ] : []),
+                      ...(isOwner && canWrite && order.order_status === "pending_confirmation" ? [
+                        <Button key="cancel-by-owner" type="link" danger loading={busy} onClick={() => void orderAction(order.order_id, "cancel")}>撤销待确认订单</Button>,
+                      ] : []),
                       ...(isOwner && canWrite && order.order_status === "confirmed" && ["in_production", "completed"].includes(detail.status)
                         ? [<Button key="complete" type="link" loading={busy} onClick={() => void orderAction(order.order_id, "complete")}>标记订单完成</Button>]
                         : []),
