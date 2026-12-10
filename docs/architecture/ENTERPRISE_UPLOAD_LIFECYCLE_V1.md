@@ -831,6 +831,7 @@ The bootstrap schema already has `UNIQUE (file_asset_id, version_no)` on `file_a
 | P1-3 session lacks purpose/target binding | DDL C.1, E.3a, E.4, E.6; §11.14 | **DESIGN CLOSED**; NOT RUN |
 | P2 compatibility batch (trigger order, enqueue/callback contract, legacy projection, B.4 NULL, E.6 nullable MIME, duplicate index, G.1 coverage, event replay) | DDL E.1/E.3a/E.4/E.5/E.5a/E.6/C.3/B.4/G.1; §11.3, §11.7, §11.13 | **DESIGN CLOSED**; NOT RUN |
 | Doubao R2: runtime can write terminal job verdict | DDL E.5a, PART F; §11.3 | **DESIGN CLOSED**; NOT RUN |
+| ChatGPT REV5 P2: maintenance authorization path undefined | DDL PART A A.2, PART F; §11.16 | **DESIGN CLOSED**; NOT RUN |
 | P1-C active job uniqueness / idempotency / callback | DDL C.5, E.5; §11.3 | **DESIGN CLOSED**; NOT RUN |
 | P1-D duplicate/deprecated DDL | DDL rewrite; §11.4 | **CLOSED** (static) |
 | P2-E policy key | DDL C.4; §11.5 | **DESIGN CLOSED**; NOT RUN |
@@ -864,6 +865,8 @@ These rows extend §10.13; none has been executed.
 | Job | session job and legacy attachment job for the same version/provider | only one active job |
 | Role | PART A run as `nomi_migration` (NOCREATEROLE, no ADMIN OPTION) with correct/incorrect topology | correct: assertions pass, no REVOKE attempted; incorrect: raises |
 | Role | runtime member of maintenance / maintenance LOGIN / runtime superuser | PART A raises before DDL |
+| Role | operator without membership / with time-bound grant / after revoke | direct access denied / `SET ROLE` works and audit row written / denied again |
+| Role | runtime executes `SET ROLE nomi_maintenance` | denied |
 | Session | create with foreign membership, foreign product, model of another product, variant of another model | trigger / composite FK rejects |
 | Session | update purpose/product/model/variant/token/intent after insert | trigger rejects; only revoked_at/consumed fields move |
 | Session | complete after the product/model/variant no longer matches the session | function raises; session not consumed |
@@ -884,7 +887,7 @@ These rows extend §10.13; none has been executed.
 
 ### 11.11 Revision 4 status
 
-Revision 4 closes the listed blockers at the design and DDL level only. `CLAUDE-PR8-REV4-BACKFILL-REPAIR-001` replaced the invalid `unavailable` mapping in D.3 and added B.9–B.11. `CLAUDE-PR8-REV4-P1-REPAIR-002` removed the migration role's unexecutable REVOKE, added the session purpose/target binding with three validation points, and closed the P2 compatibility set (§11.12–§11.14). Both changed design documents only. Implementation remains **BLOCKED**: no DDL or migration has been executed, no scanner worker/provider exists, and every test in §10.13 and §11.10 — including the repair rows — is **NOT RUN**. Passing static review is not implementation or acceptance.
+Revision 4 closes the listed blockers at the design and DDL level only. `CLAUDE-PR8-REV4-BACKFILL-REPAIR-001` replaced the invalid `unavailable` mapping in D.3 and added B.9–B.11. `CLAUDE-PR8-REV4-P1-REPAIR-002` removed the migration role's unexecutable REVOKE, added the session purpose/target binding with three validation points, closed the P2 compatibility set, and defined the maintenance operator authorization path (§11.12–§11.16). Both changed design documents only. Implementation remains **BLOCKED**: no DDL or migration has been executed, no scanner worker/provider exists, and every test in §10.13 and §11.10 — including the repair rows — is **NOT RUN**. Passing static review is not implementation or acceptance.
 
 **Status:** DESIGN REVIEW READY — implementation BLOCKED; all tests NOT RUN.
 
@@ -900,8 +903,11 @@ Required bootstrap effect (run once by a superuser or authorized role administra
 CREATE ROLE nomi_migration   LOGIN NOCREATEROLE;
 CREATE ROLE nomi_runtime     LOGIN NOCREATEROLE;
 CREATE ROLE nomi_maintenance NOLOGIN;
+CREATE ROLE nomi_operator    LOGIN NOCREATEROLE NOSUPERUSER;
 -- Only when a prior grant exists; an administrator, never the migration:
 REVOKE nomi_maintenance FROM nomi_runtime;
+-- Time-bound, administrator-issued break-glass grant (never by the migration):
+-- GRANT nomi_maintenance TO nomi_operator;
 ```
 
 Privilege matrix:
@@ -911,6 +917,7 @@ Privilege matrix:
 | `nomi_migration` | yes | no | no | schema objects, SECURITY DEFINER functions | Alembic / DDL |
 | `nomi_runtime` | yes | no | no | nothing | FastAPI |
 | `nomi_maintenance` | no | no | n/a | nothing | audited `SET ROLE` only |
+| `nomi_operator` | yes | no | time-bound, admin-granted | nothing | human break-glass |
 
 PART A assertions (all fail-closed, before any DDL): all three roles exist; runtime is not a member of maintenance; maintenance is NOLOGIN; runtime is not superuser. If a role is missing or the membership is wrong, the migration stops and the runbook directs the administrator to fix the bootstrap; it does not self-repair.
 
@@ -974,3 +981,18 @@ Target ownership matrix:
 | 7. G.1 coverage | Unknown/conflicting/NULL/no-attachment cases were not all listed | G.1 adds conflicting-pair, NULL-status, live-job/no-job expectation branches | `0013`/`0003` status domains; D.3 mapping |
 | 8. Cross-job event replay | Unique event id could surface as an unhandled 500 | E.5 raises SQLSTATE `23505` for a visible cross-job event; the unique constraint arbitrates concurrency; API maps to 409 | `0006_attachment_scan_jobs.py:101`; `scanner_callbacks.py:74-90,199-202` |
 | R2. Terminal verdict bypass | Runtime column grant could write clean/infected and callback evidence | E.5a guard; runtime may only write dispatch state | `scan_jobs.py:claim/release`; `platform_supplier_applications` not involved |
+
+### 11.16 Maintenance role authorization path
+
+**Finding (ChatGPT REV5 spot-check P2).** The design lets E.1/E.2 use `current_user = 'nomi_maintenance'` for owner repair and version deletion, but the bootstrap only creates a NOLOGIN role. NOLOGIN alone is not an authorization design; the path by which an operator acquires that identity, and the audit around it, was undefined.
+
+**Design:**
+
+- Add a human-only `nomi_operator` LOGIN role (`NOCREATEROLE`, `NOSUPERUSER`, no table privileges of its own). It is **not** the API role and is never used by application code.
+- An administrator grants `nomi_operator` membership in `nomi_maintenance` only for a bounded repair window, and revokes it afterwards. No migration or application code grants this membership; `nomi_runtime` is never a member and cannot `SET ROLE nomi_maintenance` (PART A asserts this).
+- Operator procedure: connect as `nomi_operator` with a named `application_name`, `SET ROLE nomi_maintenance`, run the reviewed repair under a statement timeout, write an audit row, `RESET ROLE`, disconnect. Repair scripts are reviewed and stored with the incident/ticket, not improvised in the API.
+- Audit: before and after the repair the operator writes `platform_audit_event` (`action='file_asset.maintenance_repair'`, resource type/id, reason, request/ticket id, outcome) or an equivalent append-only maintenance log. PostgreSQL connection/statement logging captures `SET ROLE`; the audit row is the business record.
+- Least privilege: `nomi_maintenance` receives only the table/column privileges needed for the specific repair function (owner correction, version delete/repair, infected-state repair). It does not receive DDL, role management, or blanket `ALL` on application tables. SECURITY DEFINER functions stay owned by `nomi_migration`.
+- Revocation and restore drill: after the window, the administrator verifies `pg_auth_members` no longer contains the operator membership; a test asserts runtime cannot `SET ROLE nomi_maintenance`, and that the operator's direct table access fails without the role. The drill is repeated before production use.
+
+**Residual:** the operator role itself is a deployment/runbook artifact; this design defines the authorization and audit contract, not production identity issuance.
