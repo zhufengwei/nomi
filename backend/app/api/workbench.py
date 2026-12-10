@@ -277,7 +277,10 @@ async def search_enterprises(
                 WHERE e.record_status = 'active'
                   AND (
                     e.id = :enterprise_id
-                    OR d.visibility_scope = 'platform'
+                    OR (
+                      d.visibility_scope = 'platform'
+                      AND d.searchable_fields ? 'name'
+                    )
                   )
             ),
             enterprise_matches AS (

@@ -558,8 +558,16 @@ async def download_product_image(
     except (FileNotFoundError, ValueError):
         raise HTTPException(status_code=404, detail="Product image content not found") from None
     filename = quote(image["original_filename"] or "product-image")
+
+    def stream_file():
+        try:
+            while chunk := file_obj.read(1024 * 1024):
+                yield chunk
+        finally:
+            file_obj.close()
+
     return StreamingResponse(
-        file_obj,
+        stream_file(),
         media_type=image["mime_type"],
         headers={
             "Content-Disposition": f"inline; filename*=UTF-8''{filename}",
