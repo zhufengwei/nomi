@@ -151,11 +151,7 @@ export function WorkbenchShell({ children }: { children: React.ReactNode }) {
   const [platformAccessChecked, setPlatformAccessChecked] = useState(false);
 
   useEffect(() => {
-    if (loading || !account) {
-      setPlatformReviewAccess(false);
-      setPlatformAccessChecked(!loading);
-      return;
-    }
+    if (loading || !account) return;
     let active = true;
     apiFetch("platform/supplier-applications?limit=1")
       .then(() => { if (active) setPlatformReviewAccess(true); })
