@@ -19,24 +19,31 @@ interface ProductRow {
   updated_at: string;
 }
 
+interface ProductState {
+  enterpriseId: string | null;
+  items: ProductRow[];
+  error: string;
+}
+
 export default function ProductsPage() {
   const { selectedEnterpriseId } = useAuth();
-  const [items, setItems] = useState<ProductRow[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [state, setState] = useState<ProductState>({ enterpriseId: null, items: [], error: "" });
 
   useEffect(() => {
     if (!selectedEnterpriseId) return;
     let active = true;
-    setLoading(true);
-    setError("");
     apiFetch<{ items: ProductRow[] }>(`workbench/products?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`)
-      .then((data) => { if (active) setItems(data.items || []); })
-      .catch((reason: unknown) => { if (active) setError(apiErrorMessage(reason)); })
-      .finally(() => { if (active) setLoading(false); });
+      .then((data) => { if (active) setState({ enterpriseId: selectedEnterpriseId, items: data.items || [], error: "" }); })
+      .catch((reason: unknown) => {
+        if (active) setState({ enterpriseId: selectedEnterpriseId, items: [], error: apiErrorMessage(reason) });
+      });
     return () => { active = false; };
   }, [selectedEnterpriseId]);
 
+  const current = state.enterpriseId === selectedEnterpriseId;
+  const items = current ? state.items : [];
+  const loading = Boolean(selectedEnterpriseId && !current);
+  const error = current ? state.error : "";
   const columns: ColumnsType<ProductRow> = [
     { title: "产品名称", dataIndex: "product_name", key: "product_name", render: (value: string) => <strong>{value}</strong> },
     { title: "分类", dataIndex: "category_name", key: "category_name", render: (value?: string) => value || "未分类" },
