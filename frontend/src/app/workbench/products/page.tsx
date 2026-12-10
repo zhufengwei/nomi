@@ -62,6 +62,7 @@ export default function ProductsPage() {
   const { selectedEnterpriseId } = useAuth();
   const [state, setState] = useState<ProductState>({ enterpriseId: null, items: [], error: "" });
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
+  const [selectedProductEnterpriseId, setSelectedProductEnterpriseId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ProductDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
@@ -80,6 +81,7 @@ export default function ProductsPage() {
   async function openProduct(productId: string) {
     if (!selectedEnterpriseId) return;
     setSelectedProductId(productId);
+    setSelectedProductEnterpriseId(selectedEnterpriseId);
     setDetail(null);
     setDetailError("");
     setDetailLoading(true);
@@ -134,8 +136,8 @@ export default function ProductsPage() {
       </div>
       <Drawer
         title={detail?.product_name || "产品详情"}
-        open={Boolean(selectedProductId)}
-        onClose={() => { setSelectedProductId(null); setDetail(null); }}
+        open={Boolean(selectedProductId && selectedProductEnterpriseId === selectedEnterpriseId)}
+        onClose={() => { setSelectedProductId(null); setSelectedProductEnterpriseId(null); setDetail(null); }}
         width={760}
       >
         {detailLoading ? <Spin /> : detailError ? <Alert type="error" showIcon message={detailError} /> : detail ? (
