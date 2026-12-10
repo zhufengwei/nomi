@@ -48,7 +48,7 @@ interface ProductVariant {
   variant_id: string;
   variant_code?: string | null;
   variant_name?: string | null;
-  specifications: { attribute_name: string; attribute_value: string; unit_code?: string | null }[];
+  specifications: { attribute_name: string; attribute_value: string; unit_code?: string | null; sort_order?: number }[];
 }
 interface ProductModel {
   model_id: string;
@@ -114,6 +114,8 @@ export default function ProductsPage() {
   const [imageBusy, setImageBusy] = useState(false);
   const [pendingImage, setPendingImage] = useState<PendingImage | null>(null);
   const [structureOpen, setStructureOpen] = useState(false);
+  const [structureContextEnterpriseId, setStructureContextEnterpriseId] = useState<string | null>(null);
+  const [structureContextProductId, setStructureContextProductId] = useState<string | null>(null);
   const [structureBusy, setStructureBusy] = useState(false);
   const [modelDrafts, setModelDrafts] = useState<ModelDraft[]>([]);
   const [detailState, setDetailState] = useState<{
@@ -236,6 +238,8 @@ export default function ProductsPage() {
 
   function openStructureEditor() {
     if (!detail) return;
+    setStructureContextEnterpriseId(selectedEnterpriseId);
+    setStructureContextProductId(detail.product_id);
     setModelDrafts(detail.models.map((model) => ({
       model_id: model.model_id,
       model_code: model.model_code || "",
@@ -304,7 +308,7 @@ export default function ProductsPage() {
     } : model));
   }
   async function saveStructure() {
-    if (!selectedEnterpriseId || !detail || !canWrite) return;
+    if (!selectedEnterpriseId || structureContextEnterpriseId !== selectedEnterpriseId || structureContextProductId !== detail?.product_id || !detail || !canWrite) return;
     setStructureBusy(true);
     try {
       await apiFetch(`workbench/products/${detail.product_id}/structure`, {
@@ -335,6 +339,8 @@ export default function ProductsPage() {
         }),
       });
       setStructureOpen(false);
+      setStructureContextEnterpriseId(null);
+      setStructureContextProductId(null);
       await openProduct(detail.product_id);
       message.success("型号与规格已保存");
     } catch (reason) {
@@ -632,8 +638,8 @@ export default function ProductsPage() {
       </Drawer>
       <Modal
         title="编辑型号与规格"
-        open={structureOpen && selectedProductEnterpriseId === selectedEnterpriseId}
-        onCancel={() => setStructureOpen(false)}
+        open={structureOpen && structureContextEnterpriseId === selectedEnterpriseId && structureContextProductId === selectedProductId}
+        onCancel={() => { setStructureOpen(false); setStructureContextEnterpriseId(null); setStructureContextProductId(null); }}
         onOk={() => void saveStructure()}
         confirmLoading={structureBusy}
         okText="保存型号与规格"
