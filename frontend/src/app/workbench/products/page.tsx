@@ -582,7 +582,7 @@ export default function ProductsPage() {
     }
   }
 
-  async function updateImage(imageId: string, patch: { is_primary?: boolean }) {
+  async function updateImage(imageId: string, patch: { is_primary?: boolean; caption?: string | null; sort_order?: number }) {
     if (!selectedEnterpriseId || !detail) return;
     setImageBusy(true);
     try {
@@ -721,9 +721,15 @@ export default function ProductsPage() {
                     />
                     <div className="table-subtext">{item.caption || item.original_filename}</div>
                     {item.is_primary ? <Tag color="blue">主图</Tag> : null}
-                    {canWrite && <Space size={4}>
-                      {!item.is_primary && <Button size="small" type="link" loading={imageBusy} onClick={() => void updateImage(item.image_id, { is_primary: true })}>设为主图</Button>}
-                      <Button size="small" type="link" danger loading={imageBusy} onClick={() => void removeImage(item.image_id)}>删除</Button>
+                    {canWrite && <Space direction="vertical" size={4} style={{ width: "100%" }}>
+                      <Input key={`${item.image_id}-caption-${item.caption || ""}`} size="small" placeholder="图片说明" defaultValue={item.caption || ""}
+                        onBlur={(event) => { const value = event.target.value.trim(); if (value !== (item.caption || "")) void updateImage(item.image_id, { caption: value || null }); }} />
+                      <Input key={`${item.image_id}-order-${item.sort_order}`} size="small" type="number" aria-label="图片排序" defaultValue={item.sort_order}
+                        onBlur={(event) => { const value = Number.parseInt(event.target.value, 10); if (Number.isInteger(value) && value !== item.sort_order) void updateImage(item.image_id, { sort_order: value }); }} />
+                      <Space size={4}>
+                        {!item.is_primary && <Button size="small" type="link" loading={imageBusy} onClick={() => void updateImage(item.image_id, { is_primary: true })}>设为主图</Button>}
+                        <Button size="small" type="link" danger loading={imageBusy} onClick={() => void removeImage(item.image_id)}>删除</Button>
+                      </Space>
                     </Space>}
                   </div>
                 ))}
