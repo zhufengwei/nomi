@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal
@@ -64,6 +65,21 @@ class ProductStructureUpdate(BaseModel):
             raise ValueError("Duplicate model IDs are not allowed")
         if len(variant_ids) != len(set(variant_ids)):
             raise ValueError("Duplicate variant IDs are not allowed")
+        model_codes = [
+            item.model_code.strip().lower()
+            for item in self.models
+            if item.model_code and item.model_code.strip()
+        ]
+        if len(model_codes) != len(set(model_codes)):
+            raise ValueError("Duplicate model codes are not allowed")
+        for model in self.models:
+            variant_codes = [
+                item.variant_code.strip().lower()
+                for item in model.variants
+                if item.variant_code and item.variant_code.strip()
+            ]
+            if len(variant_codes) != len(set(variant_codes)):
+                raise ValueError("Duplicate variant codes are not allowed within a model")
         return self
 
 
@@ -76,6 +92,14 @@ class ProductMoqConfiguration(BaseModel):
     minimum_quantity: Decimal = Field(gt=0, max_digits=20, decimal_places=6)
     unit_code: str = Field(min_length=1, max_length=48)
     note: str | None = Field(default=None, max_length=500)
+
+    @field_validator("unit_code")
+    @classmethod
+    def normalize_unit_code(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("unit_code cannot be blank")
+        return normalized
 
     @model_validator(mode="after")
     def validate_variant_parent(self):
@@ -103,8 +127,16 @@ class ProductPriceTierConfiguration(BaseModel):
     @classmethod
     def normalize_currency_code(cls, value: str) -> str:
         normalized = value.strip().upper()
-        if len(normalized) != 3 or not normalized.isalpha():
-            raise ValueError("currency_code must be a three-letter code")
+        if not re.fullmatch(r"[A-Z]{3}", normalized):
+            raise ValueError("currency_code must be a three-letter ISO code")
+        return normalized
+
+    @field_validator("price_unit_code")
+    @classmethod
+    def normalize_price_unit_code(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("price_unit_code cannot be blank")
         return normalized
 
     @model_validator(mode="after")
