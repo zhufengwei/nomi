@@ -261,8 +261,8 @@ export default function EnrollmentPage() {
       message.error("仅支持 PDF、JPEG、PNG 文件");
       return;
     }
-    if (selectedFile.size > 100 * 1024 * 1024) {
-      message.error("文件不能超过 100 MB");
+    if (selectedFile.size > 20 * 1024 * 1024) {
+      message.error("文件不能超过 20 MB");
       return;
     }
     setUploading(true);
@@ -419,7 +419,7 @@ export default function EnrollmentPage() {
                   </Row>
                   <Divider />
                   <div className="attachment-toolbar">
-                    <div><Typography.Title level={5}>本步骤附件</Typography.Title><Typography.Text type="secondary">PDF、JPEG、PNG；上传后须扫描 clean 才可下载。</Typography.Text></div>
+                    <div><Typography.Title level={5}>本步骤附件</Typography.Title><Typography.Text type="secondary">PDF、JPEG、PNG，最大 20 MB；上传后须扫描 clean 才可下载。</Typography.Text></div>
                     {editable && <Space><input className="file-input" type="file" accept=".pdf,image/jpeg,image/png" onChange={(event) => setSelectedFile(event.target.files?.[0] || null)} /><Button disabled={!selectedFile} loading={uploading} onClick={() => void uploadAttachment()}>上传附件</Button></Space>}
                   </div>
                   <List
