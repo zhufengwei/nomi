@@ -32,6 +32,15 @@
 --   legacy_unverified); prechecks B.9-B.11 assert the domain, reject NULL
 --   statuses and reject 'deleted' without deleted_at.
 --
+-- Revision 4 repair 2 (CLAUDE-PR8-REV4-P1-REPAIR-002, 2026-12-11):
+--   P1-2 remove the role REVOKE the migration role cannot execute; PART A now
+--        only asserts, bootstrap owns membership.
+--   P1-3 add purpose/product/model/variant to the session, creation guard E.3a,
+--        completion re-validation and target ids in the return value.
+--   P2   deployment staging, callback/enqueue contract, legacy projection,
+--        B.4 NULL digest, E.6 nullable MIME, no duplicate version index,
+--        expanded G.1, cross-job event conflict, E.5a terminal guard.
+--
 -- Every test implied by this file is NOT RUN. No database was connected.
 
 -- ===========================================================================
@@ -74,8 +83,30 @@ BEGIN
 END;
 $$;
 
--- Explicitly remove any accidental membership; idempotent and safe to rerun.
-REVOKE nomi_maintenance FROM nomi_runtime;
+-- A.2 Role membership is NOT changed by this migration.
+-- nomi_migration is NOCREATEROLE and has no ADMIN OPTION on nomi_maintenance,
+-- so a REVOKE here would abort the migration with "permission denied to revoke
+-- role" before any DDL ran. The DO block above is fail-closed: if the topology
+-- is wrong, the migration stops and an authorized role administrator fixes the
+-- bootstrap. The migration never grants or revokes role membership.
+--
+-- Bootstrap (run once by a superuser or a role with CREATEROLE/ADMIN OPTION,
+-- before this migration; names are environment constants):
+--   CREATE ROLE nomi_migration LOGIN;
+--   CREATE ROLE nomi_runtime   LOGIN;
+--   CREATE ROLE nomi_maintenance NOLOGIN;
+--   -- no membership for runtime; maintenance is used only through audited
+--   -- SET ROLE by the migration owner, never by the API role.
+--
+-- Privilege matrix (see the design document §11.12):
+--   role              login  createrole  member of maintenance  used by
+--   nomi_migration    yes    no          no                    Alembic/DDL owner
+--   nomi_runtime      yes    no          no                    API
+--   nomi_maintenance  no     no          n/a                   audited SET ROLE
+--
+-- Deployment order is a hard gate (§11.13): schema/function rollout, API
+-- cutover, then E.1 INSERT guard and PART F revokes. Never enable the guard
+-- while the legacy runtime INSERT path is still live.
 
 -- ===========================================================================
 -- PART B — Executable prechecks (run read-only before the corresponding step)
@@ -196,7 +227,12 @@ BEGIN
 END;
 $$;
 
--- B.4 version digest must be present and equal to every attachment/job digest.
+-- B.4 digest policy. A version referenced by any scan job, or by an attachment
+-- whose scan_status is not not_scanned, must have a non-NULL sha256 equal to
+-- every reference. A not_scanned/legacy_unverified attachment may start with a
+-- NULL version digest (design §9.6: legacy not_scanned); a non-NULL digest must
+-- still agree everywhere. This reconciles B.4 with D.3 instead of aborting on
+-- every legacy row.
 DO $$
 DECLARE
     bad integer;
@@ -210,11 +246,19 @@ BEGIN
          AND a.deleted_at IS NULL
         LEFT JOIN supplier_attachment_scan_job j
           ON j.file_asset_version_id = v.id
-        WHERE (a.id IS NOT NULL OR j.id IS NOT NULL)
-          AND (
-              v.sha256 IS NULL
-              OR a.sha256 IS DISTINCT FROM v.sha256
-              OR j.object_sha256 IS DISTINCT FROM v.sha256
+        WHERE (
+              j.id IS NOT NULL
+              AND (v.sha256 IS NULL OR j.object_sha256 IS DISTINCT FROM v.sha256)
+          )
+          OR (
+              a.id IS NOT NULL
+              AND a.scan_status <> 'not_scanned'
+              AND (v.sha256 IS NULL OR a.sha256 IS DISTINCT FROM v.sha256)
+          )
+          OR (
+              a.id IS NOT NULL
+              AND v.sha256 IS NOT NULL
+              AND a.sha256 IS DISTINCT FROM v.sha256
           )
     )
     SELECT count(*), string_agg(version_id::text, ',' ORDER BY version_id)
@@ -441,6 +485,14 @@ $$;
 CREATE TABLE enterprise_upload_session (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     enterprise_id UUID NOT NULL REFERENCES enterprise(id) ON DELETE RESTRICT,
+    -- Purpose and target are part of the immutable intent. Phase 1 supports
+    -- product images only; a future purpose requires a forward migration and
+    -- its own ownership rules. The composite FK proves the product belongs to
+    -- the session enterprise; the model/variant FKs prove the hierarchy.
+    purpose VARCHAR(40) NOT NULL,
+    product_id UUID NOT NULL,
+    model_id UUID,
+    variant_id UUID,
     token_hash CHAR(64) NOT NULL UNIQUE,
     provider_id VARCHAR(120) NOT NULL,
     asset_id UUID REFERENCES file_asset(id) ON DELETE RESTRICT,
@@ -461,11 +513,31 @@ CREATE TABLE enterprise_upload_session (
     CONSTRAINT ck_upload_session_digest CHECK (object_sha256 ~ '^[0-9a-f]{64}$'),
     CONSTRAINT ck_upload_session_size CHECK (byte_size > 0),
     CONSTRAINT ck_upload_session_mime CHECK (detected_mime_type IN ('application/pdf', 'image/jpeg', 'image/png')),
+    CONSTRAINT ck_upload_session_purpose CHECK (purpose = 'product_image'),
+    CONSTRAINT ck_upload_session_image_mime CHECK (
+        purpose <> 'product_image'
+        OR detected_mime_type IN ('image/jpeg', 'image/png')
+    ),
+    CONSTRAINT ck_upload_session_target_hierarchy CHECK (
+        variant_id IS NULL OR model_id IS NOT NULL
+    ),
     CONSTRAINT ck_upload_session_expiry CHECK (expires_at > created_at),
     CONSTRAINT ck_upload_session_consumed CHECK (
         (consumed_at IS NULL AND consumed_asset_id IS NULL AND consumed_version_id IS NULL)
         OR (consumed_at IS NOT NULL AND consumed_asset_id IS NOT NULL AND consumed_version_id IS NOT NULL)
-    )
+    ),
+    CONSTRAINT fk_upload_session_product_enterprise
+        FOREIGN KEY (product_id, enterprise_id)
+        REFERENCES product(id, enterprise_id)
+        ON DELETE RESTRICT,
+    CONSTRAINT fk_upload_session_model_product
+        FOREIGN KEY (model_id, product_id)
+        REFERENCES product_model(id, product_id)
+        ON DELETE RESTRICT,
+    CONSTRAINT fk_upload_session_variant_model
+        FOREIGN KEY (variant_id, model_id)
+        REFERENCES product_variant(id, model_id)
+        ON DELETE RESTRICT
 );
 
 CREATE INDEX ix_upload_session_enterprise
@@ -485,15 +557,15 @@ CREATE INDEX ix_file_asset_owner_enterprise
     ON file_asset (owner_enterprise_id, created_at DESC)
     WHERE owner_enterprise_id IS NOT NULL;
 
--- C.3 immutable version metadata and version sequence.
+-- C.3 immutable version metadata. The bootstrap schema already has
+-- UNIQUE (file_asset_id, version_no) (sql/0003_003_...sql:135), so this design
+-- does not create a duplicate unique index. B.7 still runs as a defensive
+-- assertion before the completion function relies on that constraint.
 ALTER TABLE file_asset_version
     ADD COLUMN original_name VARCHAR(255);
 
 ALTER TABLE file_asset_version
     ADD COLUMN detected_mime_type VARCHAR(160);
-
-CREATE UNIQUE INDEX uq_file_asset_version_no
-    ON file_asset_version (file_asset_id, version_no);
 
 -- C.4 canonical version scan state. Phase 1 has exactly one scan policy, so the
 -- primary key is the version id and policy_code is constrained to 'default_v1'.
@@ -776,6 +848,11 @@ BEGIN
 END;
 $$;
 
+-- DEPLOYMENT GATE: create this trigger only after the API no longer inserts
+-- file_asset rows through nomi_runtime (stage 3, after the completion-function
+-- cutover). Enabling it in the same release as the schema while the legacy
+-- upload path still runs as nomi_runtime would make every legacy upload fail
+-- with 500. See §11.13.
 CREATE TRIGGER trg_guard_file_asset_owner
     BEFORE INSERT OR UPDATE ON file_asset
     FOR EACH ROW
@@ -811,6 +888,89 @@ CREATE TRIGGER trg_file_asset_version_immutable
     BEFORE UPDATE OR DELETE ON file_asset_version
     FOR EACH ROW
     EXECUTE FUNCTION nomi_reject_file_asset_version_mutation();
+
+-- E.3a upload-session intent guard. Creation and retargeting are separate
+-- concerns: the session row is the authoritative purpose/target binding, so an
+-- API bug or a compromised runtime cannot create a session for another
+-- enterprise or product, nor retarget an existing session after validation.
+-- The composite FKs re-check product/model/variant ownership and hierarchy;
+-- this trigger additionally proves the creator's active writer membership.
+CREATE OR REPLACE FUNCTION nomi_guard_upload_session()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        IF current_user NOT IN ('nomi_migration', 'nomi_maintenance') THEN
+            IF NEW.enterprise_id IS DISTINCT FROM OLD.enterprise_id
+               OR NEW.purpose IS DISTINCT FROM OLD.purpose
+               OR NEW.product_id IS DISTINCT FROM OLD.product_id
+               OR NEW.model_id IS DISTINCT FROM OLD.model_id
+               OR NEW.variant_id IS DISTINCT FROM OLD.variant_id
+               OR NEW.token_hash IS DISTINCT FROM OLD.token_hash
+               OR NEW.provider_id IS DISTINCT FROM OLD.provider_id
+               OR NEW.asset_id IS DISTINCT FROM OLD.asset_id
+               OR NEW.storage_key IS DISTINCT FROM OLD.storage_key
+               OR NEW.object_sha256 IS DISTINCT FROM OLD.object_sha256
+               OR NEW.byte_size IS DISTINCT FROM OLD.byte_size
+               OR NEW.detected_mime_type IS DISTINCT FROM OLD.detected_mime_type
+               OR NEW.original_name IS DISTINCT FROM OLD.original_name
+               OR NEW.created_by_account_id IS DISTINCT FROM OLD.created_by_account_id
+               OR NEW.created_by_membership_id IS DISTINCT FROM OLD.created_by_membership_id
+               OR NEW.expires_at IS DISTINCT FROM OLD.expires_at
+               OR NEW.consumed_at IS DISTINCT FROM OLD.consumed_at
+               OR NEW.consumed_asset_id IS DISTINCT FROM OLD.consumed_asset_id
+               OR NEW.consumed_version_id IS DISTINCT FROM OLD.consumed_version_id
+            THEN
+                RAISE EXCEPTION 'upload session intent is immutable after creation';
+            END IF;
+        END IF;
+        RETURN NEW;
+    END IF;
+
+    IF NEW.purpose <> 'product_image' THEN
+        RAISE EXCEPTION 'unsupported upload session purpose: %', NEW.purpose;
+    END IF;
+    IF NEW.detected_mime_type NOT IN ('image/jpeg', 'image/png') THEN
+        RAISE EXCEPTION 'product_image session requires an image MIME type';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1
+        FROM enterprise_membership m
+        WHERE m.id = NEW.created_by_membership_id
+          AND m.user_account_id = NEW.created_by_account_id
+          AND m.enterprise_id = NEW.enterprise_id
+          AND m.membership_status = 'active'
+          AND m.membership_role IN ('owner', 'admin', 'editor')
+    ) THEN
+        RAISE EXCEPTION
+            'upload session requires an active writer membership for the session enterprise';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1
+        FROM enterprise e
+        WHERE e.id = NEW.enterprise_id
+          AND e.record_status = 'active'
+    ) THEN
+        RAISE EXCEPTION 'upload session enterprise must be active';
+    END IF;
+    IF NEW.product_id IS NULL OR NOT EXISTS (
+        SELECT 1
+        FROM product p
+        WHERE p.id = NEW.product_id
+          AND p.enterprise_id = NEW.enterprise_id
+    ) THEN
+        RAISE EXCEPTION
+            'upload session product must belong to the session enterprise';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_guard_upload_session
+    BEFORE INSERT OR UPDATE ON enterprise_upload_session
+    FOR EACH ROW
+    EXECUTE FUNCTION nomi_guard_upload_session();
 
 -- E.3 digest guards: an attachment or job pointing at a version must carry the
 -- version's exact digest, and a NULL version digest is never eligible.
@@ -874,7 +1034,15 @@ CREATE OR REPLACE FUNCTION nomi_complete_upload_session(
     p_byte_size bigint,
     p_detected_mime_type text,
     p_original_name text
-) RETURNS TABLE (asset_id uuid, version_id uuid, scan_job_id uuid)
+) RETURNS TABLE (
+    asset_id uuid,
+    version_id uuid,
+    scan_job_id uuid,
+    purpose text,
+    product_id uuid,
+    model_id uuid,
+    variant_id uuid
+)
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, public
@@ -930,9 +1098,50 @@ BEGIN
     END IF;
 
     IF NOT EXISTS (
-        SELECT 1 FROM enterprise e WHERE e.id = v_session.enterprise_id
+        SELECT 1
+        FROM enterprise e
+        WHERE e.id = v_session.enterprise_id
+          AND e.record_status = 'active'
     ) THEN
-        RAISE EXCEPTION 'session enterprise no longer exists';
+        RAISE EXCEPTION 'session enterprise is no longer active';
+    END IF;
+
+    -- Re-validate the immutable target at consumption time. The session FKs
+    -- already prove ownership and hierarchy at creation; this re-read closes a
+    -- later product/model/variant change and gives a stable error instead of a
+    -- foreign-key failure in the caller transaction.
+    IF v_session.purpose <> 'product_image' THEN
+        RAISE EXCEPTION 'unsupported upload session purpose: %', v_session.purpose;
+    END IF;
+    IF p_detected_mime_type NOT IN ('image/jpeg', 'image/png') THEN
+        RAISE EXCEPTION 'product_image completion requires an image MIME type';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1
+        FROM product p
+        WHERE p.id = v_session.product_id
+          AND p.enterprise_id = v_session.enterprise_id
+    ) THEN
+        RAISE EXCEPTION
+            'session product no longer belongs to the session enterprise';
+    END IF;
+    IF v_session.model_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1
+        FROM product_model pm
+        WHERE pm.id = v_session.model_id
+          AND pm.product_id = v_session.product_id
+    ) THEN
+        RAISE EXCEPTION
+            'session model no longer belongs to the session product';
+    END IF;
+    IF v_session.variant_id IS NOT NULL AND NOT EXISTS (
+        SELECT 1
+        FROM product_variant pv
+        WHERE pv.id = v_session.variant_id
+          AND pv.model_id = v_session.model_id
+    ) THEN
+        RAISE EXCEPTION
+            'session variant no longer belongs to the session model';
     END IF;
 
     IF v_session.asset_id IS NOT NULL THEN
@@ -972,6 +1181,10 @@ BEGIN
         (file_asset_version_id, scan_status, availability_status, policy_code)
     VALUES (v_version_id, 'pending', 'unavailable', 'default_v1');
 
+    -- Identity is version-scoped: provider:version:policy:attempt. attachment_id
+    -- is NOT part of the key and is NULL for session jobs. The legacy application
+    -- helper keeps its historical key for existing rows only; new enqueues from
+    -- both the session path and the legacy adapter must converge on this key.
     v_idempotency_key := encode(
         sha256(convert_to(
             v_session.provider_id || ':' || v_version_id::text || ':default_v1:' ||
@@ -992,7 +1205,10 @@ BEGIN
         consumed_version_id = v_version_id
     WHERE id = v_session.id;
 
-    RETURN QUERY SELECT v_asset_id, v_version_id, v_job_id;
+    RETURN QUERY SELECT
+        v_asset_id, v_version_id, v_job_id,
+        v_session.purpose::text, v_session.product_id,
+        v_session.model_id, v_session.variant_id;
 END;
 $$;
 
@@ -1008,6 +1224,12 @@ GRANT EXECUTE ON FUNCTION nomi_complete_upload_session(text, uuid, text, text, b
 -- SECURITY DEFINER function, called by the authenticated callback handler.
 -- The scanner service is external and only submits signed verdicts; it receives
 -- no database write role.
+--
+-- Callback contract: attachment_id is optional. It must be NULL for a
+-- session-only job (job.attachment_id IS NULL) and must equal the job's value
+-- when present; it is not part of the job identity. The legacy attachment
+-- projection is derived from file_asset_version_id, so a session job can update
+-- every non-deleted attachment of that version (zero or one in practice).
 CREATE OR REPLACE FUNCTION nomi_apply_scan_verdict(
     p_job_id uuid,
     p_provider_id text,
@@ -1043,6 +1265,21 @@ BEGIN
     IF NOT FOUND THEN
         RAISE EXCEPTION 'scan job not found';
     END IF;
+
+    -- A callback event id is globally unique across jobs. A replay for a
+    -- different job is a stable conflict (SQLSTATE 23505), mapped by the API to
+    -- 409; it must not surface as an unhandled 500. Under concurrency the
+    -- uq_supplier_scan_job_callback_event constraint is the final arbiter.
+    IF EXISTS (
+        SELECT 1
+        FROM supplier_attachment_scan_job other
+        WHERE other.callback_event_id = p_event_id
+          AND other.id <> v_job.id
+    ) THEN
+        RAISE EXCEPTION 'scanner event id already used by another job'
+            USING ERRCODE = '23505';
+    END IF;
+
     IF v_job.provider_id <> p_provider_id THEN
         RAISE EXCEPTION 'scan job provider mismatch';
     END IF;
@@ -1136,22 +1373,34 @@ BEGIN
     WHERE file_asset_version_scan_state.scan_status <> 'infected'
        OR EXCLUDED.scan_status = 'infected';
 
-    UPDATE supplier_application_attachment
-    SET attachment_status = CASE p_verdict
-                                WHEN 'clean' THEN 'available'
-                                WHEN 'malicious' THEN 'quarantined'
-                                ELSE 'pending_validation'
-                            END,
-        scan_status = CASE p_verdict
-                          WHEN 'clean' THEN 'clean'
-                          WHEN 'malicious' THEN 'infected'
-                          ELSE 'error'
-                      END,
-        verified_at = CASE WHEN p_verdict = 'clean' THEN now() ELSE NULL END
-    WHERE file_asset_version_id = v_job.file_asset_version_id
-      AND deleted_at IS NULL
-      AND attachment_status = 'pending_validation'
-      AND scan_status = 'pending';
+    -- Projection rules:
+    --  * malicious: every non-deleted attachment of the version is quarantined,
+    --    regardless of its previous projection (security override).
+    --  * clean/error: only pending_validation and legacy_unverified history rows
+    --    follow the verdict. available/rejected/deleted history is not
+    --    rewritten by this function; a later reviewed repair owns those cases.
+    IF p_verdict = 'malicious' THEN
+        UPDATE supplier_application_attachment
+        SET attachment_status = 'quarantined',
+            scan_status = 'infected',
+            verified_at = NULL
+        WHERE file_asset_version_id = v_job.file_asset_version_id
+          AND deleted_at IS NULL;
+    ELSE
+        UPDATE supplier_application_attachment
+        SET attachment_status = CASE p_verdict
+                                    WHEN 'clean' THEN 'available'
+                                    ELSE 'pending_validation'
+                                END,
+            scan_status = CASE p_verdict
+                              WHEN 'clean' THEN 'clean'
+                              ELSE 'error'
+                          END,
+            verified_at = CASE WHEN p_verdict = 'clean' THEN now() ELSE NULL END
+        WHERE file_asset_version_id = v_job.file_asset_version_id
+          AND deleted_at IS NULL
+          AND attachment_status IN ('pending_validation', 'legacy_unverified');
+    END IF;
 
     RETURN QUERY SELECT v_scan_status, v_availability;
 END;
@@ -1164,8 +1413,52 @@ REVOKE ALL ON FUNCTION nomi_apply_scan_verdict(uuid, text, text, text, text, tex
 GRANT EXECUTE ON FUNCTION nomi_apply_scan_verdict(uuid, text, text, text, text, text, text, bigint)
     TO nomi_runtime;
 
+-- E.5a terminal-verdict guard. nomi_runtime keeps column-level UPDATE on the
+-- job table for claim/lease/dispatch bookkeeping, but must never be able to
+-- write a clean/infected verdict or callback evidence directly. Only the
+-- SECURITY DEFINER verdict function (current_user = nomi_migration) may do so.
+-- Dispatch recovery may still set status queued/submitted/error without a
+-- verdict; that is delivery state, not scan approval.
+-- DEPLOYMENT GATE: enable this trigger only after the callback handler calls
+-- nomi_apply_scan_verdict (stage 3). The current legacy handler writes the job
+-- directly and would fail closed with 500 if the trigger ran first.
+CREATE OR REPLACE FUNCTION nomi_guard_scan_job_terminal_state()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF current_user NOT IN ('nomi_migration', 'nomi_maintenance') THEN
+        IF NEW.status IN ('clean', 'infected')
+           OR NEW.verdict IN ('clean', 'malicious')
+        THEN
+            RAISE EXCEPTION
+                'terminal scan verdict may only be written by nomi_apply_scan_verdict';
+        END IF;
+        IF NEW.callback_event_id IS DISTINCT FROM OLD.callback_event_id
+           OR NEW.callback_received_at IS DISTINCT FROM OLD.callback_received_at
+           OR NEW.callback_timestamp IS DISTINCT FROM OLD.callback_timestamp
+           OR NEW.callback_body_sha256 IS DISTINCT FROM OLD.callback_body_sha256
+        THEN
+            RAISE EXCEPTION
+                'callback evidence may only be written by nomi_apply_scan_verdict';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_guard_scan_job_terminal_state
+    BEFORE UPDATE ON supplier_attachment_scan_job
+    FOR EACH ROW
+    EXECUTE FUNCTION nomi_guard_scan_job_terminal_state();
+
 -- E.6 product-image trigger validated against canonical owner/state, not an
--- attachment. The existing trigger name is reused with a new body.
+-- attachment. The existing trigger name is reused with a new body. The trigger
+-- also proves the product/model/variant target belongs to the same enterprise;
+-- binding is therefore not the first time target ownership is checked.
+-- detected_mime_type is nullable for legacy versions: the immutable version
+-- value wins when present, otherwise the historical product_image snapshot is
+-- the compatibility fallback. New sessions always carry the detected value.
 CREATE OR REPLACE FUNCTION nomi_validate_product_image_asset()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -1180,11 +1473,25 @@ BEGIN
          AND version.storage_key = NEW.storage_key
         JOIN file_asset_version_scan_state AS scan
           ON scan.file_asset_version_id = version.id
+        JOIN product AS product_row
+          ON product_row.id = NEW.product_id
+         AND product_row.enterprise_id = NEW.enterprise_id
+        LEFT JOIN product_model AS model_row
+          ON model_row.id = NEW.model_id
+         AND model_row.product_id = NEW.product_id
+        LEFT JOIN product_variant AS variant_row
+          ON variant_row.id = NEW.variant_id
+         AND variant_row.model_id = NEW.model_id
         WHERE asset.id = NEW.file_asset_id
           AND asset.ownership_scope = 'enterprise_owned'
           AND asset.owner_enterprise_id = NEW.enterprise_id
           AND asset.archived_at IS NULL
-          AND version.detected_mime_type IN ('image/jpeg', 'image/png')
+          AND NEW.enterprise_id IS NOT NULL
+          AND (NEW.model_id IS NULL OR model_row.id IS NOT NULL)
+          AND (NEW.variant_id IS NULL OR variant_row.id IS NOT NULL)
+          AND (NEW.variant_id IS NULL OR NEW.model_id IS NOT NULL)
+          AND COALESCE(version.detected_mime_type, NEW.mime_type)
+              IN ('image/jpeg', 'image/png')
           AND scan.scan_status = 'clean'
           AND scan.availability_status = 'available'
     ) THEN
@@ -1243,14 +1550,23 @@ GRANT UPDATE (status, verdict, dispatch_attempts, lease_expires_at,
               last_dispatch_error, updated_at)
     ON supplier_attachment_scan_job TO nomi_runtime;
 
--- Rollout ordering (hard gate):
---   1. create roles/functions and the session table;
---   2. deploy the API that creates sessions and calls the completion function;
---   3. switch legacy upload writers to the shared completion service;
---   4. only then apply the revokes above in a forward migration.
--- Revoking before the code cutover breaks the current upload path. The revoke
--- and the writer cutover ship in the same release or a short dual-compatible
--- window where runtime keeps only the function grant.
+-- Rollout ordering (hard gate; see §11.13). A single migration cannot both add
+-- the guard/revokes and keep the legacy runtime path alive:
+--   stage 1 (this file's schema/functions except E.1/E.5a/F):
+--     create the session table, canonical state, completion/verdict functions
+--     and grants; legacy upload and callback paths continue to run.
+--   stage 2 (application release):
+--     create sessions through the new API, call the completion function, route
+--     product-image binding through the session target, call the verdict
+--     function from the callback handler.
+--   stage 3 (forward migration):
+--     create trg_guard_file_asset_owner and trg_guard_scan_job_terminal_state,
+--     then apply the revokes above, in the same release as the cutover.
+-- Enabling E.1 or E.5a before the code cutover makes the legacy path fail
+-- closed with 500; revoking before the cutover makes it fail with 42501.
+-- nomi_runtime never receives INSERT on file_asset/version or UPDATE on the
+-- canonical state. Its job-table UPDATE remains for claim/lease/dispatch only;
+-- the E.5a trigger blocks clean/infected verdicts and callback evidence.
 
 -- ===========================================================================
 -- PART G — Reconciliation queries (read-only; run before enabling readers)
@@ -1279,6 +1595,27 @@ HAVING s.scan_status IS NULL
     -- scan state came from an unrecognized or conflicting pair in D.3 and must
     -- be reviewed before readers are enabled.
     OR (s.scan_status = 'unknown' AND count(a.id) > 0)
+    -- More than one distinct projection pair means a conflicting legacy row.
+    OR (count(DISTINCT (a.scan_status, a.attachment_status))
+        FILTER (WHERE a.id IS NOT NULL) > 1)
+    -- NULL statuses are impossible after B.10 but remain a reconciliation row.
+    OR (count(*) FILTER (
+            WHERE a.id IS NOT NULL
+              AND (a.scan_status IS NULL OR a.attachment_status IS NULL)) > 0)
+    -- No attachment but a live job must be canonical pending.
+    OR (count(a.id) = 0
+        AND EXISTS (
+            SELECT 1 FROM supplier_attachment_scan_job j
+            WHERE j.file_asset_version_id = v.id
+              AND j.status IN ('queued', 'submitted'))
+        AND s.scan_status IS DISTINCT FROM 'pending')
+    -- No attachment and no live job must be canonical not_scanned.
+    OR (count(a.id) = 0
+        AND NOT EXISTS (
+            SELECT 1 FROM supplier_attachment_scan_job j
+            WHERE j.file_asset_version_id = v.id
+              AND j.status IN ('queued', 'submitted'))
+        AND s.scan_status IS DISTINCT FROM 'not_scanned')
 ORDER BY v.id;
 
 -- G.2 product images whose canonical binding no longer validates.
@@ -1323,5 +1660,12 @@ WHERE j.status IN ('clean', 'infected', 'error')
 --   * conflicting prechecks raise and abort;
 --   * the backfill is deterministic and rerunnable with stable counts;
 --   * duplicate active jobs per (version, provider) are rejected;
---   * repeated callbacks are idempotent, changed evidence conflicts;
---   * relation exactly-one-target and unique keys are enforced.
+--   * repeated callbacks are idempotent, changed evidence conflicts, and an
+--     event id reused by another job returns a stable 409/23505;
+--   * relation exactly-one-target and unique keys are enforced;
+--   * PART A passes as nomi_migration without CREATEROLE/ADMIN OPTION, and
+--     raises for a wrong membership instead of attempting a REVOKE;
+--   * session creation rejects a foreign membership/product/model/variant and
+--     the intent cannot be retargeted; completion re-validates the target;
+--   * E.5a rejects runtime writes of clean/infected verdicts and callback
+--     evidence while still allowing queued/submitted/error dispatch state.
