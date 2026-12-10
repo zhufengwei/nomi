@@ -431,6 +431,73 @@ async def create_equipment(
     return equipment
 
 
+@router.put("/{factory_id}/equipment/{equipment_id}")
+async def update_equipment(
+    factory_id: UUID,
+    equipment_id: UUID,
+    payload: EquipmentUpdate,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    await _require_writer(session, account["id"], payload.enterprise_id)
+    await _require_factory_access(session, payload.enterprise_id, factory_id)
+    if payload.facility_id is not None:
+        facility = await session.execute(
+            text(
+                """
+                SELECT 1 FROM factory_profile_facility
+                WHERE factory_profile_id = :factory_id
+                  AND facility_id = :facility_id
+                  AND relation_status = 'active'
+                """
+            ),
+            {"factory_id": factory_id, "facility_id": payload.facility_id},
+        )
+        if facility.scalar_one_or_none() is None:
+            raise HTTPException(status_code=422, detail="Facility does not belong to this factory")
+
+    async with session.begin():
+        result = await session.execute(
+            text(
+                """
+                UPDATE factory_equipment_profile
+                SET facility_id = :facility_id,
+                    equipment_category = :equipment_category,
+                    equipment_name = :equipment_name,
+                    brand = :brand,
+                    model = :model,
+                    quantity = :quantity,
+                    equipment_source = :equipment_source,
+                    equipment_status = :equipment_status,
+                    notes = :notes,
+                    updated_at = now()
+                WHERE id = :equipment_id
+                  AND factory_profile_id = :factory_id
+                RETURNING id::text AS equipment_id, facility_id::text AS facility_id,
+                          equipment_category, equipment_name, brand, model, quantity,
+                          equipment_source, equipment_status, notes, created_at, updated_at
+                """
+            ),
+            {
+                "equipment_id": equipment_id,
+                "factory_id": factory_id,
+                "facility_id": payload.facility_id,
+                "equipment_category": payload.equipment_category.strip(),
+                "equipment_name": payload.equipment_name.strip(),
+                "brand": payload.brand,
+                "model": payload.model,
+                "quantity": payload.quantity,
+                "equipment_source": payload.equipment_source,
+                "equipment_status": payload.equipment_status,
+                "notes": payload.notes,
+            },
+        )
+        equipment = result.mappings().one_or_none()
+        if equipment is None:
+            raise HTTPException(status_code=404, detail="Equipment record not found")
+    return dict(equipment)
+
+
 @router.get("/{factory_id}/capacity")
 async def list_capacity(
     factory_id: UUID,
