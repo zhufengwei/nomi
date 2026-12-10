@@ -1,5 +1,5 @@
 import re
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -42,16 +42,9 @@ class ProductStructureUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enterprise_id: UUID
-    expected_updated_at: datetime
+    expected_configuration_version: int = Field(ge=1)
     factory_relations: list[FactoryProductRelation] = Field(min_length=1)
     models: list[ProductModelConfiguration] = Field(default_factory=list)
-
-    @field_validator("expected_updated_at")
-    @classmethod
-    def require_aware_version(cls, value: datetime) -> datetime:
-        if value.tzinfo is None:
-            raise ValueError("expected_updated_at must include a timezone")
-        return value
 
     @model_validator(mode="after")
     def reject_duplicate_ids(self):
@@ -158,16 +151,9 @@ class ProductCommercialTermsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enterprise_id: UUID
-    expected_updated_at: datetime
+    expected_configuration_version: int = Field(ge=1)
     moqs: list[ProductMoqConfiguration] = Field(default_factory=list)
     price_tiers: list[ProductPriceTierConfiguration] = Field(default_factory=list)
-
-    @field_validator("expected_updated_at")
-    @classmethod
-    def require_aware_version(cls, value: datetime) -> datetime:
-        if value.tzinfo is None:
-            raise ValueError("expected_updated_at must include a timezone")
-        return value
 
     @model_validator(mode="after")
     def reject_duplicate_term_ids(self):
@@ -182,45 +168,61 @@ class ProductCommercialTermsUpdate(BaseModel):
         return self
 
 
-async def _lock_product_version(
+async def _claim_product_version(
     session: AsyncSession,
     product_id: UUID,
     enterprise_id: UUID,
-    expected_updated_at: datetime,
-) -> datetime:
+    expected_configuration_version: int,
+) -> dict[str, Any]:
+    """Atomically claim one product configuration revision.
+
+    The conditional UPDATE both locks the product row and increments the
+    monotonic revision. Child-table writes share the same transaction, so a
+    conflict or later failure rolls the revision back with the whole change.
+    """
     result = await session.execute(
         text(
             """
-            SELECT updated_at
+            UPDATE product
+            SET updated_at = now(),
+                configuration_version = configuration_version + 1
+            WHERE id = :product_id
+              AND enterprise_id = :enterprise_id
+              AND configuration_version = :expected_version
+            RETURNING updated_at, configuration_version
+            """
+        ),
+        {
+            "product_id": product_id,
+            "enterprise_id": enterprise_id,
+            "expected_version": expected_configuration_version,
+        },
+    )
+    row = result.mappings().one_or_none()
+    if row is not None:
+        return dict(row)
+
+    current_result = await session.execute(
+        text(
+            """
+            SELECT configuration_version
             FROM product
             WHERE id = :product_id AND enterprise_id = :enterprise_id
-            FOR UPDATE
             """
         ),
         {"product_id": product_id, "enterprise_id": enterprise_id},
     )
-    row = result.mappings().one_or_none()
-    if row is None:
+    current_version = current_result.scalar_one_or_none()
+    if current_version is None:
         raise HTTPException(status_code=404, detail="Product not found for this enterprise")
-    current_updated_at = row["updated_at"]
-    # Browser clients round timestamps to milliseconds. Compare at millisecond
-    # precision so a token returned by the API is not rejected after one round trip.
-    current_ms = current_updated_at.replace(
-        microsecond=(current_updated_at.microsecond // 1000) * 1000
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "code": "product_version_conflict",
+            "message": "Product configuration changed; reload before saving",
+            "current_configuration_version": current_version,
+        },
     )
-    expected_ms = expected_updated_at.replace(
-        microsecond=(expected_updated_at.microsecond // 1000) * 1000
-    )
-    if current_ms != expected_ms:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "product_version_conflict",
-                "message": "Product configuration changed; reload before saving",
-                "current_updated_at": row["updated_at"].isoformat(),
-            },
-        )
-    return row["updated_at"]
 
 
 async def _assert_factory_relations(
@@ -348,8 +350,11 @@ async def update_product_structure(
     await session.commit()
     async with session.begin():
         await _require_writer(session, account["id"], payload.enterprise_id)
-        await _lock_product_version(
-            session, product_id, payload.enterprise_id, payload.expected_updated_at
+        claimed_version = await _claim_product_version(
+            session,
+            product_id,
+            payload.enterprise_id,
+            payload.expected_configuration_version,
         )
         factory_ids = [item.factory_id for item in payload.factory_relations]
         factory_relations = await _assert_factory_relations(
@@ -543,13 +548,10 @@ async def update_product_structure(
                     "enterprise_factory_relation_id": factory_relations[relation.factory_id],
                 },
             )
-        updated = await session.execute(
-            text("UPDATE product SET updated_at = now() WHERE id = :product_id RETURNING updated_at"),
-            {"product_id": product_id},
-        )
         return {
             "product_id": str(product_id),
-            "updated_at": updated.scalar_one(),
+            "updated_at": claimed_version["updated_at"],
+            "configuration_version": claimed_version["configuration_version"],
             "models": updated_models,
             "factory_relations": [
                 {
@@ -572,8 +574,11 @@ async def update_product_commercial_terms(
     await session.commit()
     async with session.begin():
         await _require_writer(session, account["id"], payload.enterprise_id)
-        await _lock_product_version(
-            session, product_id, payload.enterprise_id, payload.expected_updated_at
+        claimed_version = await _claim_product_version(
+            session,
+            product_id,
+            payload.enterprise_id,
+            payload.expected_configuration_version,
         )
 
         existing_moq_result = await session.execute(
@@ -714,13 +719,10 @@ async def update_product_commercial_terms(
                 {"tier_id": removed_tier_id, "product_id": product_id},
             )
 
-        updated = await session.execute(
-            text("UPDATE product SET updated_at = now() WHERE id = :product_id RETURNING updated_at"),
-            {"product_id": product_id},
-        )
         return {
             "product_id": str(product_id),
-            "updated_at": updated.scalar_one(),
+            "updated_at": claimed_version["updated_at"],
+            "configuration_version": claimed_version["configuration_version"],
             "moqs": moq_rows,
             "price_tiers": tier_rows,
         }

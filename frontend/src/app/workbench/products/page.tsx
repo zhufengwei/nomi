@@ -62,6 +62,7 @@ interface ProductDetail {
   product_id: string;
   product_name: string;
   updated_at: string;
+  configuration_version: number;
   description?: string | null;
   material?: string | null;
   brand_name?: string | null;
@@ -315,7 +316,7 @@ export default function ProductsPage() {
         method: "PUT",
         body: JSON.stringify({
           enterprise_id: selectedEnterpriseId,
-          expected_updated_at: detail.updated_at,
+          expected_configuration_version: detail.configuration_version,
           moqs: moqDrafts.map((item) => ({
             moq_id: item.moq_id || null,
             model_id: item.model_id || null,
@@ -430,7 +431,7 @@ export default function ProductsPage() {
         method: "PUT",
         body: JSON.stringify({
           enterprise_id: selectedEnterpriseId,
-          expected_updated_at: detail.updated_at,
+          expected_configuration_version: detail.configuration_version,
           factory_relations: detail.factories.map((factory) => ({
             factory_id: factory.factory_id,
             production_relation_type: factory.production_relation_type,
