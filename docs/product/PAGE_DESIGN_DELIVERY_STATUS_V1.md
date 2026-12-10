@@ -23,7 +23,7 @@
 | DATABASE_SCHEMA_PAGE_AUDIT_V1.md | 现有迁移表结构与页面/API 需求对账 | 已建立（静态迁移审计） |
 | GROUP_PRODUCTION_API_CONTRACT_V1.md | 拼单 API、状态机、权限、事务与验收契约 | 已建立并按初版代码更新；待集成验收 |
 | MEMBER_MANAGEMENT_API_CONTRACT_V1.md | 企业成员邀请、接受/拒绝、角色状态权限契约 | 已建立并与初版 API 对齐；待浏览器 E2E |
-| PRODUCT_EDIT_API_CONTRACT_V1.md | 产品型号、规格、MOQ、价格阶梯完整编辑契约 | 已建立（API 契约，未实现） |
+| PRODUCT_EDIT_API_CONTRACT_V1.md | 产品型号、规格、MOQ、价格阶梯完整编辑契约 | 已更新为两个真实 API；初版实现待 CI/集成验收 |
 
 ## 2. 页面交付状态定义
 
