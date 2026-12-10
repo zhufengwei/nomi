@@ -59,6 +59,30 @@
 -- LEFT JOIN file_asset fa ON fa.id = v.file_asset_id
 -- WHERE fa.id IS NULL;
 
+-- 0.5 attachments whose digest disagrees with the immutable version digest,
+-- including versions with NULL sha256. Fail closed; do not pick a digest.
+-- SELECT a.id AS attachment_id, a.file_asset_version_id,
+--        a.sha256 AS attachment_sha256, v.sha256 AS version_sha256
+-- FROM supplier_application_attachment a
+-- JOIN file_asset_version v ON v.id = a.file_asset_version_id
+-- WHERE v.sha256 IS NULL OR a.sha256 IS DISTINCT FROM v.sha256;
+
+-- 0.6 scan jobs whose object digest disagrees with the version digest.
+-- SELECT j.id AS job_id, j.file_asset_version_id,
+--        j.object_sha256, v.sha256 AS version_sha256
+-- FROM supplier_attachment_scan_job j
+-- JOIN file_asset_version v ON v.id = j.file_asset_version_id
+-- WHERE v.sha256 IS NULL OR j.object_sha256 IS DISTINCT FROM v.sha256;
+
+-- 0.7 versions referenced by an attachment/job but carrying NULL sha256.
+-- SELECT DISTINCT v.id FROM file_asset_version v
+-- WHERE v.sha256 IS NULL AND (
+--     EXISTS (SELECT 1 FROM supplier_application_attachment a
+--             WHERE a.file_asset_version_id = v.id)
+--     OR EXISTS (SELECT 1 FROM supplier_attachment_scan_job j
+--                WHERE j.file_asset_version_id = v.id)
+-- );
+
 -- ---------------------------------------------------------------------------
 -- 1. Canonical asset owner
 -- ---------------------------------------------------------------------------
@@ -182,7 +206,8 @@ CREATE INDEX ix_favss_available
     ON file_asset_version_scan_state (file_asset_version_id)
     WHERE scan_status = 'clean' AND availability_status = 'available';
 
--- Backfill sketch after precheck 0.3 reports no conflicts. Versions without an
+-- Backfill sketch after precheck 0.3 reports no status conflicts AND 0.5–0.7
+-- report no digest mismatches/NULL version hashes. Versions without an
 -- attachment start not_scanned/unavailable (or pending when a live job exists).
 -- INSERT INTO file_asset_version_scan_state
 --     (file_asset_version_id, scan_status, availability_status, provider_code, verdict_at)
@@ -228,6 +253,58 @@ ALTER TABLE supplier_attachment_scan_job
 CREATE UNIQUE INDEX uq_supplier_scan_job_version_attempt_session
     ON supplier_attachment_scan_job (file_asset_version_id, attempt_number)
     WHERE attachment_id IS NULL;
+
+-- file_asset_version.sha256 is the canonical content identity. An attachment
+-- or scan job that points at a version must carry exactly that digest; NULL
+-- version digests are not eligible for the scan lifecycle.
+CREATE OR REPLACE FUNCTION nomi_require_attachment_version_digest()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_sha256 char(64);
+BEGIN
+    IF NEW.file_asset_version_id IS NULL THEN
+        RETURN NEW;
+    END IF;
+    SELECT sha256 INTO v_sha256
+    FROM file_asset_version
+    WHERE id = NEW.file_asset_version_id;
+    IF v_sha256 IS NULL OR NEW.sha256 IS DISTINCT FROM v_sha256 THEN
+        RAISE EXCEPTION
+            'attachment digest must equal file_asset_version.sha256 for version %',
+            NEW.file_asset_version_id;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_attachment_version_digest
+    BEFORE INSERT OR UPDATE ON supplier_application_attachment
+    FOR EACH ROW EXECUTE FUNCTION nomi_require_attachment_version_digest();
+
+CREATE OR REPLACE FUNCTION nomi_require_scan_job_version_digest()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_sha256 char(64);
+BEGIN
+    SELECT sha256 INTO v_sha256
+    FROM file_asset_version
+    WHERE id = NEW.file_asset_version_id;
+    IF v_sha256 IS NULL OR NEW.object_sha256 IS DISTINCT FROM v_sha256 THEN
+        RAISE EXCEPTION
+            'scan job digest must equal file_asset_version.sha256 for version %',
+            NEW.file_asset_version_id;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_scan_job_version_digest
+    BEFORE INSERT OR UPDATE ON supplier_attachment_scan_job
+    FOR EACH ROW EXECUTE FUNCTION nomi_require_scan_job_version_digest();
 
 -- ---------------------------------------------------------------------------
 -- 4. file_asset_relation identity uniqueness
