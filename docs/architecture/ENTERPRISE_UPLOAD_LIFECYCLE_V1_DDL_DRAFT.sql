@@ -69,6 +69,21 @@
 --      window; an administrator, never the migration or the API, grants the
 --      role membership and the window.
 --
+-- Revision 4 repair 4 (REV6-2, 2026-12-11):
+--   R6-1 C.5a only adds policy_code/claimed_by; the 0008 columns and CHECKs
+--        (dispatch_attempts, lease_expires_at, last_dispatch_error, submitted
+--        lease, attempts >= 0) are reused, not duplicated.
+--   R6-2 claim nonce uses two core gen_random_uuid() values; pgcrypto is not
+--        required on a stock PG16 baseline.
+--   R6-3 owner repair requires a verifiable old->new business relation; an
+--        unrelated transfer needs a two-person, ticket-bound, single-use
+--        maintenance_exception_approval consumed in the same transaction.
+--   R6-4 F.3b removes runtime table DML from the default ACL (SELECT only);
+--        F.5 re-checks all critical privileges after migration and after any
+--        grant/role script, so legacy blanket grants cannot silently flow back.
+--   R6-5 E.9a also requires pg_has_role(session_user,'nomi_maintenance','SET'),
+--        binding the authorization row to the live membership.
+--
 -- Every test implied by this file is NOT RUN. No database was connected.
 
 -- ===========================================================================
@@ -742,30 +757,31 @@ CREATE UNIQUE INDEX uq_supplier_scan_job_active_version_provider
 COMMENT ON INDEX uq_supplier_scan_job_attachment_attempt IS
     'Legacy (attachment, version, attempt) identity; active jobs are unique per (version, provider).';
 
--- C.5a dispatch/lease bookkeeping. These columns exist only so the
--- SECURITY DEFINER claim function can move a job; runtime has no UPDATE on the
--- table at all (PART F). policy_code is fixed to the one phase-1 policy.
+-- C.5a dispatch/lease bookkeeping. IMPORTANT: 0008_scan_dispatch_leases.py
+-- already created dispatch_attempts, lease_expires_at and last_dispatch_error,
+-- plus ck_supplier_scan_job_submitted_lease and
+-- ck_supplier_scan_job_dispatch_attempts. This design does NOT add them again
+-- and does NOT replace those constraints:
+--   * ck_supplier_scan_job_submitted_lease requires submitted => lease NOT NULL
+--     and every other status => lease NULL; claim and fail dispatch obey it;
+--   * ck_supplier_scan_job_dispatch_attempts already enforces >= 0.
+-- Only the genuinely new columns are added here. Runtime has no write on the
+-- table at all (PART F).
 ALTER TABLE supplier_attachment_scan_job
     ADD COLUMN policy_code VARCHAR(64) NOT NULL DEFAULT 'default_v1',
-    ADD COLUMN dispatch_attempts INTEGER NOT NULL DEFAULT 0,
-    ADD COLUMN lease_expires_at TIMESTAMPTZ,
-    ADD COLUMN last_dispatch_error TEXT,
     ADD COLUMN claimed_by TEXT;
 
 ALTER TABLE supplier_attachment_scan_job
-    ADD CONSTRAINT ck_scan_job_single_policy CHECK (policy_code = 'default_v1'),
-    ADD CONSTRAINT ck_scan_job_dispatch_attempts CHECK (dispatch_attempts >= 0),
-    ADD CONSTRAINT ck_scan_job_lease_status CHECK (
-        lease_expires_at IS NULL OR status IN ('submitted', 'error')
-    );
+    ADD CONSTRAINT ck_scan_job_single_policy CHECK (policy_code = 'default_v1');
 
--- C.5b one-time dispatch proof. The claim function generates a random 32-byte
--- nonce, returns the raw value to nomi_scanner and stores only its SHA-256.
--- The verdict function requires the raw nonce, an unconsumed unexpired row and
--- a live lease, then consumes the proof. The table is readable by no
--- application role: runtime cannot SELECT it, so it can neither learn nor mint
--- a nonce. A reclaim (expired lease) invalidates the previous proof so a late
--- callback for an abandoned dispatch fails closed.
+-- C.5b one-time dispatch proof. The claim function generates a 64-hex nonce
+-- from two core gen_random_uuid() values (no pgcrypto), returns the raw value
+-- to nomi_scanner and stores only its SHA-256. The verdict function requires
+-- the raw nonce, an unconsumed unexpired row and a live lease, then consumes
+-- the proof. The table is readable by no application role: runtime cannot
+-- SELECT it, so it can neither learn nor mint a nonce. A reclaim (expired
+-- lease) invalidates the previous proof so a late callback for an abandoned
+-- dispatch fails closed.
 CREATE TABLE scan_job_dispatch_proof (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     scan_job_id UUID NOT NULL
@@ -814,16 +830,62 @@ CREATE INDEX ix_maintenance_auth_operator_window
     ON maintenance_authorization (operator_role, window_end DESC)
     WHERE revoked_at IS NULL;
 
+-- C.5c2 exception approval for an owner transfer with NO verifiable business
+-- relation. Default owner repair requires a relation between the old and new
+-- enterprise (active cooperation, a shared active factory, an existing asset
+-- relation, attachment evidence, or product-image evidence). Only when none
+-- exists may the operator pass this approval id. The row is created by an
+-- administrator before the repair, names two distinct approvers, and is
+-- consumed in the repair transaction. The operator cannot approve their own
+-- exception. No application role has table access.
+CREATE TABLE maintenance_exception_approval (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    repair_action VARCHAR(80) NOT NULL,
+    asset_id UUID NOT NULL REFERENCES file_asset(id) ON DELETE RESTRICT,
+    from_enterprise_id UUID NOT NULL REFERENCES enterprise(id) ON DELETE RESTRICT,
+    to_enterprise_id UUID NOT NULL REFERENCES enterprise(id) ON DELETE RESTRICT,
+    ticket_ref VARCHAR(120) NOT NULL,
+    reason TEXT NOT NULL,
+    requested_by_role TEXT NOT NULL,
+    approved_by_role TEXT NOT NULL,
+    second_approver_role TEXT NOT NULL,
+    approved_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    consumed_at TIMESTAMPTZ,
+    CONSTRAINT ck_exception_action CHECK (
+        repair_action = 'file_asset.repair_owner'
+    ),
+    CONSTRAINT ck_exception_distinct_enterprises CHECK (
+        from_enterprise_id <> to_enterprise_id
+    ),
+    CONSTRAINT ck_exception_two_approvers CHECK (
+        approved_by_role <> second_approver_role
+    ),
+    CONSTRAINT ck_exception_window CHECK (expires_at > approved_at),
+    CONSTRAINT ck_exception_fields CHECK (
+        btrim(ticket_ref) <> '' AND btrim(reason) <> ''
+        AND btrim(requested_by_role) <> ''
+        AND btrim(approved_by_role) <> ''
+        AND btrim(second_approver_role) <> ''
+    )
+);
+
+CREATE INDEX ix_exception_approval_asset_window
+    ON maintenance_exception_approval (asset_id, expires_at DESC)
+    WHERE consumed_at IS NULL;
+
 -- C.5d audit columns for maintenance repairs. The existing table only has a
 -- nullable account id and a free-text actor_type. These columns record the
--- real database principal, the function owner, the authorization row and the
--- ticket, so an audit row cannot be detached from who ran it and under which
--- window.
+-- real database principal, the function owner, the authorization row, the
+-- exception approval (when used) and the ticket, so an audit row cannot be
+-- detached from who ran it, under which window, and with which approval.
 ALTER TABLE platform_audit_event
     ADD COLUMN actor_db_role VARCHAR(63),
     ADD COLUMN actor_db_session_user VARCHAR(63),
     ADD COLUMN authorization_id UUID
         REFERENCES maintenance_authorization(id) ON DELETE RESTRICT,
+    ADD COLUMN exception_approval_id UUID
+        REFERENCES maintenance_exception_approval(id) ON DELETE RESTRICT,
     ADD COLUMN ticket_ref VARCHAR(120);
 
 -- C.6 relation target and uniqueness.
@@ -1914,7 +1976,7 @@ GRANT EXECUTE ON FUNCTION nomi_enqueue_scan_job(uuid, uuid, text, uuid, integer)
     TO nomi_runtime;
 
 -- E.5d controlled claim/lease. Only nomi_scanner may claim. Each claim issues
--- one random 32-byte nonce, stores its hash and invalidates any older active
+-- one 64-hex nonce, stores its hash and invalidates any older active
 -- proof for the job. The raw nonce is returned once to the scanner; the
 -- verdict function requires it. A runtime-credential holder cannot execute
 -- this function (explicit REVOKE plus the session_user check) and cannot read
@@ -1968,7 +2030,11 @@ BEGIN
           AND p.consumed_at IS NULL
           AND p.invalidated_at IS NULL;
 
-        v_nonce := encode(gen_random_bytes(32), 'hex');
+        -- Core PostgreSQL only: two independent UUIDv4 values give a 64-hex
+        -- nonce (~244 random bits). No extension is required, so a stock
+        -- PG16 0024 baseline can claim without manual CREATE EXTENSION.
+        v_nonce := replace(gen_random_uuid()::text, '-', '')
+                || replace(gen_random_uuid()::text, '-', '');
         v_expires := now() + interval '15 minutes';
 
         INSERT INTO scan_job_dispatch_proof
@@ -2161,6 +2227,7 @@ CREATE OR REPLACE FUNCTION nomi_write_maintenance_audit(
     p_resource_id uuid,
     p_outcome text,
     p_authorization_id uuid,
+    p_exception_approval_id uuid,
     p_ticket_ref text,
     p_metadata jsonb
 ) RETURNS uuid
@@ -2182,21 +2249,22 @@ BEGIN
     INSERT INTO platform_audit_event
         (actor_account_id, actor_type, action, resource_type, resource_id,
          outcome, request_id, metadata, actor_db_role, actor_db_session_user,
-         authorization_id, ticket_ref)
+         authorization_id, exception_approval_id, ticket_ref)
     VALUES
         (NULL, 'maintenance_operator', p_action, p_resource_type, p_resource_id,
          p_outcome, p_ticket_ref,
          COALESCE(p_metadata, '{}'::jsonb),
-         current_user, session_user, p_authorization_id, p_ticket_ref)
+         current_user, session_user, p_authorization_id,
+         p_exception_approval_id, p_ticket_ref)
     RETURNING id INTO v_id;
 
     RETURN v_id;
 END;
 $$;
 
-ALTER FUNCTION nomi_write_maintenance_audit(text, text, uuid, text, uuid, text, jsonb)
+ALTER FUNCTION nomi_write_maintenance_audit(text, text, uuid, text, uuid, uuid, text, jsonb)
     OWNER TO nomi_migration;
-REVOKE ALL ON FUNCTION nomi_write_maintenance_audit(text, text, uuid, text, uuid, text, jsonb)
+REVOKE ALL ON FUNCTION nomi_write_maintenance_audit(text, text, uuid, text, uuid, uuid, text, jsonb)
     FROM PUBLIC, nomi_runtime, nomi_maintenance, nomi_operator, nomi_scanner;
 
 -- E.9a shared authorization check. Every repair function requires an active
@@ -2216,6 +2284,17 @@ DECLARE
 BEGIN
     IF session_user <> 'nomi_operator' THEN
         RAISE EXCEPTION 'maintenance repairs require the nomi_operator login'
+            USING ERRCODE = '42501';
+    END IF;
+    -- The authorization row is not enough: the real login must still hold the
+    -- SET ROLE right on nomi_maintenance. This closes the case where an
+    -- administrator revokes membership but the operator's existing session still
+    -- has SET ROLE active, and the case where an authorization row outlives the
+    -- membership. It also requires the administrator to revoke both.
+    IF NOT pg_has_role(session_user, 'nomi_maintenance', 'SET') THEN
+        RAISE EXCEPTION
+            'operator % no longer has SET ROLE on nomi_maintenance',
+            session_user
             USING ERRCODE = '42501';
     END IF;
     IF p_ticket_ref IS NULL OR btrim(p_ticket_ref) = ''
@@ -2254,12 +2333,23 @@ REVOKE ALL ON FUNCTION nomi_require_maintenance_authorization(text, text)
 -- (optimistic lock), and that the new enterprise is active. It then updates,
 -- writes one audit row for old/new owner, and returns only after the audit
 -- insert succeeded.
+--
+-- Business-relation gate (REV6): the default path requires a verifiable
+-- relation between the old and new enterprise: an active cooperation, a shared
+-- active factory relation, an existing asset relation to the new enterprise,
+-- attachment evidence for the new enterprise's application, or product-image
+-- evidence for the new enterprise's product. If none exists, the caller must
+-- supply a pre-approved maintenance_exception_approval id that names two
+-- distinct approvers, neither of them the operator. The exception is consumed
+-- in this transaction and recorded in the audit row. The exception is NOT a
+-- way to skip review; it is an explicit, two-person, ticket-bound override.
 CREATE OR REPLACE FUNCTION nomi_repair_file_asset_owner(
     p_asset_id uuid,
     p_expected_owner uuid,
     p_new_owner uuid,
     p_ticket_ref text,
-    p_reason text
+    p_reason text,
+    p_exception_approval_id uuid DEFAULT NULL
 ) RETURNS uuid
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -2268,6 +2358,11 @@ AS $$
 DECLARE
     v_asset file_asset%ROWTYPE;
     v_authorization uuid;
+    v_has_relation boolean;
+    v_exception maintenance_exception_approval%ROWTYPE;
+    v_relation_evidence text;
+    v_approved_by text;
+    v_second_approver text;
     v_audit uuid;
 BEGIN
     v_authorization := nomi_require_maintenance_authorization(p_ticket_ref, p_reason);
@@ -2297,6 +2392,89 @@ BEGIN
         RAISE EXCEPTION 'target enterprise % is missing or inactive', p_new_owner;
     END IF;
 
+    -- Default evidence. Each branch is a real relation that makes the transfer
+    -- reviewable without an exception.
+    SELECT EXISTS (
+        SELECT 1
+        FROM enterprise_cooperation_relationship c
+        WHERE c.relationship_status = 'active'
+          AND ((c.initiator_enterprise_id = p_expected_owner
+                AND c.recipient_enterprise_id = p_new_owner)
+            OR (c.initiator_enterprise_id = p_new_owner
+                AND c.recipient_enterprise_id = p_expected_owner))
+        UNION ALL
+        SELECT 1
+        FROM enterprise_factory_relation f_old
+        JOIN enterprise_factory_relation f_new
+          ON f_new.factory_profile_id = f_old.factory_profile_id
+         AND f_new.relation_status = 'active'
+        WHERE f_old.enterprise_id = p_expected_owner
+          AND f_old.relation_status = 'active'
+          AND f_new.enterprise_id = p_new_owner
+        UNION ALL
+        SELECT 1
+        FROM file_asset_relation r
+        WHERE r.file_asset_id = p_asset_id
+          AND r.enterprise_id = p_new_owner
+        UNION ALL
+        SELECT 1
+        FROM supplier_application_attachment a
+        JOIN supplier_application sa ON sa.id = a.application_id
+        JOIN file_asset_version v ON v.id = a.file_asset_version_id
+        WHERE v.file_asset_id = p_asset_id
+          AND a.deleted_at IS NULL
+          AND sa.enterprise_id = p_new_owner
+        UNION ALL
+        SELECT 1
+        FROM product_image pi
+        JOIN product p2 ON p2.id = pi.product_id
+        WHERE pi.file_asset_id = p_asset_id
+          AND p2.enterprise_id = p_new_owner
+    ) INTO v_has_relation;
+
+    IF v_has_relation THEN
+        IF p_exception_approval_id IS NOT NULL THEN
+            RAISE EXCEPTION
+                'a verifiable business relation exists; exception approval is not applicable';
+        END IF;
+        v_relation_evidence := 'business_relation';
+    ELSE
+        IF p_exception_approval_id IS NULL THEN
+            RAISE EXCEPTION
+                'no verifiable business relation between old and new owner; an exception approval is required';
+        END IF;
+
+        SELECT * INTO v_exception
+        FROM maintenance_exception_approval e
+        WHERE e.id = p_exception_approval_id
+          AND e.repair_action = 'file_asset.repair_owner'
+          AND e.asset_id = p_asset_id
+          AND e.from_enterprise_id = p_expected_owner
+          AND e.to_enterprise_id = p_new_owner
+          AND e.ticket_ref = p_ticket_ref
+          AND e.consumed_at IS NULL
+          AND e.expires_at > now()
+        FOR UPDATE;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION
+                'exception approval is missing, expired, already used, or does not match this transfer';
+        END IF;
+        IF v_exception.approved_by_role = session_user
+           OR v_exception.second_approver_role = session_user
+        THEN
+            RAISE EXCEPTION 'the operator cannot approve their own exception transfer';
+        END IF;
+
+        UPDATE maintenance_exception_approval
+        SET consumed_at = now()
+        WHERE id = v_exception.id;
+
+        v_approved_by := v_exception.approved_by_role;
+        v_second_approver := v_exception.second_approver_role;
+        v_relation_evidence := 'exception_approval';
+    END IF;
+
     UPDATE file_asset
     SET owner_enterprise_id = p_new_owner
     WHERE id = p_asset_id;
@@ -2307,21 +2485,26 @@ BEGIN
         p_asset_id,
         'success',
         v_authorization,
+        p_exception_approval_id,
         p_ticket_ref,
         jsonb_build_object(
             'old_owner_enterprise_id', v_asset.owner_enterprise_id,
             'new_owner_enterprise_id', p_new_owner,
+            'relation_evidence', v_relation_evidence,
+            'exception_approval_id', p_exception_approval_id,
+            'approved_by_role', v_approved_by,
+            'second_approver_role', v_second_approver,
             'reason', p_reason));
 
     RETURN v_audit;
 END;
 $$;
 
-ALTER FUNCTION nomi_repair_file_asset_owner(uuid, uuid, uuid, text, text)
+ALTER FUNCTION nomi_repair_file_asset_owner(uuid, uuid, uuid, text, text, uuid)
     OWNER TO nomi_migration;
-REVOKE ALL ON FUNCTION nomi_repair_file_asset_owner(uuid, uuid, uuid, text, text)
+REVOKE ALL ON FUNCTION nomi_repair_file_asset_owner(uuid, uuid, uuid, text, text, uuid)
     FROM PUBLIC, nomi_runtime, nomi_scanner;
-GRANT EXECUTE ON FUNCTION nomi_repair_file_asset_owner(uuid, uuid, uuid, text, text)
+GRANT EXECUTE ON FUNCTION nomi_repair_file_asset_owner(uuid, uuid, uuid, text, text, uuid)
     TO nomi_maintenance;
 
 -- E.9c delete an unreferenced version. A version that is still referenced by
@@ -2391,6 +2574,7 @@ BEGIN
         p_version_id,
         'success',
         v_authorization,
+        NULL,
         p_ticket_ref,
         jsonb_build_object(
             'file_asset_id', v_version.file_asset_id,
@@ -2545,6 +2729,7 @@ BEGIN
         p_version_id,
         'success',
         v_authorization,
+        NULL,
         p_ticket_ref,
         jsonb_build_object(
             'old_scan_status', v_state.scan_status,
@@ -2598,6 +2783,9 @@ REVOKE ALL ON scan_job_dispatch_proof FROM nomi_runtime, nomi_scanner,
     nomi_maintenance, nomi_operator;
 
 REVOKE ALL ON maintenance_authorization FROM nomi_runtime, nomi_scanner,
+    nomi_maintenance, nomi_operator;
+
+REVOKE ALL ON maintenance_exception_approval FROM nomi_runtime, nomi_scanner,
     nomi_maintenance, nomi_operator;
 
 -- F.2 Maintenance has NO direct DML on owner/version/scan-state. It may only
@@ -2660,12 +2848,26 @@ GRANT EXECUTE ON FUNCTION nomi_apply_scan_verdict(uuid, text, text, text, text, 
     TO nomi_scanner;
 GRANT EXECUTE ON FUNCTION nomi_claim_scan_jobs(integer) TO nomi_scanner;
 GRANT EXECUTE ON FUNCTION nomi_fail_scan_dispatch(uuid, text, text) TO nomi_scanner;
-GRANT EXECUTE ON FUNCTION nomi_repair_file_asset_owner(uuid, uuid, uuid, text, text)
+GRANT EXECUTE ON FUNCTION nomi_repair_file_asset_owner(uuid, uuid, uuid, text, text, uuid)
     TO nomi_maintenance;
 GRANT EXECUTE ON FUNCTION nomi_delete_file_asset_version(uuid, uuid, text, text, text)
     TO nomi_maintenance;
 GRANT EXECUTE ON FUNCTION nomi_repair_scan_state(uuid, text, text, text, text, uuid, text, text)
     TO nomi_maintenance;
+
+-- F.3b Stop the default-privilege flow-back (REV6 P2-1). The PR #6 bootstrap
+-- grants runtime SELECT, INSERT, UPDATE, DELETE on every future table created
+-- by nomi_migration, and grant_runtime_role.sql repeats a blanket DML grant.
+-- Either would silently restore runtime writes on tables created after this
+-- migration and defeat F.1/F.2. This block removes table DML/TRUNCATE from the
+-- default and leaves SELECT only; every future table must be granted
+-- explicitly per object. The implementation must also replace
+-- grant_runtime_role.sql with an object allowlist (out of scope for this
+-- design-only PR); F.5 is the post-deploy re-check.
+ALTER DEFAULT PRIVILEGES FOR ROLE nomi_migration IN SCHEMA public
+    REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLES FROM nomi_runtime;
+ALTER DEFAULT PRIVILEGES FOR ROLE nomi_migration IN SCHEMA public
+    GRANT SELECT ON TABLES TO nomi_runtime;
 
 -- F.4 effective-privilege assertions. These fail the migration if any grant,
 -- role inheritance, column grant or default-ACL path gives an application role
@@ -2751,7 +2953,7 @@ BEGIN
     END IF;
     IF has_function_privilege(
            'nomi_maintenance',
-           'nomi_write_maintenance_audit(text,text,uuid,text,uuid,text,jsonb)',
+           'nomi_write_maintenance_audit(text,text,uuid,text,uuid,uuid,text,jsonb)',
            'EXECUTE')
     THEN
         RAISE EXCEPTION 'maintenance can call the audit helper directly';
@@ -2762,6 +2964,89 @@ BEGIN
            'EXECUTE')
     THEN
         RAISE EXCEPTION 'maintenance cannot execute the scan-state repair';
+    END IF;
+    IF NOT has_function_privilege(
+           'nomi_maintenance',
+           'nomi_repair_file_asset_owner(uuid,uuid,uuid,text,text,uuid)',
+           'EXECUTE')
+       OR NOT has_function_privilege(
+           'nomi_maintenance',
+           'nomi_delete_file_asset_version(uuid,uuid,text,text,text)',
+           'EXECUTE')
+    THEN
+        RAISE EXCEPTION 'maintenance cannot execute an owner/version repair';
+    END IF;
+    IF has_table_privilege('nomi_maintenance', 'file_asset', 'TRUNCATE')
+       OR has_table_privilege('nomi_maintenance', 'file_asset_version', 'TRUNCATE')
+       OR has_table_privilege('nomi_maintenance', 'file_asset_version_scan_state', 'TRUNCATE')
+       OR has_table_privilege('nomi_maintenance', 'supplier_attachment_scan_job', 'TRUNCATE')
+    THEN
+        RAISE EXCEPTION 'maintenance still has TRUNCATE on a guarded table';
+    END IF;
+
+    -- Runtime keeps SELECT on jobs but no write anywhere in the asset/version/
+    -- scan-state surface (visibility UPDATE is the one deliberate column).
+    IF has_table_privilege('nomi_runtime', 'file_asset', 'INSERT')
+       OR has_table_privilege('nomi_runtime', 'file_asset', 'DELETE')
+       OR has_table_privilege('nomi_runtime', 'file_asset', 'TRUNCATE')
+       OR has_table_privilege('nomi_runtime', 'file_asset_version', 'INSERT')
+       OR has_table_privilege('nomi_runtime', 'file_asset_version', 'UPDATE')
+       OR has_table_privilege('nomi_runtime', 'file_asset_version', 'DELETE')
+       OR has_table_privilege('nomi_runtime', 'file_asset_version', 'TRUNCATE')
+       OR has_table_privilege('nomi_runtime', 'file_asset_version_scan_state', 'INSERT')
+       OR has_table_privilege('nomi_runtime', 'file_asset_version_scan_state', 'UPDATE')
+       OR has_table_privilege('nomi_runtime', 'file_asset_version_scan_state', 'DELETE')
+       OR has_table_privilege('nomi_runtime', 'file_asset_version_scan_state', 'TRUNCATE')
+    THEN
+        RAISE EXCEPTION 'runtime still has write privileges on asset/version/scan-state';
+    END IF;
+
+    -- Proof and authorization tables are invisible to every application role.
+    IF has_table_privilege('nomi_runtime', 'scan_job_dispatch_proof', 'SELECT')
+       OR has_table_privilege('nomi_runtime', 'maintenance_authorization', 'SELECT')
+       OR has_table_privilege('nomi_runtime', 'maintenance_exception_approval', 'SELECT')
+       OR has_table_privilege('nomi_scanner', 'scan_job_dispatch_proof', 'SELECT')
+       OR has_table_privilege('nomi_scanner', 'maintenance_authorization', 'SELECT')
+       OR has_table_privilege('nomi_scanner', 'maintenance_exception_approval', 'SELECT')
+    THEN
+        RAISE EXCEPTION 'an application role can read proof or authorization tables';
+    END IF;
+    IF has_table_privilege('nomi_scanner', 'supplier_attachment_scan_job', 'TRUNCATE')
+       OR has_table_privilege('nomi_scanner', 'supplier_attachment_scan_job', 'SELECT')
+    THEN
+        RAISE EXCEPTION 'scanner still has direct job table privileges';
+    END IF;
+
+    -- Operator owns/reads nothing directly; its only path is time-bound
+    -- SET ROLE + repair EXECUTE. Run stage 3 outside an authorization window,
+    -- otherwise inherited maintenance privileges make these assertions fail.
+    IF has_table_privilege('nomi_operator', 'file_asset', 'SELECT')
+       OR has_table_privilege('nomi_operator', 'file_asset_version', 'SELECT')
+       OR has_table_privilege('nomi_operator', 'file_asset_version_scan_state', 'SELECT')
+       OR has_table_privilege('nomi_operator', 'supplier_attachment_scan_job', 'SELECT')
+       OR has_table_privilege('nomi_operator', 'platform_audit_event', 'SELECT')
+       OR has_table_privilege('nomi_operator', 'scan_job_dispatch_proof', 'SELECT')
+       OR has_table_privilege('nomi_operator', 'maintenance_authorization', 'SELECT')
+       OR has_table_privilege('nomi_operator', 'maintenance_exception_approval', 'SELECT')
+    THEN
+        RAISE EXCEPTION 'operator has direct table privileges; use time-bound SET ROLE only';
+    END IF;
+
+    -- Default ACL must not re-grant table DML to runtime on future objects.
+    IF EXISTS (
+        SELECT 1
+        FROM pg_default_acl d
+        JOIN pg_roles owner ON owner.oid = d.defaclrole
+        LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace
+        CROSS JOIN LATERAL aclexplode(d.defaclacl) a
+        JOIN pg_roles grantee ON grantee.oid = a.grantee
+        WHERE owner.rolname = 'nomi_migration'
+          AND (n.nspname = 'public' OR d.defaclnamespace = 0)
+          AND d.defaclobjtype = 'r'
+          AND grantee.rolname = 'nomi_runtime'
+          AND a.privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE')
+    ) THEN
+        RAISE EXCEPTION 'default ACL still grants runtime table DML';
     END IF;
 
     -- Owner / trigger-bypass surface. Only the migration role may own the
@@ -2776,7 +3061,8 @@ BEGIN
           AND c.relname IN ('supplier_attachment_scan_job', 'file_asset',
                             'file_asset_version', 'file_asset_version_scan_state',
                             'scan_job_dispatch_proof', 'platform_audit_event',
-                            'maintenance_authorization')
+                            'maintenance_authorization',
+                            'maintenance_exception_approval')
           AND r.rolname <> 'nomi_migration'
     ) THEN
         RAISE EXCEPTION 'a guarded table is owned by a role other than nomi_migration';
@@ -2816,6 +3102,58 @@ BEGIN
 END;
 $$;
 
+-- F.5 deployment re-check (REV6 P2-1). Run this block as a deployment gate
+-- after the migration AND after any execution of a role/grant script
+-- (including the legacy grant_runtime_role.sql, which must be replaced with an
+-- object allowlist in the implementation). A failure blocks deployment and
+-- means least privilege has been silently reverted.
+DO $$
+BEGIN
+    IF has_table_privilege('nomi_runtime', 'supplier_attachment_scan_job', 'INSERT')
+       OR has_table_privilege('nomi_runtime', 'supplier_attachment_scan_job', 'UPDATE')
+       OR has_table_privilege('nomi_runtime', 'supplier_attachment_scan_job', 'DELETE')
+       OR has_table_privilege('nomi_runtime', 'supplier_attachment_scan_job', 'TRUNCATE')
+       OR has_any_column_privilege('nomi_runtime', 'supplier_attachment_scan_job', 'UPDATE')
+    THEN
+        RAISE EXCEPTION 'F.5: runtime regained scan-job write privileges';
+    END IF;
+    IF has_table_privilege('nomi_runtime', 'file_asset', 'INSERT')
+       OR has_table_privilege('nomi_runtime', 'file_asset', 'DELETE')
+       OR has_table_privilege('nomi_runtime', 'file_asset_version', 'INSERT')
+       OR has_table_privilege('nomi_runtime', 'file_asset_version', 'UPDATE')
+       OR has_table_privilege('nomi_runtime', 'file_asset_version', 'DELETE')
+       OR has_table_privilege('nomi_runtime', 'file_asset_version_scan_state', 'INSERT')
+       OR has_table_privilege('nomi_runtime', 'file_asset_version_scan_state', 'UPDATE')
+       OR has_table_privilege('nomi_runtime', 'file_asset_version_scan_state', 'DELETE')
+    THEN
+        RAISE EXCEPTION 'F.5: runtime regained asset/version/scan-state write privileges';
+    END IF;
+    IF has_table_privilege('nomi_maintenance', 'file_asset', 'UPDATE')
+       OR has_any_column_privilege('nomi_maintenance', 'file_asset', 'UPDATE')
+       OR has_table_privilege('nomi_maintenance', 'file_asset_version', 'DELETE')
+       OR has_table_privilege('nomi_maintenance', 'file_asset_version_scan_state', 'UPDATE')
+       OR has_any_column_privilege('nomi_maintenance', 'file_asset_version_scan_state', 'UPDATE')
+    THEN
+        RAISE EXCEPTION 'F.5: maintenance regained direct repair DML';
+    END IF;
+    IF EXISTS (
+        SELECT 1
+        FROM pg_default_acl d
+        JOIN pg_roles owner ON owner.oid = d.defaclrole
+        CROSS JOIN LATERAL aclexplode(d.defaclacl) a
+        JOIN pg_roles grantee ON grantee.oid = a.grantee
+        WHERE owner.rolname = 'nomi_migration'
+          AND (d.defaclnamespace = 0 OR d.defaclnamespace =
+               (SELECT oid FROM pg_namespace WHERE nspname = 'public'))
+          AND d.defaclobjtype = 'r'
+          AND grantee.rolname = 'nomi_runtime'
+          AND a.privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE')
+    ) THEN
+        RAISE EXCEPTION 'F.5: default ACL still grants runtime table DML';
+    END IF;
+END;
+$$;
+
 -- Rollout ordering (hard gate; see §11.13). A single migration cannot both add
 -- the guard/revokes and keep the legacy runtime path alive:
 --   stage 1 (this file's schema/functions except E.1/E.2/E.5a/E.5b/F):
@@ -2829,8 +3167,9 @@ $$;
 --     the returned target.
 --   stage 3 (forward migration):
 --     create trg_guard_file_asset_owner, trg_guard_scan_job_terminal_state and
---     trg_guard_scan_job_insert_delete, then apply the revokes and F.4
---     assertions, in the same release as the cutover.
+--     trg_guard_scan_job_insert_delete, then apply the revokes, the default-ACL
+--     tightening (F.3b) and the F.4 assertions, in the same release as the
+--     cutover. F.5 is re-run after migration and after any grant/role script.
 -- Enabling E.1/E.5a/E.5b before the code cutover makes the legacy path fail
 -- closed with 500/42501; revoking before the cutover makes it fail with 42501.
 -- nomi_runtime never receives INSERT/UPDATE/DELETE on the job table, INSERT on
@@ -2944,8 +3283,11 @@ ORDER BY j.created_at;
 -- Every migration produced from this draft is forward-only. Downgrades raise
 -- and instruct a reviewed forward repair; no destructive rollback deletes rows.
 --
--- The required PG16 tests are listed in the design document, revision 4
--- §11.10 and the REV5-003 rows in §11.19. All are NOT RUN. In particular:
+-- The required PG16 tests are listed in the design document §11.10, §11.19
+-- and §11.21. All are NOT RUN. In particular:
+--   * raw, unmodified DDL on the real 0024 / 104-table baseline runs with
+--     ON_ERROR_STOP=1; C.5a must not re-add the 0008 columns or CHECKs;
+--   * claim works on stock PG16 without pgcrypto (core UUID nonce);
 --   * runtime direct INSERT on file_asset/file_asset_version is denied AND the
 --     INSERT trigger blocks it even if the grant is restored;
 --   * the completion function rejects missing/expired/revoked/consumed tokens,
@@ -2963,11 +3305,14 @@ ORDER BY j.created_at;
 --   * runtime INSERT/UPDATE/DELETE/TRUNCATE on supplier_attachment_scan_job is
 --     denied by privilege, by E.5b for INSERT/DELETE and by E.5a for terminal
 --     UPDATE; F.4 aborts if any grant, column grant or inherited/default-ACL
---     path restores it;
+--     path restores it; F.5 catches a later grant-script replay;
 --   * only nomi_scanner can claim; a verdict without the current nonce, with a
 --     stale/consumed/invalidated proof or after the proof window fails 42501;
 --     a runtime credential cannot execute claim/verdict or read the proof table;
 --   * maintenance direct owner/version/scan-state DML is denied (no grant and
 --     no trigger allowance); each repair function rejects a missing/expired/
---     revoked authorization window, a wrong ticket, a stale expected state and
---     an ineligible transition, and rolls back if the audit insert fails.
+--     revoked authorization window, revoked membership, a wrong ticket, a
+--     stale expected state and an ineligible transition, and rolls back if the
+--     audit insert fails;
+--   * owner transfer without a business relation requires a valid two-person
+--     exception approval; relation transfers reject an exception id.

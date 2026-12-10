@@ -841,6 +841,11 @@ The bootstrap schema already has `UNIQUE (file_asset_id, version_no)` on `file_a
 | REV5-003 S4: audit lacked operator identity/window/ticket | DDL C.5c–C.5d, E.8/E.9; §11.16 | **DESIGN CLOSED**; NOT RUN |
 | REV6 P1: scanner/operator roles absent from current bootstrap script | DDL PART A, A.2; §11.12–§11.13 | **DESIGN CLOSED** (gap documented; script update is implementation follow-up, NOT RUN) |
 | REV6 P2: enqueue actor parameter treated as authenticated identity | DDL E.5c; §11.18–§11.19 | **DESIGN CLOSED** (reclassified as app-layer assertion; residual documented) |
+| REV6-2 P1-1/P2-2: C.5a duplicates 0008 columns/constraints | DDL C.5a; §11.21 | **DESIGN CLOSED** (only policy_code/claimed_by added; 0008 constraints reused) |
+| REV6-2 P1-2: claim uses pgcrypto `gen_random_bytes` | DDL E.5d; §11.21 | **DESIGN CLOSED** (core UUIDv4 nonce; no extension) |
+| REV6-2 P2: owner repair allowed unrelated enterprises | DDL C.5c2, E.9b; §11.16, §11.21 | **DESIGN CLOSED** (relation gate + two-person exception) |
+| REV6-2 P2-1: grant script/default ACL flow-back | DDL F.3b, F.5; §11.21 | **DESIGN CLOSED** (defaults tightened; deployment re-check; script update is implementation follow-up) |
+| REV6-2 P2-3: authorization row not bound to membership | DDL E.9a; §11.16, §11.21 | **DESIGN CLOSED** (`pg_has_role ... 'SET'`) |
 | P1-C active job uniqueness / idempotency / callback | DDL C.5, E.5; §11.3 | **DESIGN CLOSED**; NOT RUN |
 | P1-D duplicate/deprecated DDL | DDL rewrite; §11.4 | **CLOSED** (static) |
 | P2-E policy key | DDL C.4; §11.5 | **DESIGN CLOSED**; NOT RUN |
@@ -913,7 +918,7 @@ These rows extend §10.13; none has been executed.
 
 ### 11.11 Revision 4 status
 
-Revision 4 closes the listed blockers at the design and DDL level only. `CLAUDE-PR8-REV4-BACKFILL-REPAIR-001` replaced the invalid `unavailable` mapping in D.3 and added B.9–B.11. `CLAUDE-PR8-REV4-P1-REPAIR-002` removed the migration role's unexecutable REVOKE, added the session purpose/target binding with three validation points, closed the P2 compatibility set, and defined the maintenance operator authorization path. The REV5-002 follow-up added maintenance object privileges and an audit writer (F.2/E.8) and blocked terminal-job downgrade and reversible session revocation. `CLAUDE-PR8-REV5-SECURITY-REPAIR-003` then removed all runtime job DML (E.5c–E.5e, F.1, F.4), introduced the independent `nomi_scanner` principal with a one-time dispatch proof and nonce-bound verdict (C.5a–C.5b, E.5, §11.18), replaced the maintenance direct DML and free audit writer with three audited repair functions (E.8–E.9d, §11.16), and added the full privilege/ownership matrix and negative tests (§11.17, §11.19). The REV6 follow-up corrected the bootstrap claim (the current script does not create `nomi_scanner`/`nomi_operator`; stage 0 is now explicit) and reclassified the enqueue actor UUID as an application-layer assertion rather than DB-authenticated identity (§11.12, §11.18, §11.20). All changes are design documents only. Implementation remains **BLOCKED**: no DDL or migration has been executed, no scanner worker/provider exists, and every test in §10.13, §11.10, §11.19 — including the repair and fresh-install rows — is **NOT RUN**. Passing static review is not implementation or acceptance.
+Revision 4 closes the listed blockers at the design and DDL level only. `CLAUDE-PR8-REV4-BACKFILL-REPAIR-001` replaced the invalid `unavailable` mapping in D.3 and added B.9–B.11. `CLAUDE-PR8-REV4-P1-REPAIR-002` removed the migration role's unexecutable REVOKE, added the session purpose/target binding with three validation points, closed the P2 compatibility set, and defined the maintenance operator authorization path. The REV5-002 follow-up added maintenance object privileges and an audit writer (F.2/E.8) and blocked terminal-job downgrade and reversible session revocation. `CLAUDE-PR8-REV5-SECURITY-REPAIR-003` then removed all runtime job DML (E.5c–E.5e, F.1, F.4), introduced the independent `nomi_scanner` principal with a one-time dispatch proof and nonce-bound verdict (C.5a–C.5b, E.5, §11.18), replaced the maintenance direct DML and free audit writer with three audited repair functions (E.8–E.9d, §11.16), and added the full privilege/ownership matrix and negative tests (§11.17, §11.19). The REV6 follow-up corrected the bootstrap claim (the current script does not create `nomi_scanner`/`nomi_operator`; stage 0 is now explicit) and reclassified the enqueue actor UUID as an application-layer assertion rather than DB-authenticated identity (§11.12, §11.18, §11.20). The REV6-2 round then removed the 0008 duplicate columns/CHECKs from C.5a, replaced the pgcrypto nonce with core UUIDv4 values, gated owner transfer on a real business relation with a two-person exception path, tightened the default ACL and added the F.5 deployment re-check, and bound the authorization row to live `nomi_maintenance` membership (§11.16, §11.21). All changes are design documents only. Implementation remains **BLOCKED**: no DDL or migration has been executed, no scanner worker/provider exists, and every test in §10.13, §11.10, §11.19 — including the repair, duplicate-column and fresh-install rows — is **NOT RUN**. Passing static review is not implementation or acceptance.
 
 **Status:** DESIGN REVIEW READY — implementation BLOCKED; all tests NOT RUN.
 
@@ -967,10 +972,11 @@ PART A assertions (all fail-closed, before any DDL): all five roles exist; runti
 
 1. `GRANT nomi_maintenance TO nomi_operator;` for the incident window;
 2. `INSERT INTO maintenance_authorization (operator_role, ticket_ref, reason, window_start, window_end, granted_by_role) VALUES ('nomi_operator', :ticket, :reason, now(), now() + interval '2 hours', session_user);`
-3. after the window, `UPDATE maintenance_authorization SET revoked_at = now()` and `REVOKE nomi_maintenance FROM nomi_operator;`
-4. verify in `pg_auth_members` that the membership is gone and that an expired/revoked window makes the repair functions raise 42501.
+3. if the repair is an owner transfer with no verifiable business relation, also insert a `maintenance_exception_approval` naming two distinct approvers (neither the operator), the asset, old/new enterprise, ticket and expiry; the repair consumes it once;
+4. after the window, `UPDATE maintenance_authorization SET revoked_at = now()` and `REVOKE nomi_maintenance FROM nomi_operator;`
+5. verify in `pg_auth_members` that the membership is gone and that an expired/revoked window makes the repair functions raise 42501.
 
-The window row is the database record the repair functions check; membership without an active window fails, and a window without membership fails at `SET ROLE`. Neither the API nor the scanner can create either.
+The window row is the database record the repair functions check; membership without an active window fails, and a window without membership fails at `SET ROLE` or at E.9a's `pg_has_role` check. Neither the API nor the scanner can create either row.
 
 **Residual:** role bootstrap is an external prerequisite. The current repository script creates only three of the five roles; the implementation PR must extend it or add a reviewed bootstrap script, then prove fresh install → PART A passes on PG16. This design provides the required effect, assertions and credential-handling rules only; it does not ship a production credential process. The migration role name remains a template constant (`NOMI_MIGRATION_USER`).
 
@@ -1052,11 +1058,11 @@ Target ownership matrix:
 - Three repairs replace the direct DML:
   | Function | Target validation | Transition/eligibility |
   |---|---|---|
-  | `nomi_repair_file_asset_owner(asset, expected_owner, new_owner, ticket, reason)` | asset exists, `ownership_scope='enterprise_owned'`, current owner equals the reviewed expected owner, new enterprise exists and is active | new owner must differ and be non-null; optimistic lock prevents repairing a different row than the ticket described |
+  | `nomi_repair_file_asset_owner(asset, expected_owner, new_owner, ticket, reason, exception_approval)` | asset exists, `ownership_scope='enterprise_owned'`, current owner equals the reviewed expected owner, new enterprise exists and is active; **default path requires a verifiable old→new relation** (active cooperation, shared active factory, existing asset relation, attachment evidence, or product-image evidence) | new owner must differ and be non-null; optimistic lock prevents repairing a different row than the ticket described. Without a relation, a pre-approved `maintenance_exception_approval` (two distinct approvers, neither the operator, ticket-bound, expiring, single-use) is required and consumed in the same transaction |
   | `nomi_delete_file_asset_version(version, expected_asset, expected_sha256, ticket, reason)` | version exists, asset and digest equal the reviewed values | refuses while any attachment, scan job or product image still references the version; deletes the scan-state row and the version in one transaction |
   | `nomi_repair_scan_state(version, expected_status, expected_availability, new_status, new_availability, evidence_job, ticket, reason)` | version and canonical state exist; current state equals the reviewed pair | narrow table: anything→infected/quarantined; unknown/error/not_scanned/pending→not_scanned/unavailable; unknown/error/not_scanned→pending only with a live job; infected→clean only with a terminal clean evidence job for the same version whose digest matches the version |
 - **Mandatory audit in the same transaction.** Each function calls the internal `nomi_write_maintenance_audit`, which inserts the audit row before the function returns. If that insert fails, the exception aborts the repair's transaction; there is no commit without the row. The helper is not callable by any application role (EXECUTE revoked from PUBLIC, runtime, maintenance, operator, scanner — F.4 asserts), so a free-standing "write any audit I like" path does not exist.
-- **Real identity and window.** `nomi_require_maintenance_authorization` requires `session_user='nomi_operator'`, an unrevoked `maintenance_authorization` row for that login with `now()` inside `[window_start, window_end)`, and the same ticket the repair receives. The audit row stores `actor_db_session_user=session_user` (real login), `actor_db_role=current_user` (the definer that performed the write), `authorization_id`, `ticket_ref`, and metadata with old/new values and the reason. A missing/expired/revoked window or a mismatched ticket raises 42501 before any DML.
+- **Real identity, membership and window.** `nomi_require_maintenance_authorization` requires `session_user='nomi_operator'`, an unrevoked `maintenance_authorization` row for that login with `now()` inside `[window_start, window_end)`, the same ticket the repair receives, **and** `pg_has_role(session_user,'nomi_maintenance','SET')`. The membership check closes the case where an authorization row outlives a revoked role membership (including a session that still has SET ROLE active). The audit row stores `actor_db_session_user=session_user` (real login), `actor_db_role=current_user` (the definer that performed the write), `authorization_id`, `exception_approval_id`, `ticket_ref`, and metadata with old/new values and the reason. A missing/expired/revoked window, a mismatched ticket, or revoked membership raises 42501 before any DML.
 - **Bootstrap/grant/revoke ownership.** Only a database/role administrator (CREATEROLE/ADMIN OPTION) grants `nomi_maintenance` to `nomi_operator`, inserts the matching `maintenance_authorization` row (`granted_by_role=session_user`), and after the window sets `revoked_at` and revokes membership. The migration asserts runtime is not a member and never performs a grant or revoke; the API/scanner have no access to either object. The runbook verifies both directions after the window (§11.12).
 - **Procedure.** Connect as `nomi_operator` with a named `application_name`, `SET ROLE nomi_maintenance`, `SET statement_timeout`, call exactly one repair function with the ticket and reason, verify the returned audit id, `RESET ROLE`, disconnect. Repair scripts are reviewed and stored with the ticket, not improvised in the API.
 
@@ -1076,6 +1082,7 @@ The matrix below is the complete surface for the objects this design adds or tou
 | `supplier_application_attachment` | existing legacy grants only | none | SELECT (inspection) | none | `nomi_migration` |
 | `scan_job_dispatch_proof` | **none** | **none** (read/write only inside definer functions) | none | none | `nomi_migration` |
 | `maintenance_authorization` | none | none | none | none (administrator writes it) | `nomi_migration` |
+| `maintenance_exception_approval` | none | none | none | none (administrator writes it) | `nomi_migration` |
 | `platform_audit_event` | SELECT/INSERT; UPDATE/DELETE revoked | none | **none** (no INSERT/UPDATE/DELETE) | none | `nomi_migration` |
 | `nomi_complete_upload_session` | EXECUTE | none | none | none | `nomi_migration`, `search_path=pg_catalog,public` |
 | `nomi_enqueue_scan_job` | EXECUTE | none | none | none | same |
@@ -1093,8 +1100,8 @@ Ownership and bypass notes:
 
 - Every guarded table is owned by `nomi_migration`; F.4 aborts if any is owned by runtime/scanner/maintenance/operator. A table owner can `ALTER TABLE ... DISABLE TRIGGER` or `session_replication_role=replica`; no application role is an owner and none is superuser (PART A), so trigger bypass requires the migration/DBA identity and is therefore itself an auditable administrative act, not an API path.
 - Every SECURITY DEFINER function is owned by `nomi_migration` and fixes `search_path=pg_catalog, public`; F.4 aborts otherwise. The migration executor is `nomi_migration` (LOGIN, NOCREATEROLE, no ADMIN OPTION, no superuser); it owns tables and functions but the migration does not grant itself extra capabilities.
-- `nomi_operator` owns nothing. Its only power is the time-bound `nomi_maintenance` membership plus the authorization row; it cannot read proof, jobs or audit directly.
-- Default privileges are not relied on. The bootstrap gives runtime `ALL` on new tables, so every new table is followed by an explicit `REVOKE ALL` and minimum grants. F.4 uses `has_table_privilege`, `has_any_column_privilege`, `has_function_privilege` and `pg_has_role`, which include inheritance and default-ACL effects, to prove no flow-back.
+- `nomi_operator` owns nothing. Its only power is the time-bound `nomi_maintenance` membership plus the authorization window; it cannot read proof, jobs, authorization rows or audit directly. E.9a also verifies the membership still exists (`pg_has_role(session_user,'nomi_maintenance','SET')`), so a stale session or a leftover window fails.
+- Default privileges are not relied on. F.3b removes runtime table DML/TRUNCATE from `nomi_migration`'s default ACL and leaves SELECT only; every new table must be granted explicitly. The legacy `grant_runtime_role.sql` (blanket DML on ALL TABLES) must be replaced with an object allowlist in the implementation. F.4 proves the effective privileges at migration time; F.5 re-runs the critical checks after migration and after any grant/role script, and blocks deployment on regression.
 
 ### 11.18 Scanner claim/verdict trust boundary
 
@@ -1105,7 +1112,7 @@ Ownership and bypass notes:
 | Step | Principal | DDL | What the database proves |
 |---|---|---|---|
 | Enqueue | API runtime | `nomi_enqueue_scan_job(version, attachment, provider, asserted_actor, attempt)` (EXECUTE runtime) | version exists, attachment (if any) belongs to it and matches the digest, the **asserted** actor has active writer membership, idempotency key is version-scoped, no duplicate active job; returns an existing job instead of creating one. The actor is an app-layer assertion; the DB cannot authenticate it (see Honest limits). |
-| Claim | scanner service | `nomi_claim_scan_jobs` (EXECUTE scanner only) | login is `nomi_scanner`; job is queued/error or its lease expired; row locked `SKIP LOCKED`; old proof invalidated; new random 32-byte nonce issued; hash stored; lease 15 min; dispatch attempt incremented |
+| Claim | scanner service | `nomi_claim_scan_jobs` (EXECUTE scanner only) | login is `nomi_scanner`; job is queued/dispatch-error or its lease expired; row locked `SKIP LOCKED`; old proof invalidated; a 64-hex nonce from two core `gen_random_uuid()` values (no pgcrypto) is issued; hash stored; lease 15 min; dispatch attempt incremented |
 | Deliver | scanner → provider | none | provider authenticity is **outside** the DB; the trusted callback service verifies the provider signature/MAC with its own secret |
 | Verdict | scanner service | `nomi_apply_scan_verdict(..., nonce)` (EXECUTE scanner only) | login is `nomi_scanner`; job is submitted with a live lease; exactly one active proof; nonce hash matches; proof not expired/consumed/invalidated; provider/event/digest match; infected terminal rule; proof consumed in the same transaction as the verdict |
 | Failure | scanner service | `nomi_fail_scan_dispatch` (EXECUTE scanner only) | same login/proof checks; job→error, nonce burned, next claim creates a new attempt |
@@ -1150,6 +1157,14 @@ The scanner service must persist `(job_id → nonce)` in its own durable store *
 | 24 | runtime enqueues with an asserted actor UUID that has no writer membership | 42501; no job (DB consistency check) |
 | 25 | runtime passes another tenant writer's UUID (known to the runtime) | function **accepts**; classified as an API-authorization test, not a DB privilege rejection; no report may claim DB rejected it |
 | 26 | runtime enqueues the same (version, provider, attempt) twice | second call returns the existing job, `job_created=false`; no duplicate |
+| 27 | raw unmodified DDL on the real 0024 / 104-table baseline with `ON_ERROR_STOP=1` | must pass; C.5a must not re-add `dispatch_attempts`/`lease_expires_at`/`last_dispatch_error` or duplicate 0008 CHECKs |
+| 28 | claim on stock PG16 without pgcrypto | succeeds; no `CREATE EXTENSION` needed (nonce from two core `gen_random_uuid()` values) |
+| 29 | owner repair old→new with no business relation and no exception | raises; no change |
+| 30 | owner repair with a valid two-person exception approval | succeeds once, consumes the approval, audit has `relation_evidence='exception_approval'`, both approvers, ticket |
+| 31 | exception approval: operator is one of the approvers / expired / reused / asset-from-to-ticket mismatch | raises; no change |
+| 32 | owner repair with a real relation and an exception id supplied | raises (`exception approval is not applicable`) |
+| 33 | administrator revokes `nomi_maintenance` membership but leaves the authorization row unrevoked; operator retries in an existing session | 42501 from `pg_has_role(session_user,'nomi_maintenance','SET')` |
+| 34 | re-run the legacy `grant_runtime_role.sql` / restore default DML after migration, then run F.5 | F.5 raises; deployment blocked |
 
 **Status:** all rows NOT RUN. No database was connected; no DDL, Alembic revision or scanner service exists.
 
@@ -1164,3 +1179,23 @@ The scanner service must persist `(job_id → nonce)` in its own durable store *
 **Repair.** The parameter is renamed `p_asserted_actor_account_id`; the DDL comment, §11.18 and the test matrix now classify the membership lookup as an **application-layer assertion**, not database authentication. The API must pass its already-authenticated principal; the DB check only catches an inconsistent or non-writer UUID. Test #25 explicitly expects the function to **accept** another tenant's writer UUID and is classified as an API-authorization test, so no report can cite it as a DB rejection. DB-level actor proof (separate enqueue service identity or a runtime-unforgeable signed assertion) is recorded as a phase-2 residual, not claimed. The scanner nonce boundary is unchanged and remains the mechanism that prevents a forged clean verdict.
 
 **Status:** design-only; both findings are corrected in the two PR #8 documents. All PG16/HTTP/E2E tests remain NOT RUN.
+
+### 11.21 REV6 二次修复 — 迁移可执行性、权限回流与 repair 边界
+
+**P1-1 / P2-2 — C.5a 与 0008 重复。** `0008_scan_dispatch_leases.py` 已经创建 `dispatch_attempts`、`lease_expires_at`、`last_dispatch_error`，并建立 `ck_supplier_scan_job_submitted_lease`（submitted 必须有 lease，其他状态必须为 NULL）和 `ck_supplier_scan_job_dispatch_attempts`。C.5a 旧稿再次无条件 ADD 三列并新增语义冲突的 lease CHECK，真实 0024 基线会在第 753 行失败。修复：C.5a 只新增 `policy_code` 与 `claimed_by`；保留并复用 0008 的列与约束，不 DROP、不替换。claim 写 submitted+lease，fail/terminal 写 NULL lease，均符合旧约束。实施迁移必须在真实 0024 / 104 表基线上运行**原始未手工修补 DDL** 且 `ON_ERROR_STOP=1`；本轮未运行（NOT RUN）。
+
+**P1-2 — pgcrypto 依赖。** `nomi_claim_scan_jobs` 旧稿使用 `gen_random_bytes(32)`（pgcrypto），stock PG16 会报函数不存在并回滚。修复：nonce 改为两个核心 `gen_random_uuid()` 拼接（64 hex，约 244 位随机），不依赖任何扩展；verdict 的 64-hex 校验不变。测试 #28 覆盖无 pgcrypto 的 claim；本轮未运行（NOT RUN）。
+
+**P2-1 — 既有 grant 脚本/default privileges 回流。** PR #6 的 `postgres-init-roles.sh` 对 migration 未来创建的表默认授予 runtime SELECT/INSERT/UPDATE/DELETE；`grant_runtime_role.sql` 又对 ALL TABLES 授全量 DML。PART F 的 REVOKE/F.4 只在迁移当时有效，重跑脚本会静默恢复写权。修复：
+- F.3b 在迁移内收紧 default privileges：撤销 runtime 对未来表的 INSERT/UPDATE/DELETE/TRUNCATE，仅保留 SELECT；未来表必须逐对象显式授权。
+- F.5 是部署门禁 DO block，在迁移后以及**任何** grant/role 脚本执行后重跑，检查 job/asset/version/scan-state 与 default ACL；失败即阻断部署。
+- 实施 follow-up：将 `grant_runtime_role.sql` 改为对象 allowlist（或废弃），并把 F.5 纳入部署验收。该脚本不在 PR #8 内，本轮未修改、未运行（NOT RUN）。
+- F.4 同时补齐 operator 无直接表权限、runtime/scanner 不可读 proof/authorization 表、scanner/maintenance 无 TRUNCATE。
+
+**P2-3 — 授权行与 membership 绑定。** E.9a 增加 `pg_has_role(session_user,'nomi_maintenance','SET')`。仅撤销 authorization 行或仅撤销 membership 都不够；两者都必须由管理员处理。这也覆盖“成员已撤销但旧会话仍持有 SET ROLE”的情况。测试 #33 覆盖。
+
+**P2 — owner repair 跨无关企业。** E.9b 默认要求旧/新企业之间存在可验证关系：active cooperation、共享 active factory、资产已有的 enterprise relation、附件所属申请企业、或产品图片所属产品企业。没有关系时必须提供预建的 `maintenance_exception_approval`：绑定 asset/from/to/ticket，两名不同审批人（都不是 operator），有过期时间，单次消费；修复函数在同一事务消费并写入审计（`relation_evidence='exception_approval'`、两名审批人、ticket、旧/新 owner）。有关系时若仍传 exception id 则拒绝。测试 #29–#32 覆盖。
+
+**P3 记录（本轮不实现）：** callback timestamp 新鲜度、拒绝路径的 denied 审计（同事务 RAISE 无法保留，需连接日志或独立审计通道）、scanner 实例级 `claimed_by` 标识。均在文档中保留为后续改进，不宣称已实现。
+
+**Status:** 设计层修复；PR #8 仍 Open / Draft / BLOCKED。所有 PG16/HTTP/E2E 测试 NOT RUN。
