@@ -238,6 +238,54 @@ async def invite_enterprise_member(
         return {**dict(result.mappings().one()), "email": invitee["email"]}
 
 
+@router.post("/members/invitations/{membership_id}/revoke")
+async def revoke_enterprise_member_invitation(
+    membership_id: UUID,
+    enterprise_id: UUID,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    await _require_manager(session, account["id"], enterprise_id)
+    await session.commit()
+    async with session.begin():
+        manager_role = await _require_manager(session, account["id"], enterprise_id)
+        enterprise_lock = await session.execute(
+            text("SELECT id FROM enterprise WHERE id = :enterprise_id FOR UPDATE"),
+            {"enterprise_id": enterprise_id},
+        )
+        if enterprise_lock.scalar_one_or_none() is None:
+            raise HTTPException(status_code=404, detail="Enterprise not found")
+        manager_role = await _require_manager(session, account["id"], enterprise_id)
+        invitation_result = await session.execute(
+            text(
+                """
+                SELECT id, membership_role, membership_status
+                FROM enterprise_membership
+                WHERE id = :membership_id AND enterprise_id = :enterprise_id
+                FOR UPDATE
+                """
+            ),
+            {"membership_id": membership_id, "enterprise_id": enterprise_id},
+        )
+        invitation = invitation_result.mappings().one_or_none()
+        if invitation is None or invitation["membership_status"] != "invited":
+            raise HTTPException(status_code=404, detail="Pending invitation not found")
+        if manager_role == "admin" and invitation["membership_role"] in {"owner", "admin"}:
+            raise HTTPException(status_code=403, detail="Only an owner may revoke admin invitations")
+        result = await session.execute(
+            text(
+                """
+                UPDATE enterprise_membership
+                SET membership_status = 'revoked', ended_at = now()
+                WHERE id = :membership_id AND membership_status = 'invited'
+                RETURNING id::text AS membership_id, membership_status, ended_at
+                """
+            ),
+            {"membership_id": membership_id},
+        )
+        return dict(result.mappings().one())
+
+
 @router.get("/member-invitations")
 async def list_my_member_invitations(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
