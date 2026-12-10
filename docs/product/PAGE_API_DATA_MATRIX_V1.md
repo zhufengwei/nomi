@@ -70,7 +70,7 @@
 | WB-18 | 客户与合作伙伴列表 | `GET/POST/DELETE /workbench/partners` | partner bookmarks、active cooperation relationships | 已有收藏与有效合作关系列表；不等于完整 CRM/联系人管理 |
 | WB-19 | 合作伙伴详情 | 当前无独立完整伙伴详情路由；可从搜索/伙伴列表读取部分信息 | enterprise、directory visibility、relationship | 部分：详情聚合、披露字段和联系人资料需核对/开发 |
 | WB-20~21 | 资料与文件 | 目前明确存在的是供应商申请附件接口 | attachment、file asset/version、scan status | 部分/缺失：通用企业文件中心 API 未见 |
-| WB-22~24 | 组织成员、邀请、角色管理 | `GET /workbench/organizations` 可列组织；未见成员邀请/成员 CRUD 路由 | enterprise_membership、account | **缺失**：成员管理页面不可先做可操作假 UI |
+| WB-22~24 | 组织成员、邀请、角色管理 | `GET/POST /workbench/members`、`GET /workbench/member-invitations`、accept/decline、PATCH member | enterprise_membership、user_account | **初版已实现**：仅站内邀请已注册且邮箱验证的账号；待 E2E 验收 |
 | WB-25 | 企业/工厂切换 | `GET /workbench/organizations`；工厂列表接口 | enterprise membership、factory profile | 部分：企业切换有数据基础，工厂上下文切换需确认 |
 
 ### 2.4 平台运营后台
@@ -97,7 +97,7 @@
 | P0 | OIDC provider/callback 未配置 | AUTH、所有受保护页面 | 先确定身份提供方并完成登录回调和会话测试 |
 | P0 | 可信扫描器未配置 | ENR-08、ADM-04、WB 文件中心 | 未 clean 一律禁止下载；unavailable 不得视为 clean |
 | P1 | 拼单 API 初版已注册，待集成验收 | WB-11~13 | 基于既有四表补齐状态/权限/并发测试及浏览器联调 |
-| P1 | 组织成员管理 API 未见 | WB-22~24 | 先定义邀请、成员状态、角色变更和审计规则 |
+| P1 | 组织成员管理 API 初版已实现，待浏览器 E2E | WB-22~24 | 补齐页面、错误状态与权限联调；未来再扩展未注册邮箱邀请/邮件投递 |
 | P1 | 通用企业文件中心 API 未见 | WB-20~21 | 定义文件归属、授权、版本、扫描和下载范围 |
 | P1 | 企业搜索详情 API 不完整 | WB-03 | 明确可见字段、详情权限、产品和工厂关联数据 |
 | P1 | 产品型号/规格/MOQ UI 与 API 完整度待核 | WB-06~07 | 对照数据库约束与请求/响应模型做字段级核对 |
@@ -149,7 +149,7 @@
 - 工厂、设备和产能列表/新增接口均已存在；设备模型不含购买年份。
 - 合作消息支持合作请求、采购询价、寻源请求和拼单邀请等消息类型；拼单邀请消息不等于独立拼单业务。
 - 企业伙伴 API 已返回收藏项和 active cooperation relationships；没有独立完整伙伴详情聚合路由证据。
-- 企业成员管理、通用文件中心、平台供应商目录、平台 dashboard、审计查询仍未发现对应完整业务路由；拼单已有初版 API，尚未完成集成验收。
+- 通用文件中心、平台供应商目录、平台 dashboard、审计查询仍未发现对应完整业务路由；拼单与企业成员管理 API 初版已实现，待浏览器 E2E。
 - 平台审核事件会写入 `platform_audit_event`；当前路由盘点未发现审计检索端点。
 
 上述为源码静态审计结论，不代表真实环境已联调或浏览器验收。
@@ -159,4 +159,4 @@
 - `group_production`、`group_production_participant`、`group_production_order`、`group_production_progress` 已在 0013 migration 建表；状态值必须按数据库 check constraint。
 - `file_asset`、`file_asset_version`、`file_asset_relation` 已在初始 SQL 建表；当前缺通用 API。
 - `product_image` 已建表并由 GET 读取；写接口缺失，且与 file_asset/version 的统一关联需设计。
-- `enterprise_membership` 已有成员角色和状态字段；缺成员管理路由与邀请 token 生命周期。
+- `enterprise_membership` 已有成员角色和状态字段；成员管理 API 已复用现有表实现。站内邀请绑定现有账号 ID，不新增 token 表。
