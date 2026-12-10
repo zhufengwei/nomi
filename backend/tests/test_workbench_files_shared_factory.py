@@ -440,6 +440,19 @@ def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
                 item["file_asset_id"] == str(asset_id)
                 for item in owner_restricted_list.json()["items"]
             )
+            owner_restricted_detail = client.get(
+                f"/api/v1/workbench/files/{asset_id}",
+                params={"enterprise_id": str(owner_enterprise_id)},
+                headers=owner_headers,
+            )
+            assert owner_restricted_detail.status_code == 200
+            owner_restricted_content = client.get(
+                f"/api/v1/workbench/files/{asset_id}/content",
+                params={"enterprise_id": str(owner_enterprise_id)},
+                headers=owner_headers,
+            )
+            assert owner_restricted_content.status_code == 200
+            assert owner_restricted_content.content == png_bytes
 
             owner_delete = client.delete(
                 f"/api/v1/workbench/files/{asset_id}/relations/{relation_id}",
