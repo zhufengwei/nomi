@@ -1,7 +1,7 @@
 # NOMI 生产拼单 API 契约草案 V1.0
 
 - 依据：`backend/alembic/versions/0013_group_production.py`
-- 当前状态：API 契约设计，尚未实现路由
+- 当前状态：初版 API 已实现；PostgreSQL 16 集成测试与 CI 验收中
 - 核心原则：复用既有四张表，不新增重复表；严格遵守数据库 check constraint。
 
 ## 1. 数据对象边界
@@ -60,7 +60,7 @@
 | GET | `/workbench/group-productions/{id}/participants` | 发起企业 writer | 查看参与企业及意向 |
 | POST | `/workbench/group-productions/{id}/participants/{participant_id}/orders` | 发起企业 writer | 显式创建订单记录 |
 | GET | `/workbench/group-productions/{id}/orders` | 发起企业或对应买方 | 只返回本企业可见订单 |
-| POST | `/workbench/group-productions/{id}/progress` | 发起企业 writer | 新增进度 |
+| POST | `/workbench/group-productions/{id}/orders/{order_id}/confirm` | 买方企业 writer | pending_confirmation → confirmed |\n| POST | `/workbench/group-productions/{id}/orders/{order_id}/cancel` | 买方或发起企业 writer | 仅取消 pending_confirmation |\n| POST | `/workbench/group-productions/{id}/orders/{order_id}/complete` | 发起企业 writer | confirmed → completed，需生产中/已完成 |\n| POST | `/workbench/group-productions/{id}/progress` | 发起企业 writer | 新增进度 |
 | GET | `/workbench/group-productions/{id}/progress` | 可见范围内成员 | 查看授权范围内进度 |
 
 实际权限还需按项目现有 permission code 机制落地；以上 writer 指 owner/admin/editor，不等于可跨企业访问。
@@ -163,3 +163,15 @@
 - private 拼单当前不会被新买方通过目录入口加入；后续需单独设计邀请授权。
 
 测试已新增 schema/路由契约单元测试；PostgreSQL 16 端到端业务流程、并发竞争、租户越权测试仍待 CI 和集成测试补齐。**当前不应标记为生产可用。**
+
+
+## 10. 订单确认闭环补充
+
+初版实现补齐了订单状态流转：
+- 发起企业从 confirmed participant 显式创建订单，状态为 pending_confirmation。
+- 买方企业 owner/admin/editor 可确认订单；只有该订单的 buyer_enterprise_id 匹配当前企业才可操作。
+- 买方或发起企业可取消尚未确认的 pending_confirmation 订单；已确认订单不支持单方取消，避免没有协商机制时被单边改写。
+- 发起企业可在拼单进入 in_production/completed 后将 confirmed 订单标记 completed。
+- 所有订单状态变更在事务中锁定 group_production 与 order 行，避免与拼单取消/状态迁移并发冲突。
+- 参与意向创建/撤回也要求 owner/admin/editor；viewer 只能查看，不能提交业务意向。
+- 拼单详情返回 confirmed_quantity 与当前企业自己的 participant_id/status，供前端展示和撤回。
