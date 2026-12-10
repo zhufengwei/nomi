@@ -202,7 +202,16 @@ async def _lock_product_version(
     row = result.mappings().one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="Product not found for this enterprise")
-    if row["updated_at"] != expected_updated_at:
+    current_updated_at = row["updated_at"]
+    # Browser clients round timestamps to milliseconds. Compare at millisecond
+    # precision so a token returned by the API is not rejected after one round trip.
+    current_ms = current_updated_at.replace(
+        microsecond=(current_updated_at.microsecond // 1000) * 1000
+    )
+    expected_ms = expected_updated_at.replace(
+        microsecond=(expected_updated_at.microsecond // 1000) * 1000
+    )
+    if current_ms != expected_ms:
         raise HTTPException(
             status_code=409,
             detail={

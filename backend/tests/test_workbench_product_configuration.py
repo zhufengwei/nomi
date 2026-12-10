@@ -1,3 +1,4 @@
+from datetime import datetime
 from uuid import uuid4
 
 import pytest
@@ -187,19 +188,35 @@ def test_product_structure_and_commercial_terms_lifecycle(monkeypatch) -> None:
                     ),
                     {"variant_id": variant_id},
                 )
+                connection.execute(
+                    text(
+                        """
+                        UPDATE product
+                        SET updated_at = TIMESTAMPTZ '2026-12-10 10:00:00.123456+00'
+                        WHERE id = :product_id
+                        """
+                    ),
+                    {"product_id": product_id},
+                )
 
             detail_url = f"/api/v1/workbench/products/{product_id}"
             params = {"enterprise_id": str(enterprise_id)}
             initial = client.get(detail_url, params=params, headers=headers)
             assert initial.status_code == 200, initial.text
             initial_version = initial.json()["updated_at"]
+            # JavaScript's Date keeps milliseconds; the API must accept the token
+            # after that precision loss instead of returning a permanent 409.
+            initial_dt = datetime.fromisoformat(initial_version)
+            initial_version_ms = initial_dt.replace(
+                microsecond=(initial_dt.microsecond // 1000) * 1000
+            ).isoformat()
 
             structure = client.put(
                 f"{detail_url}/structure",
                 headers=headers,
                 json={
                     "enterprise_id": str(enterprise_id),
-                    "expected_updated_at": initial_version,
+                    "expected_updated_at": initial_version_ms,
                     "factory_relations": [
                         {
                             "factory_id": str(factory_id),

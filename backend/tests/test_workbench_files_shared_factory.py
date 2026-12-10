@@ -1,0 +1,348 @@
+import hashlib
+import io
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
+
+from app.core.config import get_settings
+from app.core.identity import VerifiedIdentity
+from app.main import create_app
+from app.storage.local import LocalPrivateStorage
+
+
+def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
+    suffix = uuid4()
+    owner_token = "file-center-owner-token"
+    partner_token = "file-center-partner-token"
+    subjects = {
+        owner_token: f"file-center-owner-{suffix}",
+        partner_token: f"file-center-partner-{suffix}",
+    }
+
+    def fake_verify(token, _settings):
+        subject = subjects[token]
+        return VerifiedIdentity(
+            issuer="https://identity.example.test/",
+            subject=subject,
+            email=f"{subject}@example.test",
+            email_verified=True,
+            display_name=subject,
+        )
+
+    monkeypatch.setattr("app.core.auth.verify_identity_token", fake_verify)
+    settings = get_settings()
+    engine = create_engine(settings.database_url.replace("+asyncpg", "+psycopg"))
+    storage = LocalPrivateStorage(settings.private_storage_root)
+
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    partner_headers = {"Authorization": f"Bearer {partner_token}"}
+    owner_enterprise_id = None
+    partner_enterprise_id = None
+    factory_id = None
+    application_id = None
+    asset_id = uuid4()
+    version_id = uuid4()
+    attachment_id = uuid4()
+    relation_id = uuid4()
+    storage_key = f"file-center-tests/{uuid4().hex}.png"
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+    )
+    digest = hashlib.sha256(png_bytes).hexdigest()
+    stored = False
+
+    try:
+        storage.put(storage_key, io.BytesIO(png_bytes), max_bytes=1024)
+        stored = True
+        with TestClient(create_app()) as client:
+            owner = client.get("/api/v1/auth/me", headers=owner_headers)
+            partner = client.get("/api/v1/auth/me", headers=partner_headers)
+            assert owner.status_code == partner.status_code == 200
+
+            with engine.begin() as connection:
+                owner_enterprise_id = connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise (legal_name, country_code)
+                        VALUES ('File Center Owner Enterprise', 'CN')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                partner_enterprise_id = connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise (legal_name, country_code)
+                        VALUES ('File Center Shared Factory Partner', 'CN')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_membership
+                            (user_account_id, enterprise_id, membership_role,
+                             membership_status, joined_at)
+                        VALUES
+                            (CAST(:owner_account AS uuid), :owner_enterprise, 'owner', 'active', now()),
+                            (CAST(:partner_account AS uuid), :partner_enterprise, 'owner', 'active', now())
+                        """
+                    ),
+                    {
+                        "owner_account": owner.json()["id"],
+                        "owner_enterprise": owner_enterprise_id,
+                        "partner_account": partner.json()["id"],
+                        "partner_enterprise": partner_enterprise_id,
+                    },
+                )
+                factory_id = connection.execute(
+                    text(
+                        """
+                        INSERT INTO factory_profile (profile_name)
+                        VALUES ('Shared Factory For File Center')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_factory_relation
+                            (enterprise_id, factory_profile_id, relation_type)
+                        VALUES
+                            (:owner_enterprise, :factory_id, 'owner'),
+                            (:partner_enterprise, :factory_id, 'partner')
+                        """
+                    ),
+                    {
+                        "owner_enterprise": owner_enterprise_id,
+                        "partner_enterprise": partner_enterprise_id,
+                        "factory_id": factory_id,
+                    },
+                )
+                application_id = connection.execute(
+                    text(
+                        """
+                        INSERT INTO supplier_application
+                            (applicant_account_id, application_kind, enterprise_id, status)
+                        VALUES
+                            (CAST(:owner_account AS uuid), 'new_supplier', :owner_enterprise, 'draft')
+                        RETURNING id
+                        """
+                    ),
+                    {
+                        "owner_account": owner.json()["id"],
+                        "owner_enterprise": owner_enterprise_id,
+                    },
+                ).scalar_one()
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO file_asset
+                            (id, storage_key, original_name, mime_type, byte_size, sha256,
+                             uploaded_by_account_id, ownership_scope, visibility)
+                        VALUES
+                            (:asset_id, :storage_key, 'shared-factory.png', 'image/png',
+                             :size_bytes, :sha256, CAST(:owner_account AS uuid),
+                             'enterprise_owned', 'private')
+                        """
+                    ),
+                    {
+                        "asset_id": asset_id,
+                        "storage_key": storage_key,
+                        "size_bytes": len(png_bytes),
+                        "sha256": digest,
+                        "owner_account": owner.json()["id"],
+                    },
+                )
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO file_asset_version
+                            (id, file_asset_id, version_no, storage_key, sha256, byte_size)
+                        VALUES (:version_id, :asset_id, 1, :storage_key, :sha256, :size_bytes)
+                        """
+                    ),
+                    {
+                        "version_id": version_id,
+                        "asset_id": asset_id,
+                        "storage_key": storage_key,
+                        "sha256": digest,
+                        "size_bytes": len(png_bytes),
+                    },
+                )
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO supplier_application_attachment
+                            (id, application_id, step_code, storage_key, file_name, mime_type,
+                             file_size_bytes, uploaded_by_account_id, file_asset_id,
+                             file_asset_version_id, attachment_category, attachment_status,
+                             declared_mime_type, detected_mime_type, sha256, scan_status, verified_at)
+                        VALUES
+                            (:attachment_id, :application_id, 'products', :storage_key,
+                             'shared-factory.png', 'image/png', :size_bytes,
+                             CAST(:owner_account AS uuid), :asset_id, :version_id,
+                             'evidence', 'available', 'image/png', 'image/png', :sha256,
+                             'clean', now())
+                        """
+                    ),
+                    {
+                        "attachment_id": attachment_id,
+                        "application_id": application_id,
+                        "storage_key": storage_key,
+                        "size_bytes": len(png_bytes),
+                        "owner_account": owner.json()["id"],
+                        "asset_id": asset_id,
+                        "version_id": version_id,
+                        "sha256": digest,
+                    },
+                )
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO file_asset_relation
+                            (id, file_asset_id, relation_type, factory_profile_id)
+                        VALUES (:relation_id, :asset_id, 'factory_document', :factory_id)
+                        """
+                    ),
+                    {
+                        "relation_id": relation_id,
+                        "asset_id": asset_id,
+                        "factory_id": factory_id,
+                    },
+                )
+
+            # A shared-factory partner may read the owner's file metadata,
+            # versions and clean content through the active factory relation.
+            partner_list = client.get(
+                "/api/v1/workbench/files",
+                params={"enterprise_id": str(partner_enterprise_id)},
+                headers=partner_headers,
+            )
+            assert partner_list.status_code == 200, partner_list.text
+            assert any(
+                item["file_asset_id"] == str(asset_id)
+                for item in partner_list.json()["items"]
+            )
+
+            partner_detail = client.get(
+                f"/api/v1/workbench/files/{asset_id}",
+                params={"enterprise_id": str(partner_enterprise_id)},
+                headers=partner_headers,
+            )
+            assert partner_detail.status_code == 200, partner_detail.text
+            assert [item["file_asset_version_id"] for item in partner_detail.json()["versions"]] == [
+                str(version_id)
+            ]
+            assert any(
+                item["relation_id"] == str(relation_id)
+                for item in partner_detail.json()["relations"]
+            )
+
+            partner_content = client.get(
+                f"/api/v1/workbench/files/{asset_id}/content",
+                params={"enterprise_id": str(partner_enterprise_id)},
+                headers=partner_headers,
+            )
+            assert partner_content.status_code == 200, partner_content.text
+            assert partner_content.content == png_bytes
+
+            # Read access must not become write access: the partner is not the
+            # asset owner and cannot change its visibility, bind new relations or
+            # delete the owner's relation.
+            partner_visibility = client.patch(
+                f"/api/v1/workbench/files/{asset_id}/visibility",
+                headers=partner_headers,
+                json={"enterprise_id": str(partner_enterprise_id), "visibility": "restricted"},
+            )
+            assert partner_visibility.status_code == 404
+
+            partner_relation = client.post(
+                f"/api/v1/workbench/files/{asset_id}/relations",
+                headers=partner_headers,
+                json={
+                    "enterprise_id": str(partner_enterprise_id),
+                    "relation_type": "factory_document",
+                    "factory_profile_id": str(factory_id),
+                },
+            )
+            assert partner_relation.status_code == 404
+
+            partner_delete = client.delete(
+                f"/api/v1/workbench/files/{asset_id}/relations/{relation_id}",
+                params={"enterprise_id": str(partner_enterprise_id)},
+                headers=partner_headers,
+            )
+            assert partner_delete.status_code == 404
+
+            owner_visibility = client.patch(
+                f"/api/v1/workbench/files/{asset_id}/visibility",
+                headers=owner_headers,
+                json={"enterprise_id": str(owner_enterprise_id), "visibility": "restricted"},
+            )
+            assert owner_visibility.status_code == 200, owner_visibility.text
+            assert owner_visibility.json()["visibility"] == "restricted"
+
+            owner_delete = client.delete(
+                f"/api/v1/workbench/files/{asset_id}/relations/{relation_id}",
+                params={"enterprise_id": str(owner_enterprise_id)},
+                headers=owner_headers,
+            )
+            assert owner_delete.status_code == 200, owner_delete.text
+    finally:
+        if owner_enterprise_id is not None:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("DELETE FROM file_asset_relation WHERE file_asset_id = :asset_id"),
+                    {"asset_id": asset_id},
+                )
+                connection.execute(
+                    text("DELETE FROM supplier_application_attachment WHERE application_id = :id"),
+                    {"id": application_id},
+                )
+                connection.execute(
+                    text("DELETE FROM file_asset_version WHERE file_asset_id = :asset_id"),
+                    {"asset_id": asset_id},
+                )
+                connection.execute(
+                    text("DELETE FROM file_asset WHERE id = :asset_id"),
+                    {"asset_id": asset_id},
+                )
+                connection.execute(
+                    text("DELETE FROM supplier_application WHERE id = :id"),
+                    {"id": application_id},
+                )
+                connection.execute(
+                    text(
+                        """
+                        DELETE FROM enterprise_factory_relation
+                        WHERE enterprise_id = ANY(CAST(:ids AS uuid[]))
+                        """
+                    ),
+                    {"ids": [str(owner_enterprise_id), str(partner_enterprise_id)]},
+                )
+                connection.execute(
+                    text("DELETE FROM factory_profile WHERE id = :id"),
+                    {"id": factory_id},
+                )
+                connection.execute(
+                    text(
+                        """
+                        DELETE FROM enterprise_membership
+                        WHERE enterprise_id = ANY(CAST(:ids AS uuid[]))
+                        """
+                    ),
+                    {"ids": [str(owner_enterprise_id), str(partner_enterprise_id)]},
+                )
+                connection.execute(
+                    text("DELETE FROM enterprise WHERE id = ANY(CAST(:ids AS uuid[]))"),
+                    {"ids": [str(owner_enterprise_id), str(partner_enterprise_id)]},
+                )
+        if stored:
+            storage.delete(storage_key)
+        engine.dispose()

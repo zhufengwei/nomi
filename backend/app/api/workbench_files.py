@@ -107,10 +107,34 @@ async def _get_enterprise_asset(
     session: AsyncSession,
     asset_id: UUID,
     enterprise_id: UUID,
+    *,
+    include_shared: bool = True,
 ) -> dict[str, Any]:
+    # Read access may come from an active shared-factory/product relation, but
+    # only the owning enterprise may mutate the asset. Mutating endpoints pass
+    # include_shared=False so a shared viewer cannot change another tenant's file.
+    shared_scope = ""
+    if include_shared:
+        shared_scope = """
+                  OR EXISTS (
+                      SELECT 1
+                      FROM file_asset_relation r
+                      JOIN enterprise_factory_relation efr
+                        ON efr.factory_profile_id = r.factory_profile_id
+                       AND efr.enterprise_id = :enterprise_id
+                       AND efr.relation_status = 'active'
+                      WHERE r.file_asset_id = fa.id
+                  )
+                  OR EXISTS (
+                      SELECT 1
+                      FROM file_asset_relation r
+                      JOIN product p ON p.id = r.product_id
+                      WHERE r.file_asset_id = fa.id AND p.enterprise_id = :enterprise_id
+                  )
+        """
     result = await session.execute(
         text(
-            """
+            f"""
             SELECT fa.id::text AS file_asset_id, fa.original_name,
                    fa.mime_type, fa.byte_size, fa.sha256, fa.visibility,
                    fa.created_at, fa.archived_at
@@ -129,21 +153,7 @@ async def _get_enterprise_asset(
                       SELECT 1 FROM file_asset_relation r
                       WHERE r.file_asset_id = fa.id AND r.enterprise_id = :enterprise_id
                   )
-                  OR EXISTS (
-                      SELECT 1
-                      FROM file_asset_relation r
-                      JOIN enterprise_factory_relation efr
-                        ON efr.factory_profile_id = r.factory_profile_id
-                       AND efr.enterprise_id = :enterprise_id
-                       AND efr.relation_status = 'active'
-                      WHERE r.file_asset_id = fa.id
-                  )
-                  OR EXISTS (
-                      SELECT 1
-                      FROM file_asset_relation r
-                      JOIN product p ON p.id = r.product_id
-                      WHERE r.file_asset_id = fa.id AND p.enterprise_id = :enterprise_id
-                  )
+                  {shared_scope}
               )
             """
         ),
@@ -171,10 +181,8 @@ async def _require_clean_version(
             JOIN supplier_application_attachment a
               ON a.file_asset_id = fav.file_asset_id
              AND a.file_asset_version_id = fav.id
-            JOIN supplier_application sa ON sa.id = a.application_id
             WHERE fav.file_asset_id = :asset_id
               AND fav.id = :version_id
-              AND sa.enterprise_id = :enterprise_id
               AND a.attachment_status = 'available'
               AND a.scan_status = 'clean'
               AND a.deleted_at IS NULL
@@ -184,7 +192,6 @@ async def _require_clean_version(
         {
             "asset_id": asset_id,
             "version_id": version_id,
-            "enterprise_id": enterprise_id,
         },
     )
     row = result.mappings().one_or_none()
@@ -211,9 +218,7 @@ async def _require_latest_clean_file(
             JOIN supplier_application_attachment a
               ON a.file_asset_id = fav.file_asset_id
              AND a.file_asset_version_id = fav.id
-            JOIN supplier_application sa ON sa.id = a.application_id
             WHERE fav.file_asset_id = :asset_id
-              AND sa.enterprise_id = :enterprise_id
               AND a.attachment_status = 'available'
               AND a.scan_status = 'clean'
               AND a.deleted_at IS NULL
@@ -222,7 +227,7 @@ async def _require_latest_clean_file(
             {lock}
             """
         ),
-        {"asset_id": asset_id, "enterprise_id": enterprise_id},
+        {"asset_id": asset_id},
     )
     row = result.mappings().one_or_none()
     if row is None:
@@ -286,13 +291,11 @@ async def list_enterprise_files(
                        AS version_count,
                    (SELECT a.attachment_status
                     FROM supplier_application_attachment a
-                    JOIN supplier_application sa ON sa.id = a.application_id
-                    WHERE a.file_asset_id = fa.id AND sa.enterprise_id = :enterprise_id
+                    WHERE a.file_asset_id = fa.id
                     ORDER BY a.created_at DESC LIMIT 1) AS attachment_status,
                    (SELECT a.scan_status
                     FROM supplier_application_attachment a
-                    JOIN supplier_application sa ON sa.id = a.application_id
-                    WHERE a.file_asset_id = fa.id AND sa.enterprise_id = :enterprise_id
+                    WHERE a.file_asset_id = fa.id
                     ORDER BY a.created_at DESC LIMIT 1) AS scan_status
             FROM file_asset fa
             WHERE fa.ownership_scope = 'enterprise_owned'
@@ -347,24 +350,20 @@ async def get_enterprise_file(
                    v.byte_size, v.created_at,
                    (SELECT a.attachment_status
                     FROM supplier_application_attachment a
-                    JOIN supplier_application sa ON sa.id = a.application_id
                     WHERE a.file_asset_id = v.file_asset_id
                       AND a.file_asset_version_id = v.id
-                      AND sa.enterprise_id = :enterprise_id
                     ORDER BY a.created_at DESC LIMIT 1) AS attachment_status,
                    (SELECT a.scan_status
                     FROM supplier_application_attachment a
-                    JOIN supplier_application sa ON sa.id = a.application_id
                     WHERE a.file_asset_id = v.file_asset_id
                       AND a.file_asset_version_id = v.id
-                      AND sa.enterprise_id = :enterprise_id
                     ORDER BY a.created_at DESC LIMIT 1) AS scan_status
             FROM file_asset_version v
             WHERE v.file_asset_id = :asset_id
             ORDER BY v.version_no DESC
             """
         ),
-        {"asset_id": asset_id, "enterprise_id": enterprise_id},
+        {"asset_id": asset_id},
     )
     relations = await session.execute(
         text(
@@ -407,7 +406,9 @@ async def create_file_relation(
 ) -> dict[str, Any]:
     await _require_writer(session, account["id"], payload.enterprise_id)
     role = await _membership_role(session, account["id"], payload.enterprise_id)
-    asset = await _get_enterprise_asset(session, asset_id, payload.enterprise_id)
+    asset = await _get_enterprise_asset(
+        session, asset_id, payload.enterprise_id, include_shared=False
+    )
     await _require_file_visibility(role, asset)
     await _require_latest_clean_file(session, asset_id, payload.enterprise_id)
     if payload.relation_type == "factory_document":
@@ -435,7 +436,9 @@ async def create_file_relation(
     async with session.begin():
         await _require_writer(session, account["id"], payload.enterprise_id)
         role = await _membership_role(session, account["id"], payload.enterprise_id)
-        asset = await _get_enterprise_asset(session, asset_id, payload.enterprise_id)
+        asset = await _get_enterprise_asset(
+            session, asset_id, payload.enterprise_id, include_shared=False
+        )
         await _require_file_visibility(role, asset)
         await _require_latest_clean_file(
             session, asset_id, payload.enterprise_id, for_update=True
@@ -517,13 +520,15 @@ async def delete_file_relation(
 ) -> dict[str, Any]:
     await _require_writer(session, account["id"], enterprise_id)
     role = await _membership_role(session, account["id"], enterprise_id)
-    asset = await _get_enterprise_asset(session, asset_id, enterprise_id)
+    asset = await _get_enterprise_asset(session, asset_id, enterprise_id, include_shared=False)
     await _require_file_visibility(role, asset)
     await session.commit()
     async with session.begin():
         await _require_writer(session, account["id"], enterprise_id)
         role = await _membership_role(session, account["id"], enterprise_id)
-        asset = await _get_enterprise_asset(session, asset_id, enterprise_id)
+        asset = await _get_enterprise_asset(
+            session, asset_id, enterprise_id, include_shared=False
+        )
         await _require_file_visibility(role, asset)
         result = await session.execute(
             text(
@@ -568,13 +573,17 @@ async def update_file_visibility(
     role = await _membership_role(session, account["id"], payload.enterprise_id)
     if role not in {"owner", "admin"}:
         raise HTTPException(status_code=403, detail="Enterprise owner or admin required")
-    await _get_enterprise_asset(session, asset_id, payload.enterprise_id)
+    await _get_enterprise_asset(
+        session, asset_id, payload.enterprise_id, include_shared=False
+    )
     await session.commit()
     async with session.begin():
         role = await _membership_role(session, account["id"], payload.enterprise_id)
         if role not in {"owner", "admin"}:
             raise HTTPException(status_code=403, detail="Enterprise owner or admin required")
-        await _get_enterprise_asset(session, asset_id, payload.enterprise_id)
+        await _get_enterprise_asset(
+            session, asset_id, payload.enterprise_id, include_shared=False
+        )
         result = await session.execute(
             text(
                 """
@@ -614,9 +623,7 @@ async def download_enterprise_file(
                 JOIN supplier_application_attachment a
                   ON a.file_asset_id = v.file_asset_id
                  AND a.file_asset_version_id = v.id
-                JOIN supplier_application sa ON sa.id = a.application_id
                 WHERE v.file_asset_id = :asset_id
-                  AND sa.enterprise_id = :enterprise_id
                   AND a.attachment_status = 'available'
                   AND a.scan_status = 'clean'
                   AND a.deleted_at IS NULL
@@ -624,7 +631,7 @@ async def download_enterprise_file(
                 LIMIT 1
                 """
             ),
-            {"asset_id": asset_id, "enterprise_id": enterprise_id},
+            {"asset_id": asset_id},
         )
         version_id = latest.scalar_one_or_none()
         if version_id is None:
@@ -636,8 +643,16 @@ async def download_enterprise_file(
     except (FileNotFoundError, ValueError):
         raise HTTPException(status_code=404, detail="File content not found") from None
     filename = quote(version["file_name"] or asset["original_name"] or "enterprise-file")
+
+    def stream_file():
+        try:
+            while chunk := file_obj.read(1024 * 1024):
+                yield chunk
+        finally:
+            file_obj.close()
+
     return StreamingResponse(
-        file_obj,
+        stream_file(),
         media_type=version["detected_mime_type"],
         headers={
             "Content-Disposition": f"attachment; filename*=UTF-8''{filename}",
