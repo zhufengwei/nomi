@@ -109,7 +109,7 @@
 | 页面/功能 | 现状 | 开发判断 |
 |---|---|---|
 | 生产拼单列表/详情/创建/编辑/取消/参与意向/订单/进度 | 已新增 `workbench_group_productions.py` 并注册；复用 0013 四张表 | 初版 API 已实现；CI、PostgreSQL 端到端、并发和租户隔离测试待验收 |
-| 企业成员邀请/撤销/角色变更/成员审计 | 仅有 organizations 成员企业列表查询；平台角色授权属于另一套权限 | 需要新增企业成员管理 API |
+| 企业成员列表/邀请/接受/拒绝/角色状态管理 | `workbench_members.py` 已注册；复用 enterprise_membership；邀请仅限已注册且邮箱验证的账号 | 初版 API 与 PostgreSQL 集成测试已实现；外部邮件、未注册邮箱邀请和独立成员审计仍未实现 |
 | 通用企业文件中心 | 初始 SQL 已有 file_asset/file_asset_version/file_asset_relation；API 层目前主要是供应商申请附件路由 | 基于现有资产表实现统一查询、上传意图、关联、版本、披露与授权 API |
 | 产品图片绑定/产品媒体管理 | 产品 CRUD 请求模型未见图片字段；附件路由绑定申请上下文 | 需明确文件资产与产品关系后开发 |
 | 伙伴详情聚合 | 搜索结果与伙伴列表可用；未发现伙伴详情独立路由 | 可先由搜索/伙伴数据组合页面，但正式详情需字段授权方案 |
@@ -194,5 +194,5 @@
 - 0013 migration 已建立拼单主档、参与意向、独立订单、生产进度四表；当前已补独立 FastAPI router 初版，仍需 CI、PostgreSQL 端到端、并发与租户隔离验收。
 - file_asset、file_asset_version、file_asset_relation 已在初始 SQL 存在；缺的是通用业务 API 与统一授权/扫描链路。
 - product_image 已存在且 GET 返回图片元数据，但未见写接口，且与 file_asset/version 仍是双轨关系。
-- enterprise_membership 已有成员关系结构；邀请生命周期和管理 API 尚缺。
+- enterprise_membership 已有成员关系结构；成员管理 API 初版已实现，邀请仅限现有已验证账号，未提供外部邮件投递。
 - ProductUpdate 当前只覆盖基础字段，未覆盖 models/variants/specifications/moqs/price_tiers。
