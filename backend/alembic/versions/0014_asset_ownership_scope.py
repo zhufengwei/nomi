@@ -4,6 +4,8 @@ Revision ID: 0014_asset_ownership_scope
 Revises: 0013_group_production
 """
 
+import sqlalchemy as sa
+
 from alembic import op
 
 revision = "0014_asset_ownership_scope"
@@ -13,24 +15,21 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.execute(
-        """
-        DO $
-        DECLARE constraint_name text;
-        BEGIN
-            FOR constraint_name IN
-                SELECT conname
-                FROM pg_constraint
-                WHERE conrelid = 'file_asset'::regclass
-                  AND contype = 'c'
-                  AND pg_get_constraintdef(oid) ILIKE '%ownership_scope%'
-            LOOP
-                EXECUTE format('ALTER TABLE file_asset DROP CONSTRAINT %I', constraint_name);
-            END LOOP;
-        END
-        $;
-        """
-    )
+    bind = op.get_bind()
+    constraint_names = bind.execute(
+        sa.text(
+            """
+            SELECT conname
+            FROM pg_constraint
+            WHERE conrelid = 'file_asset'::regclass
+              AND contype = 'c'
+              AND pg_get_constraintdef(oid) ILIKE :pattern
+            """
+        ),
+        {"pattern": "%ownership_scope%"},
+    ).scalars().all()
+    for constraint_name in constraint_names:
+        op.drop_constraint(constraint_name, "file_asset", type_="check")
     op.create_check_constraint(
         "ck_file_asset_ownership_scope",
         "file_asset",
