@@ -81,7 +81,7 @@ Add a dedicated upload-session record (final table/column names to follow reposi
 - `enterprise_id`, `created_by_account_id`, `created_by_membership_id`;
 - `purpose` (phase 1: exactly `product_image`; a new purpose needs a forward migration);
 - target context: `product_id` NOT NULL, optional `model_id`/`variant_id`; composite FKs prove product→enterprise, model→product and variant→model ownership/hierarchy;
-- a creation guard (`nomi_guard_upload_session`) that rejects a session whose creator has no active writer membership or whose product is not owned by the session enterprise, and makes the intent/target immutable after insert;
+- a creation guard (`nomi_guard_upload_session`) that rejects a session whose creator has no active writer membership or whose product is not owned by the session enterprise, makes the intent/target immutable after insert, and enforces one-way revocation (NULL → timestamp once; no clear/rewrite by runtime);
 - storage key generated server-side;
 - token hash only (never persist the raw token);
 - declared filename, MIME, byte size and optional expected SHA-256;
@@ -795,7 +795,7 @@ CREATE UNIQUE INDEX uq_supplier_scan_job_active_version_provider
 4. makes `infected` terminal for the automated lifecycle (a later non-malicious verdict raises unless maintenance repairs it);
 5. updates the job, the canonical state and the legacy projection in one transaction. Projection rules: `malicious` quarantines every non-deleted attachment of the version; `clean`/`error` updates only `pending_validation` and `legacy_unverified` rows; `available`/`rejected`/`deleted` history is not rewritten by the function and needs a reviewed repair.
 
-The scanner service is external and holds no database write role; it only submits signed verdicts. Because the callback transaction is the durable write, no outbox is required for the canonical row; a failed callback is retried with the same event id and is rejected as a conflicting replay only if its evidence changed. Runtime loses direct `UPDATE` on `file_asset_version_scan_state`. Its job-table column grant remains for claim/lease/dispatch, but E.5a (`trg_guard_scan_job_terminal_state`) rejects any runtime write of `clean`/`infected` status, `clean`/`malicious` verdict, or callback evidence; only the SECURITY DEFINER function (current_user = migration role) may write those. Dispatch recovery may still set `queued`/`submitted`/`error` without a verdict. **Residual:** a compromised runtime can still mark a live job `error` (delivery DoS) but cannot approve content; moving claim/lease into a separate worker role or controlled function is a future hardening step.
+The scanner service is external and holds no database write role; it only submits signed verdicts. Because the callback transaction is the durable write, no outbox is required for the canonical row; a failed callback is retried with the same event id and is rejected as a conflicting replay only if its evidence changed. Runtime loses direct `UPDATE` on `file_asset_version_scan_state`. Its job-table column grant remains for claim/lease/dispatch, but E.5a (`trg_guard_scan_job_terminal_state`) rejects any runtime write of `clean`/`infected` status, `clean`/`malicious` verdict, or callback evidence, and rejects any update to a job whose OLD row is already terminal clean/infected (no downgrade to error/queued/submitted). Only the SECURITY DEFINER function (current_user = migration role) may write those. Dispatch recovery may still set `queued`/`submitted`/`error` without a verdict. **Residual:** a compromised runtime can still mark a live job `error` (delivery DoS) but cannot approve or downgrade content; moving claim/lease into a separate worker role or controlled function is a future hardening step.
 
 ### 11.4 P1-D — the DDL is a single ordered document
 
@@ -832,6 +832,8 @@ The bootstrap schema already has `UNIQUE (file_asset_id, version_no)` on `file_a
 | P2 compatibility batch (trigger order, enqueue/callback contract, legacy projection, B.4 NULL, E.6 nullable MIME, duplicate index, G.1 coverage, event replay) | DDL E.1/E.3a/E.4/E.5/E.5a/E.6/C.3/B.4/G.1; §11.3, §11.7, §11.13 | **DESIGN CLOSED**; NOT RUN |
 | Doubao R2: runtime can write terminal job verdict | DDL E.5a, PART F; §11.3 | **DESIGN CLOSED**; NOT RUN |
 | ChatGPT REV5 P2: maintenance authorization path undefined | DDL PART A A.2, PART F; §11.16 | **DESIGN CLOSED**; NOT RUN |
+| ChatGPT REV5-002 P1: maintenance membership without object/audit privileges | DDL F.2, E.8; §11.16 | **DESIGN CLOSED**; NOT RUN |
+| ChatGPT REV5-002 P2: terminal downgrade / `revoked_at` reversibility | DDL E.5a, E.3a; §11.15 | **DESIGN CLOSED**; NOT RUN |
 | P1-C active job uniqueness / idempotency / callback | DDL C.5, E.5; §11.3 | **DESIGN CLOSED**; NOT RUN |
 | P1-D duplicate/deprecated DDL | DDL rewrite; §11.4 | **CLOSED** (static) |
 | P2-E policy key | DDL C.4; §11.5 | **DESIGN CLOSED**; NOT RUN |
@@ -867,6 +869,9 @@ These rows extend §10.13; none has been executed.
 | Role | runtime member of maintenance / maintenance LOGIN / runtime superuser | PART A raises before DDL |
 | Role | operator without membership / with time-bound grant / after revoke | direct access denied / `SET ROLE` works and audit row written / denied again |
 | Role | runtime executes `SET ROLE nomi_maintenance` | denied |
+| Role | maintenance owner update, version delete, scan-state repair | allowed only on granted tables/columns; other DML denied |
+| Role | maintenance audit via E.8 / direct INSERT / UPDATE / DELETE on `platform_audit_event` | function succeeds / denied / denied / denied |
+| Session | runtime sets `revoked_at` NULL→timestamp / timestamp→NULL / timestamp→different timestamp | first succeeds; last two raise |
 | Session | create with foreign membership, foreign product, model of another product, variant of another model | trigger / composite FK rejects |
 | Session | update purpose/product/model/variant/token/intent after insert | trigger rejects; only revoked_at/consumed fields move |
 | Session | complete after the product/model/variant no longer matches the session | function raises; session not consumed |
@@ -876,6 +881,7 @@ These rows extend §10.13; none has been executed.
 | Callback | second terminal event for a finished job | exception |
 | Callback | infected state then clean verdict from another attempt | exception unless maintenance |
 | Callback | stale lease, provider mismatch, digest mismatch | rejected |
+| Callback | runtime downgrades an existing clean/infected job to error/queued/submitted | E.5a raises; job unchanged |
 | Projection | malicious verdict on `available`/`rejected` attachment | quarantined |
 | Projection | clean/error on `legacy_unverified`; `rejected` untouched | follows verdict / unchanged |
 | Legacy | `not_scanned` + NULL digest + no job / with a job | B.4 passes / B.4 raises |
@@ -887,7 +893,7 @@ These rows extend §10.13; none has been executed.
 
 ### 11.11 Revision 4 status
 
-Revision 4 closes the listed blockers at the design and DDL level only. `CLAUDE-PR8-REV4-BACKFILL-REPAIR-001` replaced the invalid `unavailable` mapping in D.3 and added B.9–B.11. `CLAUDE-PR8-REV4-P1-REPAIR-002` removed the migration role's unexecutable REVOKE, added the session purpose/target binding with three validation points, closed the P2 compatibility set, and defined the maintenance operator authorization path (§11.12–§11.16). Both changed design documents only. Implementation remains **BLOCKED**: no DDL or migration has been executed, no scanner worker/provider exists, and every test in §10.13 and §11.10 — including the repair rows — is **NOT RUN**. Passing static review is not implementation or acceptance.
+Revision 4 closes the listed blockers at the design and DDL level only. `CLAUDE-PR8-REV4-BACKFILL-REPAIR-001` replaced the invalid `unavailable` mapping in D.3 and added B.9–B.11. `CLAUDE-PR8-REV4-P1-REPAIR-002` removed the migration role's unexecutable REVOKE, added the session purpose/target binding with three validation points, closed the P2 compatibility set, and defined the maintenance operator authorization path. The REV5-002 follow-up adds the maintenance object privileges and audit writer (F.2/E.8) and blocks terminal-job downgrade and reversible session revocation. Both changed design documents only. Implementation remains **BLOCKED**: no DDL or migration has been executed, no scanner worker/provider exists, and every test in §10.13 and §11.10 — including the repair rows — is **NOT RUN**. Passing static review is not implementation or acceptance.
 
 **Status:** DESIGN REVIEW READY — implementation BLOCKED; all tests NOT RUN.
 
@@ -981,18 +987,22 @@ Target ownership matrix:
 | 7. G.1 coverage | Unknown/conflicting/NULL/no-attachment cases were not all listed | G.1 adds conflicting-pair, NULL-status, live-job/no-job expectation branches | `0013`/`0003` status domains; D.3 mapping |
 | 8. Cross-job event replay | Unique event id could surface as an unhandled 500 | E.5 raises SQLSTATE `23505` for a visible cross-job event; the unique constraint arbitrates concurrency; API maps to 409 | `0006_attachment_scan_jobs.py:101`; `scanner_callbacks.py:74-90,199-202` |
 | R2. Terminal verdict bypass | Runtime column grant could write clean/infected and callback evidence | E.5a guard; runtime may only write dispatch state | `scan_jobs.py:claim/release`; `platform_supplier_applications` not involved |
+| 9. Terminal downgrade | E.5a checked only NEW; runtime could downgrade an existing clean/infected job to error/queued/submitted | E.5a also rejects any runtime update when OLD is terminal clean/infected | `0006` status domain; `0007` allows `error` + `error`/NULL |
+| 10. Session revocation reversibility | Runtime `UPDATE(revoked_at)` could clear or rewrite an existing revocation | E.3a allows only NULL → timestamp once; rejects NULL-ward or rewritten timestamps | new session table; PART F grant |
 
 ### 11.16 Maintenance role authorization path
 
 **Finding (ChatGPT REV5 spot-check P2).** The design lets E.1/E.2 use `current_user = 'nomi_maintenance'` for owner repair and version deletion, but the bootstrap only creates a NOLOGIN role. NOLOGIN alone is not an authorization design; the path by which an operator acquires that identity, and the audit around it, was undefined.
+
+**Finding (ChatGPT REV5-002 P1).** Membership alone is not object privilege. The DDL had no `GRANT ... TO nomi_maintenance`, so `SET ROLE` succeeded but every repair DML failed with permission denied. F.2 and E.8 now grant the minimum surface explicitly.
 
 **Design:**
 
 - Add a human-only `nomi_operator` LOGIN role (`NOCREATEROLE`, `NOSUPERUSER`, no table privileges of its own). It is **not** the API role and is never used by application code.
 - An administrator grants `nomi_operator` membership in `nomi_maintenance` only for a bounded repair window, and revokes it afterwards. No migration or application code grants this membership; `nomi_runtime` is never a member and cannot `SET ROLE nomi_maintenance` (PART A asserts this).
 - Operator procedure: connect as `nomi_operator` with a named `application_name`, `SET ROLE nomi_maintenance`, run the reviewed repair under a statement timeout, write an audit row, `RESET ROLE`, disconnect. Repair scripts are reviewed and stored with the incident/ticket, not improvised in the API.
-- Audit: before and after the repair the operator writes `platform_audit_event` (`action='file_asset.maintenance_repair'`, resource type/id, reason, request/ticket id, outcome) or an equivalent append-only maintenance log. PostgreSQL connection/statement logging captures `SET ROLE`; the audit row is the business record.
-- Least privilege: `nomi_maintenance` receives only the table/column privileges needed for the specific repair function (owner correction, version delete/repair, infected-state repair). It does not receive DDL, role management, or blanket `ALL` on application tables. SECURITY DEFINER functions stay owned by `nomi_migration`.
-- Revocation and restore drill: after the window, the administrator verifies `pg_auth_members` no longer contains the operator membership; a test asserts runtime cannot `SET ROLE nomi_maintenance`, and that the operator's direct table access fails without the role. The drill is repeated before production use.
+- **Object privileges (DDL F.2), minimum surface only:** `USAGE` on schema `public`; `SELECT` on `file_asset`, `file_asset_version`, `file_asset_version_scan_state`; `UPDATE (owner_enterprise_id)` on `file_asset`; `DELETE` on `file_asset_version`; `UPDATE (scan_status, availability_status, verdict_at, verified_at, last_scan_job_id, updated_at)` on `file_asset_version_scan_state`. No DDL, role management, blanket `ALL`, attachment/job tables, or direct audit-table write.
+- **Audit (DDL E.8):** maintenance has no direct `INSERT` on `platform_audit_event`; it calls `nomi_record_maintenance_audit(action, resource_type, resource_id, outcome, request_id, metadata)`, a `SECURITY DEFINER` function owned by the migration role that fixes `actor_type='maintenance_operator'` and validates the payload. `UPDATE`/`DELETE` on the audit table are revoked from runtime and maintenance, so it is append-only for application roles. `metadata` must carry ticket/reason and affected ids; PostgreSQL connection/statement logging is the independent record.
+- Revocation and restore drill: after the window, the administrator verifies `pg_auth_members` no longer contains the operator membership; a test asserts runtime cannot `SET ROLE nomi_maintenance`, the operator has no direct table access without the role, and the repair DML succeeds only with the granted columns. The drill is repeated before production use.
 
-**Residual:** the operator role itself is a deployment/runbook artifact; this design defines the authorization and audit contract, not production identity issuance.
+**Residual:** the operator role itself is a deployment/runbook artifact; this design defines the authorization, object privileges and audit contract, not production identity issuance. The audit table owner can still alter rows; database-level append-only enforcement against the owner would require a separate immutable audit store.

@@ -40,6 +40,9 @@
 --   P2   deployment staging, callback/enqueue contract, legacy projection,
 --        B.4 NULL digest, E.6 nullable MIME, no duplicate version index,
 --        expanded G.1, cross-job event conflict, E.5a terminal guard.
+--   P2b  REV5-002: block runtime downgrade of an existing terminal job,
+--        one-way session revocation, minimum nomi_maintenance grants and the
+--        controlled maintenance audit writer (E.8, F.2).
 --
 -- Every test implied by this file is NOT RUN. No database was connected.
 
@@ -933,6 +936,14 @@ BEGIN
             THEN
                 RAISE EXCEPTION 'upload session intent is immutable after creation';
             END IF;
+            -- Revocation is one-way for runtime: NULL -> timestamp once, and
+            -- never back to NULL or a different timestamp. Migration/maintenance
+            -- may repair it outside this branch.
+            IF NEW.revoked_at IS DISTINCT FROM OLD.revoked_at THEN
+                IF OLD.revoked_at IS NOT NULL OR NEW.revoked_at IS NULL THEN
+                    RAISE EXCEPTION 'upload session revocation is one-way';
+                END IF;
+            END IF;
         END IF;
         RETURN NEW;
     END IF;
@@ -1437,6 +1448,14 @@ LANGUAGE plpgsql
 AS $$
 BEGIN
     IF current_user NOT IN ('nomi_migration', 'nomi_maintenance') THEN
+        -- A previously terminal job is immutable for runtime. Checking only NEW
+        -- would let runtime downgrade clean/infected to error/queued/submitted.
+        IF OLD.status IN ('clean', 'infected')
+           OR OLD.verdict IN ('clean', 'malicious')
+        THEN
+            RAISE EXCEPTION
+                'a terminal scan result cannot be changed by runtime';
+        END IF;
         IF NEW.status IN ('clean', 'infected')
            OR NEW.verdict IN ('clean', 'malicious')
         THEN
@@ -1536,6 +1555,53 @@ FROM file_asset fa
 JOIN file_asset_version fv ON fv.file_asset_id = fa.id
 LEFT JOIN file_asset_version_scan_state s ON s.file_asset_version_id = fv.id;
 
+-- E.8 maintenance audit writer. nomi_maintenance has no direct INSERT on
+-- platform_audit_event; it may only call this SECURITY DEFINER function, which
+-- fixes the actor type and validates the payload. The audit table is append-only
+-- for runtime and maintenance (PART F revokes UPDATE/DELETE); the database owner
+-- remains able to alter it, so connection/statement logging is the independent
+-- record. p_metadata must carry the ticket/reason and affected ids.
+CREATE OR REPLACE FUNCTION nomi_record_maintenance_audit(
+    p_action text,
+    p_resource_type text,
+    p_resource_id uuid,
+    p_outcome text,
+    p_request_id text,
+    p_metadata jsonb
+) RETURNS uuid
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+    v_id uuid;
+BEGIN
+    IF p_action IS NULL OR btrim(p_action) = ''
+       OR p_resource_type IS NULL OR btrim(p_resource_type) = ''
+       OR p_outcome NOT IN ('success', 'denied', 'failure')
+    THEN
+        RAISE EXCEPTION 'invalid maintenance audit payload';
+    END IF;
+
+    INSERT INTO platform_audit_event
+        (actor_account_id, actor_type, action, resource_type, resource_id,
+         outcome, request_id, metadata)
+    VALUES
+        (NULL, 'maintenance_operator', p_action, p_resource_type, p_resource_id,
+         p_outcome, p_request_id, COALESCE(p_metadata, '{}'::jsonb))
+    RETURNING id INTO v_id;
+
+    RETURN v_id;
+END;
+$$;
+
+ALTER FUNCTION nomi_record_maintenance_audit(text, text, uuid, text, text, jsonb)
+    OWNER TO nomi_migration;
+REVOKE ALL ON FUNCTION nomi_record_maintenance_audit(text, text, uuid, text, text, jsonb)
+    FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION nomi_record_maintenance_audit(text, text, uuid, text, text, jsonb)
+    TO nomi_maintenance;
+
 -- ===========================================================================
 -- PART F — Privileges and rollout ordering
 -- ===========================================================================
@@ -1558,6 +1624,27 @@ REVOKE UPDATE ON supplier_attachment_scan_job FROM nomi_runtime;
 GRANT UPDATE (status, verdict, dispatch_attempts, lease_expires_at,
               last_dispatch_error, updated_at)
     ON supplier_attachment_scan_job TO nomi_runtime;
+
+-- F.2 Maintenance break-glass privileges: minimum surface only. Membership in
+-- nomi_maintenance is granted by an administrator for a bounded window; these
+-- object privileges are what the role can do once it has that membership.
+-- Nothing here is granted to nomi_runtime or nomi_operator.
+REVOKE ALL ON file_asset, file_asset_version, file_asset_version_scan_state
+    FROM nomi_maintenance;
+GRANT USAGE ON SCHEMA public TO nomi_maintenance;
+GRANT SELECT ON file_asset, file_asset_version, file_asset_version_scan_state
+    TO nomi_maintenance;
+GRANT UPDATE (owner_enterprise_id) ON file_asset TO nomi_maintenance;
+GRANT DELETE ON file_asset_version TO nomi_maintenance;
+GRANT UPDATE (scan_status, availability_status, verdict_at, verified_at,
+              last_scan_job_id, updated_at)
+    ON file_asset_version_scan_state TO nomi_maintenance;
+
+-- Audit is append-only for application roles. Runtime still inserts its own
+-- events; maintenance writes only through nomi_record_maintenance_audit (E.8).
+REVOKE UPDATE, DELETE ON platform_audit_event FROM nomi_runtime;
+REVOKE UPDATE, DELETE ON platform_audit_event FROM nomi_maintenance;
+REVOKE INSERT ON platform_audit_event FROM nomi_maintenance;
 
 -- Rollout ordering (hard gate; see §11.13). A single migration cannot both add
 -- the guard/revokes and keep the legacy runtime path alive:
