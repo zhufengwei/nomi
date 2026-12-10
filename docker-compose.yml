@@ -1,0 +1,58 @@
+name: nomi-supplier
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: nomi-supplier-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-gnb}
+      POSTGRES_USER: ${POSTGRES_USER:-gnb}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gnb_local_change_me}
+      TZ: Asia/Shanghai
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - nomi_supplier_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-gnb} -d ${POSTGRES_DB:-gnb}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    stop_grace_period: 30s
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: nomi-supplier-api
+    restart: unless-stopped
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      APP_NAME: ${APP_NAME:-Nomi Supplier Platform API}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-gnb}:${POSTGRES_PASSWORD:-gnb_local_change_me}@postgres:5432/${POSTGRES_DB:-gnb}
+      CORS_ORIGINS: ${CORS_ORIGINS:-[]}
+      OIDC_PROVIDER_ID: ${OIDC_PROVIDER_ID:-nomi_oidc}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_AUDIENCE: ${OIDC_AUDIENCE:-}
+      OIDC_JWKS_URL: ${OIDC_JWKS_URL:-}
+      TZ: Asia/Shanghai
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["/bin/sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+volumes:
+  nomi_supplier_postgres_data:
