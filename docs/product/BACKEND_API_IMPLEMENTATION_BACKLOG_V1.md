@@ -55,7 +55,8 @@
 | DELETE | `/workbench/organizations/{enterprise_id}/members/{account_id}` | 移除成员 |
 
 ### 规则
-- 复用现有 enterprise_membership，不新建重复成员主表；角色沿用 owner/admin/editor/viewer。\n- invitation 状态可在 membership 中表示，但安全邀请需要一次性 token hash、expires_at、revoked_at、accepted_at 等生命周期数据；先确认是否新增独立 invitation 表。
+- 复用现有 enterprise_membership，不新建重复成员主表；角色沿用 owner/admin/editor/viewer。
+- invitation 状态可在 membership 中表示，但安全邀请需要一次性 token hash、expires_at、revoked_at、accepted_at 等生命周期数据；先确认是否新增独立 invitation 表。
 - 只有 owner/admin 可管理成员；操作者不得授予高于自身可授予范围的角色。
 - 最后一个 active owner 不得被移除或降级。
 - 邀请令牌一次性、限时、不可明文写日志；重复邀请有幂等处理。
@@ -83,7 +84,9 @@ viewer 无写权限；跨企业成员不可见；邀请过期/撤销不可接受
 | GET | `/workbench/files/{file_id}/download` | 安全下载 |
 
 ### 规则
-- 复用 file_asset/file_asset_version/file_asset_relation，不重复创建文件资产主表。\n- 现有 relation 只支持 enterprise/factory/product 三类对象；新增对象类型前先评估 schema 与约束。\n- 文件资产与业务对象绑定分离；一个文件可按产品规则允许多对象引用，但不得跨租户引用。
+- 复用 file_asset/file_asset_version/file_asset_relation，不重复创建文件资产主表。
+- 现有 relation 只支持 enterprise/factory/product 三类对象；新增对象类型前先评估 schema 与约束。
+- 文件资产与业务对象绑定分离；一个文件可按产品规则允许多对象引用，但不得跨租户引用。
 - 分类、来源、上传人、更新时间、版本、扫描状态、披露范围均可追踪。
 - 默认 private；公开/平台/指定合作伙伴范围必须由企业有权限成员明确授权。
 - 替换版本不覆盖历史版本；下载只允许当前有效且 clean 的版本。
