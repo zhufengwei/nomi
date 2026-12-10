@@ -139,6 +139,8 @@ export default function FilesPage() {
     const enterpriseId = selectedEnterpriseId;
     setUploadContextEnterpriseId(enterpriseId);
     setApplicationsState({ enterpriseId, items: [] });
+    setApplicationId(undefined);
+    setSelectedFile(null);
     setUploadOpen(true);
     setApplicationsLoading(true);
     try {
