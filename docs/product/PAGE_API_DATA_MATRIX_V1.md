@@ -101,7 +101,7 @@ PR #6 叠加在 PR #2 之上，因此运行代码 = PR #6 HEAD `569ea27`。本�
 | WB-02 | 企业/工厂/产品搜索 | 已实现且有 API | `GET /workbench/search`（`workbench.py:249`）；`workbench/search/page.tsx:45` | enterprise、factory、product、directory visibility | 搜索仅来自平台记录；分页/筛选已接入 |
 | WB-03 | 搜索结果详情 | 部分实现 | 企业详情抽屉：`GET /workbench/partners/{id}`（`workbench.py:532`）+ `components/partner-detail-drawer.tsx` | enterprise、directory profile、cooperation | 企业详情可用；工厂/产品搜索行没有独立聚合详情 |
 | WB-04 | 产品列表 | 已实现且有 API | `GET /workbench/products`（`workbench_products.py:225`）；`workbench/products/page.tsx:143` | product | — |
-| WB-05 | 产品新建/编辑 | 已实现且有 API | `POST/PUT /workbench/products`（280/671）、`PUT /{id}/structure`（342）、`PUT /{id}/commercial-terms`（566）；`products/page.tsx:174/222` | product、category、models、variants、specifications、MOQ、price tiers | 分阶段保存；配置版本冲突 409 已处理（PR #6） |
+| WB-05 | 产品新建/编辑 | 已实现且有 API | `POST/PUT /workbench/products`（280/671）、`PUT /{id}/structure`（342）、`PUT /{id}/commercial-terms`（566）；`products/page.tsx:174/222` | product、category、models、variants、specifications、MOQ、price tiers | 分阶段保存；使用单调递增 `configuration_version` 防止覆盖，版本冲突返回 409（PR #6） |
 | WB-06~07 | 产品详情、图片 | 已实现且有 API | `GET /{id}`（507）；图片 202/253/367/417/458/508；`products/page.tsx:563` | product model/variant/spec、product_image、file_asset | 图片 upload-intent/bind/list/delete/content 已接入 |
 | WB-08~09 | 合作消息收件箱/详情 | 已实现且有 API | `GET /workbench/messages`（229）、`GET /{id}`（340）、`POST /{id}/read`（378）；`messages/page.tsx:64/79` | platform_conversation、platform_message | 收件箱/已发送、已读 |
 | WB-10 | 发起合作请求 | 仅 API | `POST /workbench/messages`（150）、`POST /{id}/replies`（475）；前端无新建会话表单 | conversation、message | 页面只能回复/决策，不能新建会话 |
