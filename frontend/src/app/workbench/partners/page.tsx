@@ -5,6 +5,7 @@ import type { ColumnsType } from "antd/es/table";
 import { useEffect, useState } from "react";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
 import { useAuth } from "@/components/auth-provider";
+import { PartnerDetailDrawer } from "@/components/partner-detail-drawer";
 
 interface Bookmark {
   enterprise_id: string;
@@ -40,6 +41,7 @@ export default function PartnersPage() {
   const [noteTargetEnterpriseId, setNoteTargetEnterpriseId] = useState<string | null>(null);
   const [noteValue, setNoteValue] = useState("");
   const [noteSaving, setNoteSaving] = useState(false);
+  const [partnerDetailId, setPartnerDetailId] = useState<string | null>(null);
   const organization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
   const canWrite = ["owner", "admin", "editor"].includes(organization?.membership_role || "viewer");
 
@@ -118,6 +120,7 @@ export default function PartnersPage() {
     { title: "备注", dataIndex: "note", key: "note", render: (value?: string) => value || "—" },
     { title: "收藏时间", dataIndex: "created_at", key: "created_at", render: (value: string) => new Date(value).toLocaleDateString() },
     { title: "操作", key: "action", render: (_, row) => canWrite ? <>
+      <Button type="link" onClick={() => setPartnerDetailId(row.enterprise_id)}>企业资料</Button>
       <Button type="link" onClick={() => editNote(row)}>编辑备注</Button>
       <Button type="link" danger onClick={() => void remove(row.enterprise_id)}>取消收藏</Button>
     </> : "—" },
@@ -144,13 +147,14 @@ export default function PartnersPage() {
           loading={loading}
           pagination={{ pageSize: 10 }}
           columns={[
-            { title: "合作企业", dataIndex: "legal_name", key: "legal_name" },
+            { title: "合作企业", dataIndex: "legal_name", key: "legal_name", render: (value: string) => <Button type="link" onClick={() => setPartnerDetailId(relationships.find((item) => item.legal_name === value)?.enterprise_id || null)}>{value}</Button> },
             { title: "关系类型", dataIndex: "relationship_type", key: "relationship_type" },
             { title: "方向", dataIndex: "direction", key: "direction", render: (value: string) => <Tag>{value === "initiated" ? "我方发起" : "对方发起"}</Tag> },
             { title: "建立时间", dataIndex: "accepted_at", key: "accepted_at", render: (value?: string) => value ? new Date(value).toLocaleDateString() : "—" },
           ]}
         />
       </div>
+      <PartnerDetailDrawer open={Boolean(partnerDetailId)} enterpriseId={partnerDetailId} onClose={() => setPartnerDetailId(null)} />
       <Modal
         title="编辑伙伴备注"
         open={noteOpen && noteContextEnterpriseId === selectedEnterpriseId}
