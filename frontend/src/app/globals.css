@@ -77,3 +77,6 @@ a { color: inherit; text-decoration: none; }
 .detail-subsection { padding: 12px 0; border-bottom: 1px solid #edf0f3; }
 .variant-line { margin: 10px 0 0 14px; padding-left: 12px; border-left: 2px solid #e7edf2; }
 .invite-field { display: grid; gap: 8px; margin: 16px 0; }
+
+.file-input { width: 100%; padding: 10px; border: 1px solid #dbe2e9; background: #fff; color: #33475b; }
+.hash-text { word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
