@@ -21,7 +21,8 @@
 | API_PAGE_COVERAGE_AUDIT_V1.md | 页面与后端路由、字段模型、API 缺口代码对账 | 已建立（代码静态审计，非运行时联调） |
 | BACKEND_API_IMPLEMENTATION_BACKLOG_V1.md | 缺失 API 的接口草案、权限规则、开发优先级与验收标准 | 已建立（规划稿，未实现） |
 | DATABASE_SCHEMA_PAGE_AUDIT_V1.md | 现有迁移表结构与页面/API 需求对账 | 已建立（静态迁移审计） |
-| GROUP_PRODUCTION_API_CONTRACT_V1.md | 拼单 API、状态机、权限、事务与验收契约 | 已建立（API 契约，未实现） |\n| PRODUCT_EDIT_API_CONTRACT_V1.md | 产品型号、规格、MOQ、价格阶梯完整编辑契约 | 已建立（API 契约，未实现） |
+| GROUP_PRODUCTION_API_CONTRACT_V1.md | 拼单 API、状态机、权限、事务与验收契约 | 已建立（API 契约，未实现） |
+| PRODUCT_EDIT_API_CONTRACT_V1.md | 产品型号、规格、MOQ、价格阶梯完整编辑契约 | 已建立（API 契约，未实现） |
 
 ## 2. 页面交付状态定义
 
