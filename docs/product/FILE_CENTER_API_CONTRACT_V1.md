@@ -1,6 +1,6 @@
 # NOMI 企业文件中心 API 契约 V1.0
 
-- 代码：\`backend/app/api/workbench_files.py\`
+- 代码：`backend/app/api/workbench_files.py`
 - 数据表：file_asset、file_asset_version、file_asset_relation、supplier_application_attachment
 - 状态：初版已实现；PostgreSQL 集成测试/CI 验收中
 
@@ -8,13 +8,13 @@
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| POST | \`/workbench/files/upload-intents\` | 基于同企业供应商申请创建上传意图 |
-| GET | \`/workbench/files?enterprise_id=...\` | 企业文件列表 |
-| GET | \`/workbench/files/{asset_id}?enterprise_id=...\` | 文件详情、版本和业务关联 |
-| POST | \`/workbench/files/{asset_id}/relations\` | 关联企业/工厂/产品 |
-| DELETE | \`/workbench/files/{asset_id}/relations/{relation_id}\` | 解除业务关联 |
-| PATCH | \`/workbench/files/{asset_id}/visibility\` | owner/admin 设置 private 或 restricted |
-| GET | \`/workbench/files/{asset_id}/content?enterprise_id=...\` | 安全读取指定或最新 clean 文件版本 |
+| POST | `/workbench/files/upload-intents` | 基于同企业供应商申请创建上传意图 |
+| GET | `/workbench/files?enterprise_id=...` | 企业文件列表 |
+| GET | `/workbench/files/{asset_id}?enterprise_id=...` | 文件详情、版本和业务关联 |
+| POST | `/workbench/files/{asset_id}/relations` | 关联企业/工厂/产品 |
+| DELETE | `/workbench/files/{asset_id}/relations/{relation_id}` | 解除业务关联 |
+| PATCH | `/workbench/files/{asset_id}/visibility` | owner/admin 设置 private 或 restricted |
+| GET | `/workbench/files/{asset_id}/content?enterprise_id=...` | 安全读取指定或最新 clean 文件版本 |
 
 ## 2. 上传与扫描
 
@@ -23,7 +23,7 @@
 - step_code 只允许 enterprise/factory/products/equipment_capacity/quality_qualification/site_media。
 - 当前文件类型允许 PDF/JPEG/PNG；大小上限 20 MiB（同时受既有上传服务配置限制）。
 - 文件扫描完成前可以在文件列表查看状态，但不可绑定业务对象或下载。
-- \`file_asset.ownership_scope\` 必须是 enterprise_owned；未绑定企业的 applicant_owned 文件不进入企业文件中心。
+- `file_asset.ownership_scope` 必须是 enterprise_owned；未绑定企业的 applicant_owned 文件不进入企业文件中心。
 
 ## 3. 业务关联
 
