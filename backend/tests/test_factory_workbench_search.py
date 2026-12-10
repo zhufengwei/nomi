@@ -381,7 +381,8 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
             )
             assert factories.status_code == 200, factories.text
             assert [item["name"] for item in factories.json()["items"]] == [
-                "Listed Huzhou Factory"
+                "Listed Huzhou Factory",
+                "Owner Huzhou Factory",
             ]
 
             hidden = client.get(
