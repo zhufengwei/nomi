@@ -22,7 +22,7 @@
 
 两个新接口都必须提交：
 - enterprise_id：服务端校验当前账号 active membership 和产品归属。
-- expected_updated_at：来自产品详情 GET 的更新时间，必须带时区。
+- expected_configuration_version：来自产品详情 GET 的 `configuration_version`，是单调递增整数。
 - structure 还要求 factory_relations 至少一条；models 可为空。
 - commercial-terms 接收完整 moqs 与 price_tiers 目标集合。
 
@@ -35,7 +35,7 @@
 - 关系写入时仍检查 active；后续关系 ended/disputed 不会自动改写历史产品关系，且历史引用不允许删除关系身份。
 - 未提交的 variant/model 视为待删除对象；如被 group_production、product_image、product_moq 或 product_price_tier 引用，则返回 409，不做物理删除。
 - 由于商业条款引用 model/variant，新增型号后如需绑定 MOQ/价格，先提交 structure 获取新 ID，再提交 commercial-terms。
-- 产品更新使用行锁和 expected_updated_at 比较；旧版本返回 409，不能静默覆盖。
+- 产品更新使用单调递增 `configuration_version` 和事务内原子条件更新；旧版本返回 409，不能静默覆盖。
 
 ### commercial-terms
 - 每条已有 MOQ/price tier 携带自己的稳定 ID；新条目不传 ID。
@@ -43,7 +43,7 @@
 - model_id/variant_id 必须属于当前产品，variant 必须属于指定 model。
 - MOQ 数量必须大于零；价格数量、金额精度与币种受 Pydantic 和数据库约束。
 - 价格披露范围只能是 private/platform/selected_partners。
-- 更新也使用 expected_updated_at，避免覆盖并发修改。
+- 更新也使用 expected_configuration_version，避免覆盖并发修改。
 
 ## 4. 前端交互要求
 
@@ -63,7 +63,7 @@
 - 被拼单、图片、MOQ、价格阶梯引用的 model/variant 不可删除。
 - MOQ/price tier ID 不能跨产品更新。
 - 币种、数量、日期、披露范围校验。
-- 旧 expected_updated_at 返回 409。
+- 旧 expected_configuration_version 返回 409；两个并发请求只能一个成功。
 - 保存后 GET 返回完整嵌套配置。
 - 事务失败回滚，不产生半套结构。
 
