@@ -188,6 +188,10 @@ async def _get_visible_group(
                    gp.variant_id::text AS variant_id, gp.title, gp.product_name_snapshot,
                    gp.model_code_snapshot, gp.variant_name_snapshot, gp.target_quantity,
                    gp.minimum_quantity, gp.quantity_unit, gp.visibility_scope,
+                   (SELECT COALESCE(sum(p.requested_quantity), 0)
+                    FROM group_production_participant p
+                    WHERE p.group_production_id = gp.id AND p.status = 'confirmed')
+                    AS confirmed_quantity,
                    gp.cutoff_at, gp.expected_delivery_date, gp.status, gp.notes,
                    gp.created_by_account_id::text AS created_by_account_id,
                    gp.created_at, gp.updated_at,
