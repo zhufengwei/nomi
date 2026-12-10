@@ -1,7 +1,7 @@
-from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+import asyncio
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -14,6 +14,7 @@ from app.api.workbench_product_configuration import (
 )
 from app.core.config import get_settings
 from app.core.identity import VerifiedIdentity
+from app.db.session import dispose_engine
 from app.main import create_app
 
 
@@ -424,111 +425,124 @@ def test_concurrent_product_structure_updates_allow_one_winner(monkeypatch) -> N
     product_id = None
     headers = {"Authorization": f"Bearer {token}"}
 
-    try:
-        with TestClient(create_app()) as client:
-            account = client.get("/api/v1/auth/me", headers=headers)
-            assert account.status_code == 200
-            with engine.begin() as connection:
-                enterprise_id = connection.execute(
-                    text(
-                        """
-                        INSERT INTO enterprise (legal_name, country_code)
-                        VALUES ('Concurrent Product Enterprise', 'CN')
-                        RETURNING id
-                        """
+    async def race_two_structure_updates() -> tuple[list[int], int]:
+        nonlocal enterprise_id, factory_id, product_id
+        # Both requests share one event loop and one application instance, so
+        # the async engine/pool is never used from a foreign event loop. Each
+        # request still gets its own AsyncSession from the dependency.
+        app = create_app()
+        transport = httpx.ASGITransport(app=app)
+        try:
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                account = await client.get("/api/v1/auth/me", headers=headers)
+                assert account.status_code == 200
+                with engine.begin() as connection:
+                    enterprise_id = connection.execute(
+                        text(
+                            """
+                            INSERT INTO enterprise (legal_name, country_code)
+                            VALUES ('Concurrent Product Enterprise', 'CN')
+                            RETURNING id
+                            """
+                        )
+                    ).scalar_one()
+                    connection.execute(
+                        text(
+                            """
+                            INSERT INTO enterprise_membership
+                                (user_account_id, enterprise_id, membership_role,
+                                 membership_status, joined_at)
+                            VALUES
+                                (CAST(:account_id AS uuid), :enterprise_id, 'owner', 'active', now())
+                            """
+                        ),
+                        {"account_id": account.json()["id"], "enterprise_id": enterprise_id},
                     )
-                ).scalar_one()
-                connection.execute(
-                    text(
-                        """
-                        INSERT INTO enterprise_membership
-                            (user_account_id, enterprise_id, membership_role,
-                             membership_status, joined_at)
-                        VALUES
-                            (CAST(:account_id AS uuid), :enterprise_id, 'owner', 'active', now())
-                        """
-                    ),
-                    {"account_id": account.json()["id"], "enterprise_id": enterprise_id},
-                )
-                factory_id = connection.execute(
-                    text(
-                        """
-                        INSERT INTO factory_profile (profile_name)
-                        VALUES ('Concurrent Product Factory')
-                        RETURNING id
-                        """
+                    factory_id = connection.execute(
+                        text(
+                            """
+                            INSERT INTO factory_profile (profile_name)
+                            VALUES ('Concurrent Product Factory')
+                            RETURNING id
+                            """
+                        )
+                    ).scalar_one()
+                    connection.execute(
+                        text(
+                            """
+                            INSERT INTO enterprise_factory_relation
+                                (enterprise_id, factory_profile_id, relation_type)
+                            VALUES (:enterprise_id, :factory_id, 'owner')
+                            """
+                        ),
+                        {"enterprise_id": enterprise_id, "factory_id": factory_id},
                     )
-                ).scalar_one()
-                connection.execute(
-                    text(
-                        """
-                        INSERT INTO enterprise_factory_relation
-                            (enterprise_id, factory_profile_id, relation_type)
-                        VALUES (:enterprise_id, :factory_id, 'owner')
-                        """
-                    ),
-                    {"enterprise_id": enterprise_id, "factory_id": factory_id},
-                )
-                product_id = connection.execute(
-                    text(
-                        """
-                        INSERT INTO product (enterprise_id, product_name)
-                        VALUES (:enterprise_id, 'Concurrent Product')
-                        RETURNING id
-                        """
-                    ),
-                    {"enterprise_id": enterprise_id},
-                ).scalar_one()
+                    product_id = connection.execute(
+                        text(
+                            """
+                            INSERT INTO product (enterprise_id, product_name)
+                            VALUES (:enterprise_id, 'Concurrent Product')
+                            RETURNING id
+                            """
+                        ),
+                        {"enterprise_id": enterprise_id},
+                    ).scalar_one()
 
-            detail_url = f"/api/v1/workbench/products/{product_id}"
-            initial = client.get(
-                detail_url,
-                params={"enterprise_id": str(enterprise_id)},
-                headers=headers,
-            )
-            assert initial.status_code == 200, initial.text
-            expected_version = initial.json()["configuration_version"]
-            payload = {
-                "enterprise_id": str(enterprise_id),
-                "expected_configuration_version": expected_version,
-                "factory_relations": [
-                    {
-                        "factory_id": str(factory_id),
-                        "production_relation_type": "self_manufactured",
-                    }
-                ],
-                "models": [],
-            }
-            barrier = Barrier(2)
+                detail_url = f"/api/v1/workbench/products/{product_id}"
+                params = {"enterprise_id": str(enterprise_id)}
+                initial = await client.get(detail_url, params=params, headers=headers)
+                assert initial.status_code == 200, initial.text
+                expected_version = initial.json()["configuration_version"]
+                payload = {
+                    "enterprise_id": str(enterprise_id),
+                    "expected_configuration_version": expected_version,
+                    "factory_relations": [
+                        {
+                            "factory_id": str(factory_id),
+                            "production_relation_type": "self_manufactured",
+                        }
+                    ],
+                    "models": [],
+                }
+                barrier = asyncio.Barrier(2)
 
-            def attempt_update() -> int:
-                with TestClient(create_app()) as thread_client:
-                    barrier.wait(timeout=10)
-                    return thread_client.put(
+                async def attempt_update() -> int:
+                    await barrier.wait()
+                    response = await client.put(
                         f"{detail_url}/structure",
                         headers=headers,
                         json=payload,
-                    ).status_code
+                    )
+                    return response.status_code
 
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                status_codes = sorted(pool.map(lambda _: attempt_update(), range(2)))
+                status_codes = sorted(
+                    await asyncio.gather(attempt_update(), attempt_update())
+                )
+                return status_codes, expected_version
+        finally:
+            # The test owns this loop's async engine; leave no connection bound
+            # to a closed loop for the rest of the suite.
+            await dispose_engine()
 
-            assert status_codes == [200, 409]
-            with engine.begin() as connection:
-                final_version = connection.execute(
-                    text(
-                        "SELECT configuration_version FROM product WHERE id = :product_id"
-                    ),
-                    {"product_id": product_id},
-                ).scalar_one()
-                relation_count = connection.execute(
-                    text(
-                        "SELECT count(*) FROM product_factory_relation WHERE product_id = :product_id"
-                    ),
-                    {"product_id": product_id},
-                ).scalar_one()
-            assert final_version == expected_version + 1
-            assert relation_count == 1
+    try:
+        status_codes, expected_version = asyncio.run(race_two_structure_updates())
+
+        assert status_codes == [200, 409]
+        with engine.begin() as connection:
+            final_version = connection.execute(
+                text(
+                    "SELECT configuration_version FROM product WHERE id = :product_id"
+                ),
+                {"product_id": product_id},
+            ).scalar_one()
+            relation_count = connection.execute(
+                text(
+                    "SELECT count(*) FROM product_factory_relation WHERE product_id = :product_id"
+                ),
+                {"product_id": product_id},
+            ).scalar_one()
+        assert final_version == expected_version + 1
+        assert relation_count == 1
     finally:
         if product_id is not None:
             with engine.begin() as connection:

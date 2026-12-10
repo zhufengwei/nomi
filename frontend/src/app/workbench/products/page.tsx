@@ -6,6 +6,7 @@ import {
 import type { ColumnsType } from "antd/es/table";
 import { useEffect, useState } from "react";
 import { ApiError, apiErrorMessage, apiFetch, uploadToIntent } from "@/lib/api";
+import { productVersionConflict } from "@/lib/product-conflict";
 import { useAuth } from "@/components/auth-provider";
 
 interface ProductRow {
@@ -81,7 +82,7 @@ interface ProductState {
 
 export default function ProductsPage() {
   const { selectedEnterpriseId, organizations } = useAuth();
-  const { message } = AntApp.useApp();
+  const { message, modal } = AntApp.useApp();
   const [state, setState] = useState<ProductState>({ enterpriseId: null, items: [], error: "" });
   const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
   const [selectedProductEnterpriseId, setSelectedProductEnterpriseId] = useState<string | null>(null);
@@ -293,6 +294,30 @@ export default function ProductsPage() {
     }]);
   }
 
+  function confirmProductVersionReload(
+    reason: unknown,
+    productId: string,
+    discardDrafts: () => void,
+  ): boolean {
+    const conflict = productVersionConflict(reason);
+    if (!conflict) return false;
+    const versionNote = conflict.currentConfigurationVersion === null
+      ? ""
+      : `（当前配置版本 ${conflict.currentConfigurationVersion}）`;
+    modal.confirm({
+      title: "产品资料已被其他成员修改",
+      content: `你保存的编辑基于旧版本${versionNote}。重新加载会放弃当前未保存的草稿，并以最新 configuration_version 作为新的编辑基线。`,
+      okText: "放弃草稿并重新加载",
+      cancelText: "保留当前草稿",
+      onOk: async () => {
+        discardDrafts();
+        await openProduct(productId);
+        message.info("已加载最新产品资料，请重新编辑后保存。");
+      },
+    });
+    return true;
+  }
+
   async function saveCommercialTerms() {
     if (!selectedEnterpriseId || termsContextEnterpriseId !== selectedEnterpriseId
       || termsContextProductId !== detail?.product_id || !detail || !canWrite) return;
@@ -346,7 +371,13 @@ export default function ProductsPage() {
       await openProduct(detail.product_id);
       message.success("MOQ 与价格阶梯已保存");
     } catch (reason) {
-      message.error(apiErrorMessage(reason));
+      if (!confirmProductVersionReload(reason, detail.product_id, () => {
+        setTermsOpen(false);
+        setTermsContextEnterpriseId(null);
+        setTermsContextProductId(null);
+      })) {
+        message.error(apiErrorMessage(reason));
+      }
     } finally {
       setTermsBusy(false);
     }
@@ -460,7 +491,13 @@ export default function ProductsPage() {
       await openProduct(detail.product_id);
       message.success("型号与规格已保存");
     } catch (reason) {
-      message.error(apiErrorMessage(reason));
+      if (!confirmProductVersionReload(reason, detail.product_id, () => {
+        setStructureOpen(false);
+        setStructureContextEnterpriseId(null);
+        setStructureContextProductId(null);
+      })) {
+        message.error(apiErrorMessage(reason));
+      }
     } finally {
       setStructureBusy(false);
     }
