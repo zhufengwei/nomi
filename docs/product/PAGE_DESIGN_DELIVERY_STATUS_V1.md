@@ -84,3 +84,14 @@
 6. 权限、隐私、文件扫描和异常状态已纳入验收。
 
 **当前结论：页面范围与主要规格文档已形成；正式前端已从占位目录推进到可构建的工作台初版，覆盖登录 BFF、六步入库向导、概览、产品完整核心编辑、工厂/设备/产能新增、消息、拼单主要流程、成员邀请、文件列表和平台入库审核。仍有工厂/设备/产能删除、独立文件上传/版本替换、伙伴联系人管理、平台运营统计/审计检索，以及企业/工厂基础字段结构化和强类型入库 schema 等能力未完成。当前分支 CI 正在持续验证，尚未完成真实 OIDC 配置、生产对象存储/扫描器、视觉稿评审和浏览器 E2E；因此不能宣称全部页面完成或系统可上线。详见 API_PAGE_COVERAGE_AUDIT_V1.md 与 DATABASE_SCHEMA_PAGE_AUDIT_V1.md。**
+
+
+## 最新代码验证记录（2026-12-10）
+
+- 分支：`design/page-inventory-v1`
+- PR：`#2`（Draft，未合并）
+- 最新 HEAD：`8660d2dbefbbd6fb20cc4ecd7226d31882b77367`
+- Frontend CI：ESLint、TypeScript、Next.js production build 全部通过。
+- Backend CI：Alembic head、108 项 API 测试、Ruff 全部通过。
+- PostgreSQL 16 schema CI：通过。
+- 以上为 CI 构建/测试证据；不代表已完成真实浏览器 E2E、生产部署、对象存储或可信扫描器演练。
