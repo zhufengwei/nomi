@@ -47,6 +47,8 @@ class GroupProductionCreate(BaseModel):
     def validate_quantities_and_dates(self):
         if self.minimum_quantity > self.target_quantity:
             raise ValueError("minimum_quantity cannot exceed target_quantity")
+        if self.variant_id is not None and self.model_id is None:
+            raise ValueError("variant_id requires model_id")
         if self.cutoff_at is not None and self.cutoff_at.tzinfo is None:
             raise ValueError("cutoff_at must include a timezone")
         return self
@@ -121,6 +123,16 @@ class GroupProgressCreate(BaseModel):
     quantity_completed: Decimal | None = Field(default=None, ge=0)
     quantity_unit: str | None = Field(default=None, min_length=1, max_length=48)
     note: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("quantity_unit")
+    @classmethod
+    def normalize_progress_unit(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("quantity_unit cannot be blank")
+        return normalized
 
 
 class GroupOrderCreate(BaseModel):
