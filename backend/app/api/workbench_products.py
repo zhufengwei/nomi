@@ -505,7 +505,7 @@ async def get_product(
         text(
             """
             SELECT p.id::text AS product_id, p.product_name, p.description, p.material,
-                   p.brand_name, p.created_at, p.updated_at
+                   p.brand_name, p.created_at, p.updated_at, p.configuration_version
             FROM product p
             WHERE p.id = :product_id AND p.enterprise_id = :enterprise_id
             """
@@ -654,9 +654,11 @@ async def update_product(
                     description = :description,
                     material = :material,
                     brand_name = :brand_name,
-                    updated_at = now()
+                    updated_at = now(),
+                    configuration_version = configuration_version + 1
                 WHERE id = :product_id AND enterprise_id = :enterprise_id
-                RETURNING id::text AS product_id, product_name, description, material, brand_name
+                RETURNING id::text AS product_id, product_name, description, material,
+                          brand_name, configuration_version
                 """
             ),
             {

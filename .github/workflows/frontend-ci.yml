@@ -2,7 +2,7 @@ name: Frontend CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, "design/**"]
     paths:
       - "frontend/**"
       - ".github/workflows/frontend-ci.yml"
@@ -32,5 +32,7 @@ jobs:
         run: npm run lint
       - name: Type check
         run: npm run typecheck
+      - name: Unit tests
+        run: npm test
       - name: Production build
         run: npm run build

@@ -15,6 +15,7 @@ from app.core.auth import get_current_account
 from app.core.config import get_settings
 from app.db.session import get_db_session
 from app.storage.local import LocalPrivateStorage
+from app.storage.streaming import iter_file_chunks
 
 router = APIRouter(prefix="/workbench/files", tags=["enterprise-file-center"])
 
@@ -61,7 +62,63 @@ class FileVisibilityUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enterprise_id: UUID
-    visibility: Literal["private", "restricted"]
+    visibility: Literal["private", "restricted", "shared"]
+
+
+# Direct ownership: the asset came from this enterprise's supplier application,
+# or an enterprise_document relation names it explicitly.
+DIRECT_FILE_OWNER_SQL = """
+    EXISTS (
+        SELECT 1
+        FROM supplier_application_attachment owner_attachment
+        JOIN supplier_application owner_application
+          ON owner_application.id = owner_attachment.application_id
+        WHERE owner_attachment.file_asset_id = fa.id
+          AND owner_application.enterprise_id = :enterprise_id
+    )
+    OR EXISTS (
+        SELECT 1 FROM file_asset_relation owner_relation
+        WHERE owner_relation.file_asset_id = fa.id
+          AND owner_relation.enterprise_id = :enterprise_id
+    )
+"""
+
+# A shared file is readable by another enterprise only when all of these hold:
+# the file is explicitly marked shared, the reader has an active relation to the
+# linked factory, the file owner has an active relation to that factory, and the
+# two enterprises have an active cooperation relationship.
+SHARED_FILE_READER_SQL = """
+    fa.visibility = 'shared'
+    AND EXISTS (
+        SELECT 1
+        FROM file_asset_relation shared_relation
+        JOIN enterprise_factory_relation reader_factory
+          ON reader_factory.factory_profile_id = shared_relation.factory_profile_id
+         AND reader_factory.enterprise_id = :enterprise_id
+         AND reader_factory.relation_status = 'active'
+        JOIN supplier_application_attachment shared_attachment
+          ON shared_attachment.file_asset_id = shared_relation.file_asset_id
+        JOIN supplier_application shared_application
+          ON shared_application.id = shared_attachment.application_id
+        JOIN enterprise_factory_relation owner_factory
+          ON owner_factory.factory_profile_id = shared_relation.factory_profile_id
+         AND owner_factory.enterprise_id = shared_application.enterprise_id
+         AND owner_factory.relation_status = 'active'
+        JOIN enterprise_cooperation_relationship cooperation
+          ON cooperation.relationship_status = 'active'
+         AND (
+             (
+                 cooperation.initiator_enterprise_id = shared_application.enterprise_id
+                 AND cooperation.recipient_enterprise_id = :enterprise_id
+             )
+             OR (
+                 cooperation.initiator_enterprise_id = :enterprise_id
+                 AND cooperation.recipient_enterprise_id = shared_application.enterprise_id
+             )
+         )
+        WHERE shared_relation.file_asset_id = fa.id
+    )
+"""
 
 
 
@@ -110,28 +167,11 @@ async def _get_enterprise_asset(
     *,
     include_shared: bool = True,
 ) -> dict[str, Any]:
-    # Read access may come from an active shared-factory/product relation, but
-    # only the owning enterprise may mutate the asset. Mutating endpoints pass
-    # include_shared=False so a shared viewer cannot change another tenant's file.
+    # Read access may come from an explicit shared file, but only the owning
+    # enterprise may mutate the asset. Mutating endpoints pass include_shared=False.
     shared_scope = ""
     if include_shared:
-        shared_scope = """
-                  OR EXISTS (
-                      SELECT 1
-                      FROM file_asset_relation r
-                      JOIN enterprise_factory_relation efr
-                        ON efr.factory_profile_id = r.factory_profile_id
-                       AND efr.enterprise_id = :enterprise_id
-                       AND efr.relation_status = 'active'
-                      WHERE r.file_asset_id = fa.id
-                  )
-                  OR EXISTS (
-                      SELECT 1
-                      FROM file_asset_relation r
-                      JOIN product p ON p.id = r.product_id
-                      WHERE r.file_asset_id = fa.id AND p.enterprise_id = :enterprise_id
-                  )
-        """
+        shared_scope = f"OR ({SHARED_FILE_READER_SQL})"
     result = await session.execute(
         text(
             f"""
@@ -143,16 +183,7 @@ async def _get_enterprise_asset(
               AND fa.ownership_scope = 'enterprise_owned'
               AND fa.archived_at IS NULL
               AND (
-                  EXISTS (
-                      SELECT 1
-                      FROM supplier_application_attachment a
-                      JOIN supplier_application sa ON sa.id = a.application_id
-                      WHERE a.file_asset_id = fa.id AND sa.enterprise_id = :enterprise_id
-                  )
-                  OR EXISTS (
-                      SELECT 1 FROM file_asset_relation r
-                      WHERE r.file_asset_id = fa.id AND r.enterprise_id = :enterprise_id
-                  )
+                  ({DIRECT_FILE_OWNER_SQL})
                   {shared_scope}
               )
             """
@@ -284,7 +315,7 @@ async def list_enterprise_files(
     role = await _membership_role(session, account["id"], enterprise_id)
     result = await session.execute(
         text(
-            """
+            f"""
             SELECT fa.id::text AS file_asset_id, fa.original_name, fa.mime_type,
                    fa.byte_size, fa.sha256, fa.visibility, fa.created_at,
                    (SELECT count(*) FROM file_asset_version v WHERE v.file_asset_id = fa.id)
@@ -302,28 +333,8 @@ async def list_enterprise_files(
               AND fa.archived_at IS NULL
               AND (:is_manager OR fa.visibility <> 'restricted')
               AND (
-                  EXISTS (
-                      SELECT 1 FROM supplier_application_attachment a
-                      JOIN supplier_application sa ON sa.id = a.application_id
-                      WHERE a.file_asset_id = fa.id AND sa.enterprise_id = :enterprise_id
-                  )
-                  OR EXISTS (
-                      SELECT 1 FROM file_asset_relation r
-                      WHERE r.file_asset_id = fa.id AND r.enterprise_id = :enterprise_id
-                  )
-                  OR EXISTS (
-                      SELECT 1 FROM file_asset_relation r
-                      JOIN enterprise_factory_relation efr
-                        ON efr.factory_profile_id = r.factory_profile_id
-                       AND efr.enterprise_id = :enterprise_id
-                       AND efr.relation_status = 'active'
-                      WHERE r.file_asset_id = fa.id
-                  )
-                  OR EXISTS (
-                      SELECT 1 FROM file_asset_relation r
-                      JOIN product p ON p.id = r.product_id
-                      WHERE r.file_asset_id = fa.id AND p.enterprise_id = :enterprise_id
-                  )
+                  ({DIRECT_FILE_OWNER_SQL})
+                  OR ({SHARED_FILE_READER_SQL})
               )
             ORDER BY fa.created_at DESC, fa.id
             """
@@ -643,16 +654,8 @@ async def download_enterprise_file(
     except (FileNotFoundError, ValueError):
         raise HTTPException(status_code=404, detail="File content not found") from None
     filename = quote(version["file_name"] or asset["original_name"] or "enterprise-file")
-
-    def stream_file():
-        try:
-            while chunk := file_obj.read(1024 * 1024):
-                yield chunk
-        finally:
-            file_obj.close()
-
     return StreamingResponse(
-        stream_file(),
+        iter_file_chunks(file_obj),
         media_type=version["detected_mime_type"],
         headers={
             "Content-Disposition": f"attachment; filename*=UTF-8''{filename}",

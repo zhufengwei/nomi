@@ -8,6 +8,7 @@ import { App as AntApp } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useEffect, useRef, useState } from "react";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
+import { ProductDetailRequestTracker } from "@/lib/product-detail-tracker";
 import { useAuth } from "@/components/auth-provider";
 
 interface FactoryOption { factory_id: string; factory_name: string; production_relation_type: string; }
@@ -116,7 +117,15 @@ export default function GroupProductionsPage() {
   const [progressContextEnterpriseId, setProgressContextEnterpriseId] = useState<string | null>(null);
   const [productLoading, setProductLoading] = useState(false);
   const [selectedProductId, setSelectedProductId] = useState<string>();
-  const latestProductIdRef = useRef<string | null>(null);
+  const productDetailTrackerRef = useRef<ProductDetailRequestTracker<ProductDetail> | null>(null);
+  if (productDetailTrackerRef.current === null) {
+    productDetailTrackerRef.current = new ProductDetailRequestTracker<ProductDetail>();
+  }
+  const productDetailTracker = productDetailTrackerRef.current;
+  useEffect(() => {
+    productDetailTracker.activate();
+    return () => productDetailTracker.dispose();
+  }, [productDetailTracker]);
   const [productDetailState, setProductDetailState] = useState<{ productId: string | null; detail: ProductDetail | null }>({ productId: null, detail: null });
   const productDetail = productDetailState.productId === selectedProductId ? productDetailState.detail : null;
   const [factoryId, setFactoryId] = useState<string>();
@@ -245,7 +254,7 @@ export default function GroupProductionsPage() {
     setDeliveryDate(null);
     setNotes("");
     setProductDetailState({ productId: null, detail: null });
-    latestProductIdRef.current = null;
+    productDetailTracker.reset();
     setCreateOpen(true);
     setProductLoading(true);
     try {
@@ -261,7 +270,7 @@ export default function GroupProductionsPage() {
   }
 
   async function chooseProduct(productId: string) {
-    latestProductIdRef.current = productId;
+    productDetailTracker.select(productId);
     setSelectedProductId(productId);
     setFactoryId(undefined);
     setModelId(undefined);
@@ -273,10 +282,11 @@ export default function GroupProductionsPage() {
       const result = await apiFetch<ProductDetail>(
         `workbench/products/${productId}?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`,
       );
-      if (latestProductIdRef.current !== productId) return;
-      setProductDetailState({ productId, detail: result });
+      const nextState = productDetailTracker.resolve(productId, result);
+      if (!nextState) return;
+      setProductDetailState(nextState);
     } catch (reason) {
-      if (latestProductIdRef.current !== productId) return;
+      if (!productDetailTracker.fail(productId)) return;
       setProductDetailState({ productId, detail: null });
       message.error(apiErrorMessage(reason));
     }
@@ -311,7 +321,7 @@ export default function GroupProductionsPage() {
       setCreateContextEnterpriseId(null);
       setSelectedProductId(undefined);
       setProductDetailState({ productId: null, detail: null });
-      latestProductIdRef.current = null;
+      productDetailTracker.reset();
       await loadGroups(selectedEnterpriseId);
       message.success("拼单草稿已创建");
     } catch (reason) {

@@ -45,6 +45,7 @@ def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
     version_id = uuid4()
     attachment_id = uuid4()
     relation_id = uuid4()
+    conversation_id = uuid4()
     storage_key = f"file-center-tests/{uuid4().hex}.png"
     png_bytes = (
         b"\x89PNG\r\n\x1a\n"
@@ -148,7 +149,7 @@ def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
                         VALUES
                             (:asset_id, :storage_key, 'shared-factory.png', 'image/png',
                              :size_bytes, :sha256, CAST(:owner_account AS uuid),
-                             'enterprise_owned', 'private')
+                             'enterprise_owned', 'shared')
                         """
                     ),
                     {
@@ -216,6 +217,45 @@ def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
                         "factory_id": factory_id,
                     },
                 )
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO platform_conversation
+                            (id, conversation_type, subject, initiator_account_id,
+                             initiator_enterprise_id, recipient_enterprise_id, status)
+                        VALUES
+                            (:conversation_id, 'cooperation_request',
+                             'Shared factory file cooperation',
+                             CAST(:owner_account AS uuid), :owner_enterprise,
+                             :partner_enterprise, 'accepted')
+                        """
+                    ),
+                    {
+                        "conversation_id": conversation_id,
+                        "owner_account": owner.json()["id"],
+                        "owner_enterprise": owner_enterprise_id,
+                        "partner_enterprise": partner_enterprise_id,
+                    },
+                )
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_cooperation_relationship
+                            (initiator_enterprise_id, recipient_enterprise_id,
+                             source_conversation_id, relationship_type,
+                             relationship_status, accepted_by_account_id, accepted_at)
+                        VALUES
+                            (:owner_enterprise, :partner_enterprise, :conversation_id,
+                             'cooperation_request', 'active', CAST(:owner_account AS uuid), now())
+                        """
+                    ),
+                    {
+                        "owner_enterprise": owner_enterprise_id,
+                        "partner_enterprise": partner_enterprise_id,
+                        "conversation_id": conversation_id,
+                        "owner_account": owner.json()["id"],
+                    },
+                )
 
             # A shared-factory partner may read the owner's file metadata,
             # versions and clean content through the active factory relation.
@@ -280,6 +320,87 @@ def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
             )
             assert partner_delete.status_code == 404
 
+            # A private file is not shared even when the factory relation exists.
+            owner_private = client.patch(
+                f"/api/v1/workbench/files/{asset_id}/visibility",
+                headers=owner_headers,
+                json={"enterprise_id": str(owner_enterprise_id), "visibility": "private"},
+            )
+            assert owner_private.status_code == 200, owner_private.text
+            partner_private_detail = client.get(
+                f"/api/v1/workbench/files/{asset_id}",
+                params={"enterprise_id": str(partner_enterprise_id)},
+                headers=partner_headers,
+            )
+            assert partner_private_detail.status_code == 404
+            partner_private_content = client.get(
+                f"/api/v1/workbench/files/{asset_id}/content",
+                params={"enterprise_id": str(partner_enterprise_id)},
+                headers=partner_headers,
+            )
+            assert partner_private_content.status_code == 404
+            partner_private_list = client.get(
+                "/api/v1/workbench/files",
+                params={"enterprise_id": str(partner_enterprise_id)},
+                headers=partner_headers,
+            )
+            assert all(
+                item["file_asset_id"] != str(asset_id)
+                for item in partner_private_list.json()["items"]
+            )
+            owner_shared_again = client.patch(
+                f"/api/v1/workbench/files/{asset_id}/visibility",
+                headers=owner_headers,
+                json={"enterprise_id": str(owner_enterprise_id), "visibility": "shared"},
+            )
+            assert owner_shared_again.status_code == 200, owner_shared_again.text
+
+            # Ending the cooperation relationship also revokes shared reads.
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        """
+                        UPDATE enterprise_cooperation_relationship
+                        SET relationship_status = 'ended',
+                            ended_at = now(),
+                            ended_by_account_id = CAST(:owner_account AS uuid)
+                        WHERE source_conversation_id = :conversation_id
+                        """
+                    ),
+                    {
+                        "owner_account": owner.json()["id"],
+                        "conversation_id": conversation_id,
+                    },
+                )
+            partner_no_cooperation = client.get(
+                f"/api/v1/workbench/files/{asset_id}",
+                params={"enterprise_id": str(partner_enterprise_id)},
+                headers=partner_headers,
+            )
+            assert partner_no_cooperation.status_code == 404
+            partner_no_cooperation_list = client.get(
+                "/api/v1/workbench/files",
+                params={"enterprise_id": str(partner_enterprise_id)},
+                headers=partner_headers,
+            )
+            assert all(
+                item["file_asset_id"] != str(asset_id)
+                for item in partner_no_cooperation_list.json()["items"]
+            )
+            with engine.begin() as connection:
+                connection.execute(
+                    text(
+                        """
+                        UPDATE enterprise_cooperation_relationship
+                        SET relationship_status = 'active',
+                            ended_at = NULL,
+                            ended_by_account_id = NULL
+                        WHERE source_conversation_id = :conversation_id
+                        """
+                    ),
+                    {"conversation_id": conversation_id},
+                )
+
             owner_visibility = client.patch(
                 f"/api/v1/workbench/files/{asset_id}/visibility",
                 headers=owner_headers,
@@ -287,6 +408,18 @@ def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
             )
             assert owner_visibility.status_code == 200, owner_visibility.text
             assert owner_visibility.json()["visibility"] == "restricted"
+            partner_restricted = client.get(
+                f"/api/v1/workbench/files/{asset_id}",
+                params={"enterprise_id": str(partner_enterprise_id)},
+                headers=partner_headers,
+            )
+            assert partner_restricted.status_code == 404
+            partner_restricted_content = client.get(
+                f"/api/v1/workbench/files/{asset_id}/content",
+                params={"enterprise_id": str(partner_enterprise_id)},
+                headers=partner_headers,
+            )
+            assert partner_restricted_content.status_code == 404
 
             owner_delete = client.delete(
                 f"/api/v1/workbench/files/{asset_id}/relations/{relation_id}",
@@ -294,6 +427,18 @@ def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
                 headers=owner_headers,
             )
             assert owner_delete.status_code == 200, owner_delete.text
+            partner_after_unlink = client.get(
+                f"/api/v1/workbench/files/{asset_id}",
+                params={"enterprise_id": str(partner_enterprise_id)},
+                headers=partner_headers,
+            )
+            assert partner_after_unlink.status_code == 404
+            partner_after_unlink_content = client.get(
+                f"/api/v1/workbench/files/{asset_id}/content",
+                params={"enterprise_id": str(partner_enterprise_id)},
+                headers=partner_headers,
+            )
+            assert partner_after_unlink_content.status_code == 404
     finally:
         if owner_enterprise_id is not None:
             with engine.begin() as connection:
@@ -316,6 +461,19 @@ def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
                 connection.execute(
                     text("DELETE FROM supplier_application WHERE id = :id"),
                     {"id": application_id},
+                )
+                connection.execute(
+                    text(
+                        """
+                        DELETE FROM enterprise_cooperation_relationship
+                        WHERE source_conversation_id = :conversation_id
+                        """
+                    ),
+                    {"conversation_id": conversation_id},
+                )
+                connection.execute(
+                    text("DELETE FROM platform_conversation WHERE id = :conversation_id"),
+                    {"conversation_id": conversation_id},
                 )
                 connection.execute(
                     text(
