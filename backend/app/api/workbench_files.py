@@ -1,0 +1,549 @@
+from typing import Annotated, Any, Literal
+from urllib.parse import quote
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import StreamingResponse
+
+from app.api.supplier_attachments import UploadIntentCreate, create_supplier_upload_intent
+from app.api.workbench_products import _require_writer
+from app.core.auth import get_current_account
+from app.core.config import get_settings
+from app.db.session import get_db_session
+from app.storage.local import LocalPrivateStorage
+
+router = APIRouter(prefix="/workbench/files", tags=["enterprise-file-center"])
+
+
+class FileUploadIntentCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enterprise_id: UUID
+    application_id: UUID
+    step_code: Literal["enterprise", "factory", "products", "equipment_capacity", "quality_qualification", "site_media"] = "site_media"
+    filename: str = Field(min_length=1, max_length=255)
+    mime_type: Literal["application/pdf", "image/jpeg", "image/png"]
+    size_bytes: int = Field(gt=0, le=20 * 1024 * 1024)
+    sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+class FileRelationCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enterprise_id: UUID
+    relation_type: Literal["enterprise_document", "factory_document", "product_document"]
+    factory_profile_id: UUID | None = None
+    product_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def validate_relation_target(self):
+        if self.relation_type == "enterprise_document":
+            if self.factory_profile_id is not None or self.product_id is not None:
+                raise ValueError("enterprise_document cannot include factory or product IDs")
+        elif self.relation_type == "factory_document":
+            if self.factory_profile_id is None or self.product_id is not None:
+                raise ValueError("factory_document requires only factory_profile_id")
+        elif self.relation_type == "product_document":
+            if self.product_id is None or self.factory_profile_id is not None:
+                raise ValueError("product_document requires only product_id")
+        return self
+
+
+class FileVisibilityUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enterprise_id: UUID
+    visibility: Literal["private", "shared_with_operator", "restricted"]
+
+
+async def _require_member(
+    session: AsyncSession,
+    account_id: str,
+    enterprise_id: UUID,
+) -> None:
+    result = await session.execute(
+        text(
+            """
+            SELECT 1 FROM enterprise_membership
+            WHERE user_account_id = CAST(:account_id AS uuid)
+              AND enterprise_id = :enterprise_id
+              AND membership_status = 'active'
+            """
+        ),
+        {"account_id": account_id, "enterprise_id": enterprise_id},
+    )
+    if result.scalar_one_or_none() is None:
+        raise HTTPException(status_code=403, detail="Active enterprise membership required")
+
+
+async def _get_enterprise_asset(
+    session: AsyncSession,
+    asset_id: UUID,
+    enterprise_id: UUID,
+) -> dict[str, Any]:
+    result = await session.execute(
+        text(
+            """
+            SELECT fa.id::text AS file_asset_id, fa.storage_key, fa.original_name,
+                   fa.mime_type, fa.byte_size, fa.sha256, fa.visibility,
+                   fa.created_at, fa.archived_at
+            FROM file_asset fa
+            WHERE fa.id = :asset_id
+              AND fa.ownership_scope = 'enterprise_owned'
+              AND fa.archived_at IS NULL
+              AND (
+                  EXISTS (
+                      SELECT 1
+                      FROM supplier_application_attachment a
+                      JOIN supplier_application sa ON sa.id = a.application_id
+                      WHERE a.file_asset_id = fa.id AND sa.enterprise_id = :enterprise_id
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM file_asset_relation r
+                      WHERE r.file_asset_id = fa.id AND r.enterprise_id = :enterprise_id
+                  )
+                  OR EXISTS (
+                      SELECT 1
+                      FROM file_asset_relation r
+                      JOIN enterprise_factory_relation efr
+                        ON efr.factory_profile_id = r.factory_profile_id
+                       AND efr.enterprise_id = :enterprise_id
+                       AND efr.relation_status = 'active'
+                      WHERE r.file_asset_id = fa.id
+                  )
+                  OR EXISTS (
+                      SELECT 1
+                      FROM file_asset_relation r
+                      JOIN product p ON p.id = r.product_id
+                      WHERE r.file_asset_id = fa.id AND p.enterprise_id = :enterprise_id
+                  )
+              )
+            """
+        ),
+        {"asset_id": asset_id, "enterprise_id": enterprise_id},
+    )
+    row = result.mappings().one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Enterprise file not found")
+    return dict(row)
+
+
+async def _require_clean_version(
+    session: AsyncSession,
+    asset_id: UUID,
+    version_id: UUID,
+    enterprise_id: UUID,
+) -> dict[str, Any]:
+    result = await session.execute(
+        text(
+            """
+            SELECT fav.id::text AS file_asset_version_id, fav.storage_key,
+                   fav.version_no, fav.sha256, fav.byte_size,
+                   a.detected_mime_type, a.file_name
+            FROM file_asset_version fav
+            JOIN supplier_application_attachment a
+              ON a.file_asset_id = fav.file_asset_id
+             AND a.file_asset_version_id = fav.id
+            JOIN supplier_application sa ON sa.id = a.application_id
+            WHERE fav.file_asset_id = :asset_id
+              AND fav.id = :version_id
+              AND sa.enterprise_id = :enterprise_id
+              AND a.attachment_status = 'available'
+              AND a.scan_status = 'clean'
+              AND a.deleted_at IS NULL
+            LIMIT 1
+            """
+        ),
+        {
+            "asset_id": asset_id,
+            "version_id": version_id,
+            "enterprise_id": enterprise_id,
+        },
+    )
+    row = result.mappings().one_or_none()
+    if row is None:
+        raise HTTPException(status_code=409, detail="Only clean and available file versions can be used")
+    return dict(row)
+
+
+@router.post("/upload-intents", status_code=status.HTTP_201_CREATED)
+async def create_file_upload_intent(
+    payload: FileUploadIntentCreate,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    await _require_writer(session, account["id"], payload.enterprise_id)
+    application = await session.execute(
+        text(
+            """
+            SELECT id FROM supplier_application
+            WHERE id = :application_id AND enterprise_id = :enterprise_id
+            """
+        ),
+        {"application_id": payload.application_id, "enterprise_id": payload.enterprise_id},
+    )
+    if application.scalar_one_or_none() is None:
+        raise HTTPException(status_code=422, detail="A supplier application from this enterprise is required")
+    await session.commit()
+    intent = UploadIntentCreate(
+        step_code=payload.step_code,
+        filename=payload.filename,
+        mime_type=payload.mime_type,
+        size_bytes=payload.size_bytes,
+        sha256=payload.sha256,
+    )
+    result = await create_supplier_upload_intent(
+        payload.application_id,
+        intent,
+        session,
+        account,
+    )
+    return {
+        **result,
+        "upload_instructions": (
+            "Upload to upload_path with X-Upload-Token. Files remain unavailable until the scan is clean."
+        ),
+    }
+
+
+@router.get("")
+async def list_enterprise_files(
+    enterprise_id: UUID,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    await _require_member(session, account["id"], enterprise_id)
+    result = await session.execute(
+        text(
+            """
+            SELECT fa.id::text AS file_asset_id, fa.original_name, fa.mime_type,
+                   fa.byte_size, fa.sha256, fa.visibility, fa.created_at,
+                   (SELECT count(*) FROM file_asset_version v WHERE v.file_asset_id = fa.id)
+                       AS version_count,
+                   (SELECT a.attachment_status
+                    FROM supplier_application_attachment a
+                    JOIN supplier_application sa ON sa.id = a.application_id
+                    WHERE a.file_asset_id = fa.id AND sa.enterprise_id = :enterprise_id
+                    ORDER BY a.created_at DESC LIMIT 1) AS attachment_status,
+                   (SELECT a.scan_status
+                    FROM supplier_application_attachment a
+                    JOIN supplier_application sa ON sa.id = a.application_id
+                    WHERE a.file_asset_id = fa.id AND sa.enterprise_id = :enterprise_id
+                    ORDER BY a.created_at DESC LIMIT 1) AS scan_status
+            FROM file_asset fa
+            WHERE fa.ownership_scope = 'enterprise_owned'
+              AND fa.archived_at IS NULL
+              AND (
+                  EXISTS (
+                      SELECT 1 FROM supplier_application_attachment a
+                      JOIN supplier_application sa ON sa.id = a.application_id
+                      WHERE a.file_asset_id = fa.id AND sa.enterprise_id = :enterprise_id
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM file_asset_relation r
+                      WHERE r.file_asset_id = fa.id AND r.enterprise_id = :enterprise_id
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM file_asset_relation r
+                      JOIN enterprise_factory_relation efr
+                        ON efr.factory_profile_id = r.factory_profile_id
+                       AND efr.enterprise_id = :enterprise_id
+                       AND efr.relation_status = 'active'
+                      WHERE r.file_asset_id = fa.id
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM file_asset_relation r
+                      JOIN product p ON p.id = r.product_id
+                      WHERE r.file_asset_id = fa.id AND p.enterprise_id = :enterprise_id
+                  )
+              )
+            ORDER BY fa.created_at DESC, fa.id
+            """
+        ),
+        {"enterprise_id": enterprise_id},
+    )
+    return {"items": [dict(row) for row in result.mappings().all()]}
+
+
+@router.get("/{asset_id}")
+async def get_enterprise_file(
+    asset_id: UUID,
+    enterprise_id: UUID,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    await _require_member(session, account["id"], enterprise_id)
+    asset = await _get_enterprise_asset(session, asset_id, enterprise_id)
+    versions = await session.execute(
+        text(
+            """
+            SELECT v.id::text AS file_asset_version_id, v.version_no, v.sha256,
+                   v.byte_size, v.created_at,
+                   (SELECT a.attachment_status
+                    FROM supplier_application_attachment a
+                    JOIN supplier_application sa ON sa.id = a.application_id
+                    WHERE a.file_asset_id = v.file_asset_id
+                      AND a.file_asset_version_id = v.id
+                      AND sa.enterprise_id = :enterprise_id
+                    ORDER BY a.created_at DESC LIMIT 1) AS attachment_status,
+                   (SELECT a.scan_status
+                    FROM supplier_application_attachment a
+                    JOIN supplier_application sa ON sa.id = a.application_id
+                    WHERE a.file_asset_id = v.file_asset_id
+                      AND a.file_asset_version_id = v.id
+                      AND sa.enterprise_id = :enterprise_id
+                    ORDER BY a.created_at DESC LIMIT 1) AS scan_status
+            FROM file_asset_version v
+            WHERE v.file_asset_id = :asset_id
+            ORDER BY v.version_no DESC
+            """
+        ),
+        {"asset_id": asset_id, "enterprise_id": enterprise_id},
+    )
+    relations = await session.execute(
+        text(
+            """
+            SELECT r.id::text AS relation_id, r.relation_type,
+                   r.enterprise_id::text AS enterprise_id,
+                   r.factory_profile_id::text AS factory_profile_id,
+                   r.product_id::text AS product_id, r.created_at
+            FROM file_asset_relation r
+            WHERE r.file_asset_id = :asset_id
+              AND (
+                  r.enterprise_id = :enterprise_id
+                  OR EXISTS (
+                      SELECT 1 FROM enterprise_factory_relation efr
+                      WHERE efr.enterprise_id = :enterprise_id
+                        AND efr.factory_profile_id = r.factory_profile_id
+                        AND efr.relation_status = 'active'
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM product p
+                      WHERE p.enterprise_id = :enterprise_id AND p.id = r.product_id
+                  )
+              )
+            ORDER BY r.created_at
+            """
+        ),
+        {"asset_id": asset_id, "enterprise_id": enterprise_id},
+    )
+    asset["versions"] = [dict(row) for row in versions.mappings().all()]
+    asset["relations"] = [dict(row) for row in relations.mappings().all()]
+    return asset
+
+
+@router.post("/{asset_id}/relations", status_code=status.HTTP_201_CREATED)
+async def create_file_relation(
+    asset_id: UUID,
+    payload: FileRelationCreate,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    await _require_writer(session, account["id"], payload.enterprise_id)
+    await _get_enterprise_asset(session, asset_id, payload.enterprise_id)
+    if payload.relation_type == "factory_document":
+        target = await session.execute(
+            text(
+                """
+                SELECT 1 FROM enterprise_factory_relation
+                WHERE enterprise_id = :enterprise_id
+                  AND factory_profile_id = :factory_id
+                  AND relation_status = 'active'
+                """
+            ),
+            {"enterprise_id": payload.enterprise_id, "factory_id": payload.factory_profile_id},
+        )
+        if target.scalar_one_or_none() is None:
+            raise HTTPException(status_code=422, detail="Factory does not belong to this enterprise")
+    if payload.relation_type == "product_document":
+        target = await session.execute(
+            text("SELECT 1 FROM product WHERE id = :product_id AND enterprise_id = :enterprise_id"),
+            {"product_id": payload.product_id, "enterprise_id": payload.enterprise_id},
+        )
+        if target.scalar_one_or_none() is None:
+            raise HTTPException(status_code=422, detail="Product does not belong to this enterprise")
+    await session.commit()
+    async with session.begin():
+        await _require_writer(session, account["id"], payload.enterprise_id)
+        await _get_enterprise_asset(session, asset_id, payload.enterprise_id)
+        duplicate = await session.execute(
+            text(
+                """
+                SELECT id FROM file_asset_relation
+                WHERE file_asset_id = :asset_id
+                  AND relation_type = :relation_type
+                  AND enterprise_id IS NOT DISTINCT FROM :enterprise_id
+                  AND factory_profile_id IS NOT DISTINCT FROM :factory_id
+                  AND product_id IS NOT DISTINCT FROM :product_id
+                LIMIT 1
+                """
+            ),
+            {
+                "asset_id": asset_id,
+                "relation_type": payload.relation_type,
+                "enterprise_id": payload.enterprise_id if payload.relation_type == "enterprise_document" else None,
+                "factory_id": payload.factory_profile_id,
+                "product_id": payload.product_id,
+            },
+        )
+        if duplicate.scalar_one_or_none() is not None:
+            raise HTTPException(status_code=409, detail="File is already linked to this target")
+        result = await session.execute(
+            text(
+                """
+                INSERT INTO file_asset_relation
+                    (file_asset_id, relation_type, enterprise_id, factory_profile_id, product_id)
+                VALUES
+                    (:asset_id, :relation_type, :enterprise_id, :factory_id, :product_id)
+                RETURNING id::text AS relation_id, relation_type,
+                          enterprise_id::text AS enterprise_id,
+                          factory_profile_id::text AS factory_profile_id,
+                          product_id::text AS product_id, created_at
+                """
+            ),
+            {
+                "asset_id": asset_id,
+                "relation_type": payload.relation_type,
+                "enterprise_id": payload.enterprise_id if payload.relation_type == "enterprise_document" else None,
+                "factory_id": payload.factory_profile_id,
+                "product_id": payload.product_id,
+            },
+        )
+        return dict(result.mappings().one())
+
+
+@router.delete("/{asset_id}/relations/{relation_id}")
+async def delete_file_relation(
+    asset_id: UUID,
+    relation_id: UUID,
+    enterprise_id: UUID,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    await _require_writer(session, account["id"], enterprise_id)
+    await _get_enterprise_asset(session, asset_id, enterprise_id)
+    await session.commit()
+    async with session.begin():
+        await _require_writer(session, account["id"], enterprise_id)
+        result = await session.execute(
+            text(
+                """
+                DELETE FROM file_asset_relation r
+                WHERE r.id = :relation_id AND r.file_asset_id = :asset_id
+                  AND (
+                      r.enterprise_id = :enterprise_id
+                      OR EXISTS (
+                          SELECT 1 FROM enterprise_factory_relation efr
+                          WHERE efr.enterprise_id = :enterprise_id
+                            AND efr.factory_profile_id = r.factory_profile_id
+                            AND efr.relation_status = 'active'
+                      )
+                      OR EXISTS (
+                          SELECT 1 FROM product p
+                          WHERE p.enterprise_id = :enterprise_id AND p.id = r.product_id
+                      )
+                  )
+                RETURNING id::text AS relation_id
+                """
+            ),
+            {
+                "relation_id": relation_id,
+                "asset_id": asset_id,
+                "enterprise_id": enterprise_id,
+            },
+        )
+        row = result.mappings().one_or_none()
+        if row is None:
+            raise HTTPException(status_code=404, detail="File relation not found")
+        return dict(row)
+
+
+@router.patch("/{asset_id}/visibility")
+async def update_file_visibility(
+    asset_id: UUID,
+    payload: FileVisibilityUpdate,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    role = await _require_writer(session, account["id"], payload.enterprise_id)
+    if role not in {"owner", "admin"}:
+        raise HTTPException(status_code=403, detail="Enterprise owner or admin required")
+    await _get_enterprise_asset(session, asset_id, payload.enterprise_id)
+    await session.commit()
+    async with session.begin():
+        role = await _require_writer(session, account["id"], payload.enterprise_id)
+        if role not in {"owner", "admin"}:
+            raise HTTPException(status_code=403, detail="Enterprise owner or admin required")
+        result = await session.execute(
+            text(
+                """
+                UPDATE file_asset
+                SET visibility = :visibility
+                WHERE id = :asset_id
+                  AND ownership_scope = 'enterprise_owned'
+                  AND archived_at IS NULL
+                RETURNING id::text AS file_asset_id, visibility
+                """
+            ),
+            {"asset_id": asset_id, "visibility": payload.visibility},
+        )
+        row = result.mappings().one_or_none()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Enterprise file not found")
+        return dict(row)
+
+
+@router.get("/{asset_id}/content")
+async def download_enterprise_file(
+    asset_id: UUID,
+    enterprise_id: UUID,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    version_id: UUID | None = None,
+) -> StreamingResponse:
+    await _require_member(session, account["id"], enterprise_id)
+    asset = await _get_enterprise_asset(session, asset_id, enterprise_id)
+    if version_id is None:
+        latest = await session.execute(
+            text(
+                """
+                SELECT v.id
+                FROM file_asset_version v
+                JOIN supplier_application_attachment a
+                  ON a.file_asset_id = v.file_asset_id
+                 AND a.file_asset_version_id = v.id
+                JOIN supplier_application sa ON sa.id = a.application_id
+                WHERE v.file_asset_id = :asset_id
+                  AND sa.enterprise_id = :enterprise_id
+                  AND a.attachment_status = 'available'
+                  AND a.scan_status = 'clean'
+                  AND a.deleted_at IS NULL
+                ORDER BY v.version_no DESC
+                LIMIT 1
+                """
+            ),
+            {"asset_id": asset_id, "enterprise_id": enterprise_id},
+        )
+        version_id = latest.scalar_one_or_none()
+        if version_id is None:
+            raise HTTPException(status_code=409, detail="No clean and available file version exists")
+    version = await _require_clean_version(session, asset_id, version_id, enterprise_id)
+    storage = LocalPrivateStorage(get_settings().private_storage_root)
+    try:
+        file_obj = await run_in_threadpool(storage.open, version["storage_key"])
+    except (FileNotFoundError, ValueError):
+        raise HTTPException(status_code=404, detail="File content not found") from None
+    filename = quote(version["file_name"] or asset["original_name"] or "enterprise-file")
+    return StreamingResponse(
+        file_obj,
+        media_type=version["detected_mime_type"],
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{filename}",
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
