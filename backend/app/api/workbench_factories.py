@@ -68,6 +68,35 @@ class EquipmentCreate(BaseModel):
     notes: str | None = None
 
 
+class EquipmentUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enterprise_id: UUID
+    equipment_category: str = Field(min_length=1, max_length=120)
+    equipment_name: str = Field(min_length=1, max_length=200)
+    brand: str | None = Field(default=None, max_length=160)
+    model: str | None = Field(default=None, max_length=160)
+    quantity: Decimal = Field(gt=0)
+    equipment_source: Literal["owned", "leased", "partner_provided", "unknown"] = "unknown"
+    equipment_status: Literal["in_use", "idle", "stopped", "unknown"] = "unknown"
+    facility_id: UUID | None = None
+    notes: str | None = None
+
+
+class CapacityUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enterprise_id: UUID
+    product_id: UUID | None = None
+    capacity_type: Literal["normal", "actual_output"] = "normal"
+    quantity: Decimal = Field(ge=0)
+    quantity_unit: str = Field(min_length=1, max_length=40)
+    period_type: Literal["day", "month", "year", "period"]
+    period_start: date | None = None
+    period_end: date | None = None
+    statistic_date: date
+
+
 class CapacityCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
