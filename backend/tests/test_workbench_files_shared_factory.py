@@ -83,24 +83,38 @@ def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
                         """
                     )
                 ).scalar_one()
-                connection.execute(
+                owner_membership_id = connection.execute(
                     text(
                         """
                         INSERT INTO enterprise_membership
                             (user_account_id, enterprise_id, membership_role,
                              membership_status, joined_at)
                         VALUES
-                            (CAST(:owner_account AS uuid), :owner_enterprise, 'owner', 'active', now()),
-                            (CAST(:partner_account AS uuid), :partner_enterprise, 'owner', 'active', now())
+                            (CAST(:owner_account AS uuid), :owner_enterprise, 'owner', 'active', now())
+                        RETURNING id
                         """
                     ),
                     {
                         "owner_account": owner.json()["id"],
                         "owner_enterprise": owner_enterprise_id,
+                    },
+                ).scalar_one()
+                partner_membership_id = connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_membership
+                            (user_account_id, enterprise_id, membership_role,
+                             membership_status, joined_at)
+                        VALUES
+                            (CAST(:partner_account AS uuid), :partner_enterprise, 'owner', 'active', now())
+                        RETURNING id
+                        """
+                    ),
+                    {
                         "partner_account": partner.json()["id"],
                         "partner_enterprise": partner_enterprise_id,
                     },
-                )
+                ).scalar_one()
                 factory_id = connection.execute(
                     text(
                         """
@@ -255,18 +269,20 @@ def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
                         """
                         INSERT INTO platform_conversation
                             (id, conversation_type, subject, initiator_account_id,
-                             initiator_enterprise_id, recipient_enterprise_id, status)
+                             initiator_enterprise_id, initiator_membership_id,
+                             recipient_enterprise_id, status)
                         VALUES
                             (:conversation_id, 'cooperation_request',
                              'Shared factory file cooperation',
                              CAST(:owner_account AS uuid), :owner_enterprise,
-                             :partner_enterprise, 'accepted')
+                             :owner_membership_id, :partner_enterprise, 'accepted')
                         """
                     ),
                     {
                         "conversation_id": conversation_id,
                         "owner_account": owner.json()["id"],
                         "owner_enterprise": owner_enterprise_id,
+                        "owner_membership_id": owner_membership_id,
                         "partner_enterprise": partner_enterprise_id,
                     },
                 )
@@ -276,17 +292,20 @@ def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
                         INSERT INTO enterprise_cooperation_relationship
                             (initiator_enterprise_id, recipient_enterprise_id,
                              source_conversation_id, relationship_type,
-                             relationship_status, accepted_by_account_id, accepted_at)
+                             relationship_status, accepted_by_account_id,
+                             accepted_by_membership_id, accepted_at)
                         VALUES
                             (:owner_enterprise, :partner_enterprise, :conversation_id,
-                             'cooperation_request', 'active', CAST(:owner_account AS uuid), now())
+                             'cooperation_request', 'active',
+                             CAST(:partner_account AS uuid), :partner_membership_id, now())
                         """
                     ),
                     {
                         "owner_enterprise": owner_enterprise_id,
                         "partner_enterprise": partner_enterprise_id,
                         "conversation_id": conversation_id,
-                        "owner_account": owner.json()["id"],
+                        "partner_account": partner.json()["id"],
+                        "partner_membership_id": partner_membership_id,
                     },
                 )
 
@@ -550,6 +569,13 @@ def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
                         DELETE FROM enterprise_cooperation_relationship
                         WHERE source_conversation_id = :conversation_id
                         """
+                    ),
+                    {"conversation_id": conversation_id},
+                )
+                connection.execute(
+                    text(
+                        "DELETE FROM platform_conversation_participant "
+                        "WHERE conversation_id = :conversation_id"
                     ),
                     {"conversation_id": conversation_id},
                 )
