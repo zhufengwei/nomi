@@ -23,7 +23,7 @@ def scan_job_idempotency_key(
         raise ValueError("attempt_number must be positive")
     material = (
         f"{normalized_provider}:{attachment_id}:{file_asset_version_id}:{attempt_number}"
-    ).encode("utf-8")
+    ).encode()
     return hashlib.sha256(material).hexdigest()
 
 
