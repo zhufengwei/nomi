@@ -93,7 +93,7 @@ def test_group_progress_only_accepts_database_codes() -> None:
 
 def test_group_production_routes_are_registered() -> None:
     app = create_app()
-    paths = {route.path for route in app.routes}
+    paths = set(app.openapi()["paths"])
 
     assert "/api/v1/workbench/group-productions" in paths
     assert "/api/v1/workbench/group-productions/{group_id}/participants" in paths
