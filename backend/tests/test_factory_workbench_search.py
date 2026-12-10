@@ -288,6 +288,20 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
                 },
             )
             assert bookmarked.status_code == 201, bookmarked.text
+
+            # Directory opt-out must revoke public name/location fields, but retain
+            # the owner's private bookmark note and allow editing that existing note.
+            hidden_profile = client.put(
+                "/api/v1/workbench/directory-profile",
+                headers=headers,
+                json={
+                    "enterprise_id": str(listed_enterprise),
+                    "visibility_scope": "private",
+                    "searchable_fields": [],
+                },
+            )
+            assert hidden_profile.status_code == 200, hidden_profile.text
+
             partners = client.get(
                 "/api/v1/workbench/partners",
                 params={"enterprise_id": str(owner_enterprise)},
@@ -295,6 +309,27 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
             )
             assert partners.status_code == 200
             assert partners.json()["items"][0]["enterprise_id"] == str(listed_enterprise)
+            assert partners.json()["items"][0]["legal_name"] is None
+            assert partners.json()["items"][0]["registered_city"] is None
+            assert partners.json()["items"][0]["note"] == "Potential manufacturing partner"
+
+            updated_note = client.post(
+                "/api/v1/workbench/partners",
+                headers=headers,
+                json={
+                    "enterprise_id": str(owner_enterprise),
+                    "target_enterprise_id": str(listed_enterprise),
+                    "note": "Follow up after directory opt-out",
+                },
+            )
+            assert updated_note.status_code == 201, updated_note.text
+            partners = client.get(
+                "/api/v1/workbench/partners",
+                params={"enterprise_id": str(owner_enterprise)},
+                headers=headers,
+            )
+            assert partners.json()["items"][0]["note"] == "Follow up after directory opt-out"
+            assert partners.json()["items"][0]["legal_name"] is None
 
             removed = client.delete(
                 f"/api/v1/workbench/partners/{listed_enterprise}",
