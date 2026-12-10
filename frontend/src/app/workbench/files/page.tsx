@@ -32,6 +32,7 @@ interface FileVersion {
 interface FileRelation {
   relation_id: string;
   relation_type: string;
+  enterprise_id?: string | null;
   factory_profile_id?: string | null;
   product_id?: string | null;
   created_at: string;
