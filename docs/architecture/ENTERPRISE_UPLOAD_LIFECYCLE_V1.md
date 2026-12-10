@@ -1,6 +1,7 @@
 # Enterprise Upload Lifecycle — Architecture Proposal v1
 
 > Status: proposed design; not implementation approval.
+> Revision 2 adds the canonical owner, version scan-state ownership, relation uniqueness, caller matrix, migration reconciliation and test plan required by PR #8 review comments #7587910583 and #7587921453.
 > Branch baseline: `design/page-inventory-v1` at `622c9d1185d9fdf7a1bfebaa2e41bdbb9d362e97`.
 > Related: Issue #7, PR #2, PR #6.
 > Scope: enterprise-owned uploads for product media and future enterprise file use cases.
@@ -57,6 +58,8 @@ The following findings were verified against the Alembic revisions and SQL/API c
 11. **Upload sessions must retain the current content-validation controls.** The existing upload path streams with a configured byte cap, detects PDF/JPEG/PNG from file signatures, checks actual size/MIME/optional SHA-256 against the intent, and supports exact-content replay without duplicating an attachment. A new session path must preserve equivalent controls and storage cleanup behavior.
 12. **Current maintenance does not reconcile orphaned objects.** `storage/maintenance.py` only revokes expired, unused upload intents and explicitly never deletes filesystem objects. The upload handler removes a published object on a caught exception, but a process crash after object publication and before the database transaction commits can leave an unreferenced object. The new lifecycle needs a separately designed, conservative orphan-reconciliation job with a grace period and DB reference checks; do not add eager deletion to intent expiry.
 13. **Asset relation idempotency is not database-enforced.** The current API checks for a duplicate `file_asset_relation` before insert, but the bootstrap table has no matching unique constraint. Concurrent relation creation can race. The additive design should include a unique key for the intended relation identity (or a reviewed equivalent) and concurrency tests; this must not be conflated with physical-object deletion.
+
+Update after PR #2 review: PR #2 now adds `0021_product_image_asset`, which persists `enterprise_id`, `file_asset_id` and `file_asset_version_id` on `product_image`, adds composite FKs and validates a clean available enterprise attachment on write. This design assumes that binding exists and focuses on the owner and version scan-state gaps that PR #2 does not close. PR #2's product image rows provide one more deterministic owner candidate during backfill; they are not treated as a replacement for `file_asset.owner_enterprise_id`.
 
 ### 2.2 Consequence for the target design
 
@@ -199,3 +202,142 @@ No implementation is accepted until:
 - No bypass or weakening of malware scanning.
 - No changes to PR #6 while its acceptance fixes are in progress.
 - No direct commit to `main`, merge, production deployment, or real database migration as part of this design task.
+
+## 9. Revision 2 — canonical owner, version scan state, relation identity
+
+This section is the concrete answer to review comments #7587910583 and #7587921453. It is still a design: no DDL here has been executed and no production database has been inspected. The illustrative DDL lives in `docs/architecture/ENTERPRISE_UPLOAD_LIFECYCLE_V1_DDL_DRAFT.sql` and is explicitly marked as not executable through the migration pipeline.
+
+### 9.1 Canonical asset owner
+
+`file_asset.owner_enterprise_id` becomes the only persisted owner identity for enterprise-owned assets.
+
+- New nullable column `file_asset.owner_enterprise_id UUID` with FK to `enterprise(id) ON DELETE RESTRICT`.
+- Constraint: `ownership_scope = 'enterprise_owned'` requires `owner_enterprise_id IS NOT NULL`. `applicant_owned`, `operator_private`, `platform_managed` and `sourced_external` keep `owner_enterprise_id IS NULL` unless a future reviewed scope explicitly owns enterprise assets.
+- `enterprise_id` supplied in a session intent or legacy request is an **authorization context** checked against active membership at creation and consumption. It is persisted as the owner only when the upload completes and creates the asset/version; it is never inferred later from a request.
+- Owner is immutable after upload completion. Changing it requires a reviewed repair migration or a maintenance path protected by a GUC; no normal API sets it. This prevents a member of enterprise A from silently re-homing an asset by reusing an upload token or relation call.
+- Owner reads (list/detail/version/content/download/mutation) use `fa.owner_enterprise_id = :enterprise_id` as the primary owner path. `supplier_application_attachment`, `file_asset_relation`, factory cooperation and product relations remain **additional shared-access paths**, never substitutes for the owner identity. A missing attachment therefore cannot hide an owner's own asset.
+- `file_asset` creation must set the owner in the same transaction as the version and any attachment projection. If a completion path cannot resolve exactly one owner, it fails instead of writing a null owner.
+
+Backfill rules (details in §9.6):
+
+1. Candidate enterprise set is built from all sources: attachment → application enterprise, direct enterprise relation, factory relation → active enterprise, product relation → product enterprise, and (when PR #2's `0021_product_image_asset` is present) product image enterprise.
+2. Exactly one distinct candidate → set it.
+3. More than one distinct candidate → blocker, report row and counts; no silent choice.
+4. Zero candidates for an `enterprise_owned` asset → blocker.
+5. Assets already used by product images/media are reconciled across all sources before setting the owner.
+
+### 9.2 Version-level scan state
+
+Add a dedicated, version-scoped canonical scan record:
+
+`file_asset_version_scan_state`
+
+- PK `file_asset_version_id` (one authoritative state per immutable version under the active policy). `policy_code` is recorded for audit; if multiple concurrent policies are ever required, a forward migration promotes the key to `(file_asset_version_id, policy_code)`.
+- `scan_status`: `not_scanned` | `pending` | `clean` | `infected` | `error` | `unknown`.
+- `availability_status`: `unavailable` | `available` | `quarantined`.
+- CHECK enforces the mapping: `clean → available`, `infected → quarantined`, all other scan states → `unavailable`.
+- Stores `provider_code`, `policy_code`, `verdict_at`, `verified_at`, `last_scan_job_id`, `updated_at`.
+- Only an authenticated callback holding the live job lease for the exact version/object/checksum may transition a row to `clean`/`available` or `infected`/`quarantined`.
+- `supplier_application_attachment.status/scan_status` becomes a **legacy business projection**. When the callback's job still has an `attachment_id`, the canonical state and the attachment projection are updated in the same transaction. If a durable outbox is needed for cross-service updates, it is added explicitly; the canonical row is the source of truth.
+- Reader queries no longer require a `supplier_application_attachment` row. They join `file_asset_version_scan_state` and require `scan_status='clean' AND availability_status='available'`; attachment joins remain only where a business purpose or legacy response needs attachment metadata.
+- Clean scan never grants sharing: visibility, owner identity and cooperation/factory relations remain separate authorization inputs.
+
+### 9.3 Scan job and callback evolution
+
+- `supplier_attachment_scan_job.file_asset_version_id` already exists and is NOT NULL. Add a single-column FK to `file_asset_version(id)` so a job can exist without an attachment (the current composite FK is skipped when `attachment_id` is NULL because of MATCH SIMPLE).
+- Make `attachment_id` nullable. Check: `attachment_id IS NULL OR file_asset_version_id = (the attachment's version)`; the existing composite FK continues to enforce the pair when both are present.
+- Add a partial unique index on `(file_asset_version_id, attempt_number) WHERE attachment_id IS NULL` so session jobs cannot be duplicated by retries. The existing unique key remains for attachment-bound jobs.
+- `enqueue_scan_job()` accepts a version subject; attachment-bound callers pass both. A version with an active (queued/submitted) job is not enqueued again; a terminal clean/infected state is not re-enqueued without an explicit policy decision.
+- `ScannerCallback` no longer requires `attachment_id`. It must validate job ID, provider, version ID, storage object, checksum, event ID, body hash and live lease. Attachment projection update happens only when the job carries an attachment.
+
+### 9.4 Relation identity uniqueness
+
+`file_asset_relation` identity is defined as:
+
+`(file_asset_id, relation_type, exactly one of enterprise_id / factory_profile_id / product_id)`
+
+The existing CHECK already enforces exactly one target; the duplicate guard is added with three partial unique indexes instead of a single composite unique key, because PostgreSQL treats NULLs as distinct and the unused target columns are NULL:
+
+- `UNIQUE (file_asset_id, relation_type, enterprise_id) WHERE enterprise_id IS NOT NULL`
+- `UNIQUE (file_asset_id, relation_type, factory_profile_id) WHERE factory_profile_id IS NOT NULL`
+- `UNIQUE (file_asset_id, relation_type, product_id) WHERE product_id IS NOT NULL`
+
+Every row matches exactly one partial index because exactly one target is non-null.
+
+- Pre-migration query groups by `(file_asset_id, relation_type, enterprise_id, factory_profile_id, product_id)` and reports duplicates. Duplicates block the migration until reconciled (merge to the earliest row after manual review); no automatic deletion.
+- API duplicate handling catches the unique violation and returns `409` (or the existing relation for a documented idempotent retry). The SELECT-then-INSERT check remains as a fast path, not as the correctness guarantee.
+- Direct SQL duplicate inserts and two concurrent API calls are required tests.
+
+### 9.5 Caller matrix
+
+Every file-center, product-media, scanner and legacy-attachment caller must be audited. Target state:
+
+| Caller | Owner decision | Scan / availability decision | Attachment dependency |
+|---|---|---|---|
+| `POST /workbench/files/upload-intents` (current) | writer membership for request enterprise; completion persists `owner_enterprise_id` | none at intent time | current: application required; target: legacy compatibility path only |
+| new enterprise upload-session create/consume | writer membership; creator account; session enterprise is authorization context only | upload starts `pending`; no read before clean | none |
+| `GET /workbench/files` (list) | `owner_enterprise_id = enterprise` OR explicit relation | latest version's canonical scan state; `not_scanned/pending/error/infected` shown as unavailable without content | none required |
+| `GET /workbench/files/{asset_id}` (detail) | same as list | each version joins canonical scan state; no attachment subquery | none required |
+| `GET /workbench/files/{asset_id}/content` | same as list, plus visibility | latest canonical clean/available version only | none required |
+| `POST /workbench/files/{asset_id}/relations` | writer + owner/visibility; target must belong to enterprise | latest canonical clean/available version | none required |
+| `DELETE /workbench/files/{asset_id}/relations/{id}` | writer + owner/visibility + relation target authorization | none | none |
+| `PATCH /workbench/files/{asset_id}/visibility` | owner/admin of owner enterprise | none | none |
+| `POST /workbench/products/{id}/images/upload-intents` | writer + product enterprise | starts pending | target: session path; legacy compatibility adapter |
+| `POST /workbench/products/{id}/images` (bind) | product enterprise = asset owner; product/model/variant same enterprise | canonical version state clean/available; PR #2's asset/version identity constraints | none required |
+| `GET /workbench/products/{id}/images` and product detail images | product enterprise | canonical state per bound version | none required |
+| `GET /workbench/products/{id}/images/{image_id}/content` | product enterprise + visibility | canonical state per bound version | none required |
+| scan enqueue | n/a | version subject; attachment optional | session jobs have no attachment |
+| scan callback | n/a | job/version/object/checksum/lease; writes canonical state and optional projection | optional |
+| supplier application attachment list/detail | application enterprise (legacy behavior) | legacy attachment projection for compatibility screens | required by design |
+
+Owner mutation (visibility, relations, unbind) must never require a clean version unless the operation exposes content; binding and download always do.
+
+### 9.6 Migration, backfill, reconciliation, rollback
+
+Phase 0 — read-only prechecks (attach counts to Issue #7 before any DDL):
+
+1. `enterprise_owned` assets with zero or more than one candidate owner enterprise.
+2. `file_asset_relation` duplicate groups.
+3. Attachments for the same version with conflicting `scan_status` / `attachment_status`.
+4. Assets with no `file_asset_version` at all (cannot have a canonical scan state).
+5. Product images (when PR #2 is present) whose asset/enterprise disagrees with the resolved owner.
+
+Phase 1 — owner column, nullable, no constraint change; deterministic backfill per §9.1; repeat until counts are zero. Then add the owner-required CHECK and the immutability trigger.
+
+Phase 2 — create `file_asset_version_scan_state`; backfill one row per version from its attachments. A version with no attachment gets `not_scanned/unavailable` (or `pending` if a live job exists). Conflicting attachments block. Then switch readers to canonical state; keep attachment projection writes.
+
+Phase 3 — scan job: add version FK, make `attachment_id` nullable, add the partial unique index, deploy dual-compatible enqueue/callback, then enable session jobs.
+
+Phase 4 — relation partial unique indexes after dedupe.
+
+Phase 5 — reconciliation: compare counts and checksums (assets, versions, canonical states, relation duplicates), verify every existing product image resolves to a clean version under the new path, and run the full negative/API suites before retiring attachment-dependent reads. Do not drop legacy columns or tables in the first release.
+
+Rollback: migrations are forward-only. Application rollback keeps the additive schema; readers fall back to the attachment projection while canonical state continues to be written. Relation indexes can be dropped in a reviewed forward repair only if they cause an unforeseen conflict; rows are not deleted.
+
+### 9.7 Test plan additions
+
+SQL-level:
+
+- owner required for `enterprise_owned`; null owner rejected; owner immutable;
+- canonical scan state mapping CHECK; clean/infected/unavailable transitions; one row per version;
+- session job with NULL attachment accepted; duplicate `(version, attempt)` rejected; composite attachment job still enforced;
+- direct duplicate `file_asset_relation` insert rejected by each partial unique index;
+- migration/backfill: zero/multi-owner fixtures block; conflicting scan fixtures block; deterministic rerun is idempotent.
+
+API-level:
+
+- session-only asset with no attachment: owner list/detail/version/content/download succeed after clean, fail before clean, and non-owner/non-member get 404/403;
+- attachment-bound legacy asset still works through the same routes and reads canonical state;
+- product media bind/list/content works with canonical state and PR #2 asset identity;
+- two concurrent relation creations: exactly one row, one success and one 409 (or documented idempotent success);
+- restricted visibility still blocks cooperating-enterprise members even when clean;
+- archived/expired/infected/error versions cannot be bound or downloaded;
+- migration from the current supported head with legacy rows, plus empty-database upgrade to head, on PostgreSQL 16.
+
+### 9.8 Remaining decisions
+
+- Exact session table name/columns and token format.
+- Whether `file_asset_version_scan_state` is written by the scanner service or by the API callback transaction (one writer must be chosen).
+- Whether multiple concurrent scan policies are needed in the first release; if yes, the key changes before implementation.
+- Idempotent duplicate-relation response: always `409`, or `200` with the existing row under a documented idempotency key.
+- Retention/orphan reconciliation remains a separate design (item 12); this revision does not add object deletion.
