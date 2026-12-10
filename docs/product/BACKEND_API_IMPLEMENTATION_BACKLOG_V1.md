@@ -17,31 +17,31 @@
 
 ## 1. P0 — 产品媒体/图片 API
 
-**原因**：产品详情读取 product_image 元数据，但当前没有可用的产品媒体上传/绑定路由；产品图片搜索/产品目录无法形成完整企业自助流程。
+**原因**：`product_image` 表与产品详情图片读取已存在，但未发现产品图片写入路由。初始 SQL 同时已有 `file_asset`、`file_asset_version`、`file_asset_relation`；实施前先解决两套文件结构的统一关系，不新增重复图片表。
 
 ### 建议接口
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | POST | `/workbench/products/{product_id}/images/upload-intents` | 创建产品图片上传意图 |
-| POST | `/workbench/products/{product_id}/images` | 将已扫描 clean 的文件版本绑定到产品/型号/variant |
-| GET | `/workbench/products/{product_id}/images` | 获取当前产品图片列表 |
+| POST | `/workbench/products/{product_id}/images` | 将 clean 文件资产版本绑定到产品/型号/variant |
+| GET | `/workbench/products/{product_id}/images` | 获取图片列表 |
 | PATCH | `/workbench/products/{product_id}/images/{image_id}` | 更新 caption、sort_order、is_primary |
-| DELETE | `/workbench/products/{product_id}/images/{image_id}` | 解绑产品图片，不直接删除原始文件资产 |
+| DELETE | `/workbench/products/{product_id}/images/{image_id}` | 解绑图片，不删除被其他对象引用的资产 |
 
-### 请求与规则
-- 上传意图需声明企业、产品、文件名、媒体类型、大小；服务端校验 MIME/大小白名单。
-- 绑定时校验 file asset 属于当前企业、扫描状态 clean、文件未被隔离/删除。
-- 可选 model_id/variant_id 必须属于当前 product。
-- 每个产品最多一个主图；排序由服务端校验。
-- 图片披露范围继承产品目录授权，不允许绕过企业目录可见性。
-- 图片 URL 使用短期授权下载或受控媒体代理；不返回对象存储永久公开地址。
+### 前置设计与规则
+- 先审查 `product_image.storage_key` 与 `file_asset/file_asset_version` 双轨问题；推荐统一以 file_asset/version 为文件真相源，product_image 保留展示属性并关联 asset/version。
+- 如果需调整 schema，新增向前兼容 migration，并定义现存 product_image 的存量迁移/回填方案；不能直接删旧字段或破坏历史图片。
+- 上传意图不能直接复用 `supplier_attachment_upload_intent`，因为它绑定 application_id/step_code；可复用底层上传安全服务，但必须有产品归属授权。
+- 绑定时校验资产属于当前企业、扫描状态 clean、文件未归档/隔离；model/variant 必须属于当前 product。
+- 每个产品最多一个主图；沿用现有 `uq_product_primary_image` 约束。
+- 图片披露范围继承产品目录授权；下载使用短期授权或受控代理，不返回永久公开对象存储地址。
 
 ### 验收
-跨企业产品 ID 无法绑定；pending/failed/unavailable 文件无法绑定或展示；主图唯一；解绑不破坏其他业务附件引用；图片元数据刷新后与服务端一致。
+跨企业产品 ID 无法绑定；pending/failed/unavailable 文件无法绑定或展示；主图唯一；解绑不破坏其他业务附件引用；旧图片数据可安全迁移并正常读取。
 
 ## 2. P0 — 企业成员管理 API
 
-**原因**：当前只有企业列表查询，没有成员邀请/成员管理端点；WB-22~24 无法完整启用。
+**原因**：已有 `enterprise_membership` 表及 owner/admin/editor/viewer、invited/active/suspended/revoked 状态，但当前没有企业成员管理路由；未发现独立 invitation token/expiry 表。WB-22~24 无法完整启用。
 
 ### 建议接口
 | 方法 | 路径 | 用途 |
@@ -55,7 +55,7 @@
 | DELETE | `/workbench/organizations/{enterprise_id}/members/{account_id}` | 移除成员 |
 
 ### 规则
-- 角色建议先沿用现有 owner/admin/editor/viewer，不在本任务中扩展角色矩阵。
+- 复用现有 enterprise_membership，不新建重复成员主表；角色沿用 owner/admin/editor/viewer。\n- invitation 状态可在 membership 中表示，但安全邀请需要一次性 token hash、expires_at、revoked_at、accepted_at 等生命周期数据；先确认是否新增独立 invitation 表。
 - 只有 owner/admin 可管理成员；操作者不得授予高于自身可授予范围的角色。
 - 最后一个 active owner 不得被移除或降级。
 - 邀请令牌一次性、限时、不可明文写日志；重复邀请有幂等处理。
@@ -68,7 +68,7 @@ viewer 无写权限；跨企业成员不可见；邀请过期/撤销不可接受
 
 ## 3. P1 — 通用企业文件中心 API
 
-**原因**：供应商申请附件 API 绑定 application，不是企业任意文件中心。
+**原因**：已有 file_asset、file_asset_version、file_asset_relation 通用资产底表；申请附件 API 和上传意图只覆盖申请场景。缺的是通用业务 API、授权与安全下载，不是文件资产底表。
 
 ### 建议接口
 | 方法 | 路径 | 用途 |
@@ -83,7 +83,7 @@ viewer 无写权限；跨企业成员不可见；邀请过期/撤销不可接受
 | GET | `/workbench/files/{file_id}/download` | 安全下载 |
 
 ### 规则
-- 文件资产与业务对象绑定分离；一个文件可按产品规则允许多对象引用，但不得跨租户引用。
+- 复用 file_asset/file_asset_version/file_asset_relation，不重复创建文件资产主表。\n- 现有 relation 只支持 enterprise/factory/product 三类对象；新增对象类型前先评估 schema 与约束。\n- 文件资产与业务对象绑定分离；一个文件可按产品规则允许多对象引用，但不得跨租户引用。
 - 分类、来源、上传人、更新时间、版本、扫描状态、披露范围均可追踪。
 - 默认 private；公开/平台/指定合作伙伴范围必须由企业有权限成员明确授权。
 - 替换版本不覆盖历史版本；下载只允许当前有效且 clean 的版本。
@@ -94,32 +94,36 @@ viewer 无写权限；跨企业成员不可见；邀请过期/撤销不可接受
 
 ## 4. P1 — 生产拼单 API
 
-**原因**：现有消息类型 group_production_invitation 不是拼单对象和参与意向状态机。
+**原因**：0013 migration 已创建 `group_production`、`group_production_participant`、`group_production_order`、`group_production_progress` 四张表；当前缺少独立 FastAPI 路由、业务服务、状态迁移与测试。不得重复建表。
 
 ### 建议接口
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/workbench/group-productions` | 列表与筛选 |
-| POST | `/workbench/group-productions` | 创建草稿/发布 |
+| GET | `/workbench/group-productions` | 按企业/可见范围查询拼单 |
+| POST | `/workbench/group-productions` | 创建草稿 |
 | GET | `/workbench/group-productions/{id}` | 详情 |
-| PATCH | `/workbench/group-productions/{id}` | 编辑 |
-| POST | `/workbench/group-productions/{id}/publish` | 发布 |
-| POST | `/workbench/group-productions/{id}/close` | 关闭 |
-| POST | `/workbench/group-productions/{id}/participations` | 提交参与意向 |
-| PATCH | `/workbench/group-productions/{id}/participations/{participation_id}` | 修改/撤回意向 |
-| GET | `/workbench/group-productions/{id}/participations` | 发起方查看参与方（受权限控制） |
+| PATCH | `/workbench/group-productions/{id}` | 编辑草稿 |
+| POST | `/workbench/group-productions/{id}/publish` | draft 转 open |
+| POST | `/workbench/group-productions/{id}/close` | 关闭/取消（按状态规则） |
+| POST | `/workbench/group-productions/{id}/participants` | 买方提交参与意向 |
+| PATCH | `/workbench/group-productions/{id}/participants/{participant_id}` | 发起方确认/拒绝或买方撤回 |
+| GET | `/workbench/group-productions/{id}/participants` | 发起方查看参与企业 |
+| POST | `/workbench/group-productions/{id}/orders` | 对确认参与意向显式创建独立订单记录 |
+| POST | `/workbench/group-productions/{id}/progress` | 记录生产进度 |
 
-### 状态建议
-拼单：draft → published → closed/expired/cancelled。
-参与意向：submitted → accepted/declined/withdrawn。
-上述为产品状态建议，最终需对照已有迁移中的状态字段与约束，不得重复定义冲突枚举。
+### 必须沿用现有数据库状态
+- 拼单：draft、open、target_reached、confirmed、in_production、completed、cancelled、expired。
+- 参与意向：pending、confirmed、rejected、withdrawn。
+- 订单：pending_confirmation、confirmed、cancelled、completed。
+- 进度：planning、material_preparation、production、quality_check、ready_to_ship、shipped、completed。
 
 ### 规则
-- 数量必须有单位；参与方意向逐企业独立保存。
-- 汇总必须标注“意向数量”，不能表述为订单量或已承诺交付。
-- 拼单不处理支付、资金托管、合同、质量保证和平台履约担保。
-- 仅允许发起企业编辑/关闭；截止后不可新增意向。
-- 通知可复用现有消息基础设施，但消息只是通知，不是拼单主记录。
+- `group_production_order` 已有独立表，订单只能显式创建；参与意向不是订单。
+- 数量和单位必须匹配；参与方只能查看自己的意向，发起企业可查看该拼单参与列表。
+- 所有 product/model/variant/factory 必须属于发起企业授权范围；买方企业必须有 active membership。
+- 不允许客户端自行传入发起方 enterprise_id 后跳过成员校验。
+- 目标数量达到后状态变化需事务锁/并发控制；不得重复生成订单。
+- 不处理支付、资金托管、合同、质量保证和平台履约担保；进度记录是企业自述。
 
 ## 5. P1 — 平台供应商目录只读 API
 
@@ -170,3 +174,14 @@ viewer 无写权限；跨企业成员不可见；邀请过期/撤销不可接受
 3. P1 平台供应商目录：明确“入库供应商”查询口径和授权披露。
 4. P2 dashboard 与审计检索。
 5. 每个阶段要求：Alembic upgrade head、pytest、Ruff、PostgreSQL 16 schema CI、权限/租户隔离测试全部通过；前端联调后再标记可用。
+
+
+## 9. 数据库迁移对账补充
+
+详见 `DATABASE_SCHEMA_PAGE_AUDIT_V1.md`。本轮确认：
+- 生产拼单 4 张业务表已在 0013 migration 中存在；API 任务是实现，不是新增表。
+- 通用文件资产 file_asset、file_asset_version、file_asset_relation 已在初始 SQL 存在；当前申请上传意图是 application 专用。
+- product_image 已存在且 GET 可读；缺写接口，且需解决 product_image.storage_key 与 file_asset/version 双轨关系。
+- enterprise_membership 已存在；缺成员管理 API 和完整邀请 token 生命周期。
+- ProductCreate 有嵌套型号/规格/MOQ/价格阶梯，ProductUpdate 只有基础字段更新，编辑 API 需补齐。
+
