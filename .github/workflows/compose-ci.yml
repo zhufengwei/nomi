@@ -26,27 +26,49 @@ jobs:
           POSTGRES_PASSWORD: ci_local_password
           CORS_ORIGINS: '["http://localhost:3000"]'
         run: docker compose --env-file .env.example config --quiet
-      - name: Assert API and migration use separate least-privilege roles
+      - name: Assert Compose semantics, role separation and Alembic bootstrap
         env:
           POSTGRES_PASSWORD: ci_local_password
           CORS_ORIGINS: '["http://localhost:3000"]'
         run: |
           set -euo pipefail
-          config="$(docker compose --env-file .env.example config)"
-          echo "$config" | grep -q "postgresql+asyncpg://nomi_runtime:"
-          echo "$config" | grep -q "postgresql+psycopg://nomi_migration:"
-          if echo "$config" | grep -q "postgresql+asyncpg://gnb:"; then
-            echo "API must not connect with the bootstrap superuser"
-            exit 1
-          fi
-      - name: Ensure schema is not bootstrapped from legacy design SQL
-        run: |
-          if grep -q "docker-entrypoint-initdb.d" docker-compose.yml; then
-            echo "Legacy SQL init mounts must not bypass Alembic."
-            exit 1
-          fi
-          grep -q "alembic upgrade head" docker-compose.yml
-          grep -q "nomi_supplier_postgres_data" docker-compose.yml
+          docker compose --env-file .env.example config --format json > /tmp/compose.json
+          python - <<'PY'
+          import json
+
+          with open("/tmp/compose.json", encoding="utf-8") as handle:
+              config = json.load(handle)
+
+          services = config["services"]
+          migrate_command = services["migrate"]["command"]
+          if migrate_command != ["alembic", "upgrade", "head"]:
+              raise SystemExit(f"unexpected migrate command: {migrate_command!r}")
+
+          def env_of(service):
+              return services[service]["environment"]
+
+          api_url = env_of("api")["DATABASE_URL"]
+          migrate_url = env_of("migrate")["DATABASE_URL"]
+          if not api_url.startswith("postgresql+asyncpg://nomi_runtime:"):
+              raise SystemExit(f"API must use the runtime role: {api_url}")
+          if not migrate_url.startswith("postgresql+psycopg://nomi_migration:"):
+              raise SystemExit(f"migrate must use the migration role: {migrate_url}")
+          if "://gnb:" in api_url or "://gnb:" in migrate_url:
+              raise SystemExit("bootstrap superuser must not be a runtime credential")
+
+          if "nomi_supplier_postgres_data" not in config.get("volumes", {}):
+              raise SystemExit("persistent postgres volume is missing")
+
+          for name, service in services.items():
+              for volume in service.get("volumes", []) or []:
+                  source = volume.get("source") if isinstance(volume, dict) else volume
+                  if "docker-entrypoint-initdb.d" in str(source):
+                      raise SystemExit(
+                          f"{name} mounts legacy init SQL and could bypass Alembic"
+                      )
+
+          print("compose semantic assertions passed")
+          PY
       - name: Build API container image
         run: docker build --tag nomi-supplier-api:ci ./backend
       - name: Start fresh PostgreSQL and API stack
