@@ -224,3 +224,14 @@ PR #2 已发布正式 COMMENTED review：
 - 对 private 文件是否因 factory_document 关系而共享，需在 `FILE_CENTER_API_CONTRACT_V1.md` 明确授权语义；任何共享规则都不能覆盖 restricted。
 
 ChatGPT 已在 PR #6 发布审查评论，comment ID `7586977306`。待 Claude 新提交后，必须以最新 SHA 复查代码和测试。
+
+
+### 11.8 Backend CI 日志明细
+
+对 run `48551198426` 的 job steps 与日志复核：
+- 唯一 job：`backend`，completed / success。
+- 在空 PostgreSQL 容器上执行 `alembic upgrade head`，随后 `alembic current` 确认 `0014_asset_ownership_scope (head)`。
+- `pytest -q`：**109 passed, 1 warning**（日志中的 StarletteDeprecationWarning：当前使用 httpx + starlette.testclient 的方式已弃用）。
+- `ruff check app tests alembic`：All checks passed。
+- PR #6 描述当时写的 `107 passed, 2 skipped` 与本次 CI 日志当前实际结果不同，应以 run 日志为准并更新 PR 描述。
+- 该 CI 只覆盖后端构建、空库迁移、API 测试和 Ruff；没有前端 lint/typecheck/build job，也没有浏览器 E2E。
