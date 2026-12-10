@@ -1,6 +1,6 @@
 "use client";
 
-import { Alert, App as AntApp, Button, Table, Tag, Typography } from "antd";
+import { Alert, App as AntApp, Button, Input, Modal, Table, Tag, Typography } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useEffect, useState } from "react";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
@@ -35,6 +35,11 @@ export default function PartnersPage() {
   const { selectedEnterpriseId, organizations } = useAuth();
   const { message } = AntApp.useApp();
   const [state, setState] = useState<PartnerState>({ enterpriseId: null, items: [], relationships: [], error: "" });
+  const [noteOpen, setNoteOpen] = useState(false);
+  const [noteContextEnterpriseId, setNoteContextEnterpriseId] = useState<string | null>(null);
+  const [noteTargetEnterpriseId, setNoteTargetEnterpriseId] = useState<string | null>(null);
+  const [noteValue, setNoteValue] = useState("");
+  const [noteSaving, setNoteSaving] = useState(false);
   const organization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
   const canWrite = ["owner", "admin", "editor"].includes(organization?.membership_role || "viewer");
 
@@ -60,6 +65,37 @@ export default function PartnersPage() {
     return () => { active = false; };
   }, [selectedEnterpriseId]);
 
+  function editNote(row: Bookmark) {
+    setNoteContextEnterpriseId(selectedEnterpriseId);
+    setNoteTargetEnterpriseId(row.enterprise_id);
+    setNoteValue(row.note || "");
+    setNoteOpen(true);
+  }
+
+  async function saveNote() {
+    if (!selectedEnterpriseId || noteContextEnterpriseId !== selectedEnterpriseId || !noteTargetEnterpriseId) return;
+    setNoteSaving(true);
+    try {
+      await apiFetch("workbench/partners", {
+        method: "POST",
+        body: JSON.stringify({
+          enterprise_id: selectedEnterpriseId,
+          target_enterprise_id: noteTargetEnterpriseId,
+          note: noteValue.trim() || null,
+        }),
+      });
+      setNoteOpen(false);
+      setNoteContextEnterpriseId(null);
+      setNoteTargetEnterpriseId(null);
+      await load(selectedEnterpriseId);
+      message.success("伙伴备注已保存");
+    } catch (reason) {
+      message.error(apiErrorMessage(reason));
+    } finally {
+      setNoteSaving(false);
+    }
+  }
+
   async function remove(targetEnterpriseId: string) {
     if (!selectedEnterpriseId) return;
     try {
@@ -81,7 +117,10 @@ export default function PartnersPage() {
     { title: "地区", key: "location", render: (_, row) => [row.registered_city, row.country_code].filter(Boolean).join(" · ") || "未披露" },
     { title: "备注", dataIndex: "note", key: "note", render: (value?: string) => value || "—" },
     { title: "收藏时间", dataIndex: "created_at", key: "created_at", render: (value: string) => new Date(value).toLocaleDateString() },
-    { title: "操作", key: "action", render: (_, row) => canWrite ? <Button type="link" danger onClick={() => void remove(row.enterprise_id)}>取消收藏</Button> : "—" },
+    { title: "操作", key: "action", render: (_, row) => canWrite ? <>
+      <Button type="link" onClick={() => editNote(row)}>编辑备注</Button>
+      <Button type="link" danger onClick={() => void remove(row.enterprise_id)}>取消收藏</Button>
+    </> : "—" },
   ];
 
   return (
@@ -112,6 +151,19 @@ export default function PartnersPage() {
           ]}
         />
       </div>
+      <Modal
+        title="编辑伙伴备注"
+        open={noteOpen && noteContextEnterpriseId === selectedEnterpriseId}
+        onCancel={() => { setNoteOpen(false); setNoteContextEnterpriseId(null); setNoteTargetEnterpriseId(null); }}
+        onOk={() => void saveNote()}
+        confirmLoading={noteSaving}
+        okText="保存备注"
+      >
+        <div className="invite-field">
+          <Typography.Text strong>仅当前企业成员可见，最多 500 字</Typography.Text>
+          <Input.TextArea rows={4} maxLength={500} value={noteValue} onChange={(event) => setNoteValue(event.target.value)} />
+        </div>
+      </Modal>
     </>
   );
 }
