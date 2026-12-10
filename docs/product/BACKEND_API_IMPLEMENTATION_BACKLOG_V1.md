@@ -109,10 +109,17 @@ viewer 无写权限；跨企业成员不可见；邀请过期/撤销不可接受
 | POST | `/workbench/group-productions/{id}/publish` | draft 转 open |
 | POST | `/workbench/group-productions/{id}/cancel` | 仅无订单记录时取消 |
 | POST | `/workbench/group-productions/{id}/participants` | 买方提交参与意向 |
-| POST | `/workbench/group-productions/{id}/participants/{participant_id}/confirm` | 发起方确认 pending 意向 |\n| POST | `/workbench/group-productions/{id}/participants/{participant_id}/reject` | 发起方拒绝 pending 意向 |\n| POST | `/workbench/group-productions/{id}/participants/{participant_id}/withdraw` | 买方撤回 pending 意向 |
+| POST | `/workbench/group-productions/{id}/participants/{participant_id}/confirm` | 发起方确认 pending 意向 |
+| POST | `/workbench/group-productions/{id}/participants/{participant_id}/reject` | 发起方拒绝 pending 意向 |
+| POST | `/workbench/group-productions/{id}/participants/{participant_id}/withdraw` | 买方撤回 pending 意向 |
 | GET | `/workbench/group-productions/{id}/participants` | 发起方查看参与企业 |
-| POST | `/workbench/group-productions/{id}/participants/{participant_id}/orders` | 显式创建独立订单记录 |\n| GET | `/workbench/group-productions/{id}/orders` | 按企业范围读取订单 |
-| POST | `/workbench/group-productions/{id}/confirm` | target_reached → confirmed |\n| POST | `/workbench/group-productions/{id}/start-production` | confirmed → in_production |\n| POST | `/workbench/group-productions/{id}/complete` | in_production → completed |\n| POST | `/workbench/group-productions/{id}/progress` | 记录生产进度 |\n| GET | `/workbench/group-productions/{id}/progress` | 读取生产进度 |
+| POST | `/workbench/group-productions/{id}/participants/{participant_id}/orders` | 显式创建独立订单记录 |
+| GET | `/workbench/group-productions/{id}/orders` | 按企业范围读取订单 |
+| POST | `/workbench/group-productions/{id}/confirm` | target_reached → confirmed |
+| POST | `/workbench/group-productions/{id}/start-production` | confirmed → in_production |
+| POST | `/workbench/group-productions/{id}/complete` | in_production → completed |
+| POST | `/workbench/group-productions/{id}/progress` | 记录生产进度 |
+| GET | `/workbench/group-productions/{id}/progress` | 读取生产进度 |
 
 ### 必须沿用现有数据库状态
 - 拼单：draft、open、target_reached、confirmed、in_production、completed、cancelled、expired。
