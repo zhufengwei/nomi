@@ -74,6 +74,21 @@ class GroupProductionUpdate(BaseModel):
             raise ValueError("This field cannot contain only whitespace")
         return normalized
 
+    @model_validator(mode="after")
+    def validate_explicit_nulls_and_cutoff(self):
+        for field in (
+            "title",
+            "target_quantity",
+            "minimum_quantity",
+            "quantity_unit",
+            "visibility_scope",
+        ):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null")
+        if self.cutoff_at is not None and self.cutoff_at.tzinfo is None:
+            raise ValueError("cutoff_at must include a timezone")
+        return self
+
 
 class GroupParticipantCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -559,6 +574,10 @@ async def cancel_group_production(
                 SET status = 'cancelled', updated_at = now()
                 WHERE id = :group_id AND enterprise_id = :enterprise_id
                   AND status IN ('draft', 'open', 'target_reached', 'confirmed')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM group_production_order o
+                      WHERE o.group_production_id = group_production.id
+                  )
                 RETURNING id::text AS group_production_id, status, updated_at
                 """
             ),
@@ -594,7 +613,7 @@ async def create_participation(
         locked = await session.execute(
             text(
                 """
-                SELECT id, status, cutoff_at, quantity_unit, enterprise_id
+                SELECT id, status, cutoff_at, quantity_unit, enterprise_id, visibility_scope
                 FROM group_production
                 WHERE id = :group_id
                 FOR UPDATE
@@ -607,10 +626,24 @@ async def create_participation(
             raise HTTPException(status_code=409, detail="Group production is no longer open")
         if current["enterprise_id"] == enterprise_id:
             raise HTTPException(status_code=422, detail="The initiating enterprise cannot join its own group")
+        if current["visibility_scope"] != "platform":
+            raise HTTPException(status_code=404, detail="Group production not found")
         if current["cutoff_at"] is not None and current["cutoff_at"] <= datetime.now(timezone.utc):
             raise HTTPException(status_code=409, detail="Group production cutoff has passed")
         if payload.quantity_unit != current["quantity_unit"]:
             raise HTTPException(status_code=422, detail="quantity_unit must match the group production unit")
+        existing = await session.execute(
+            text(
+                """
+                SELECT 1 FROM group_production_participant
+                WHERE group_production_id = :group_id
+                  AND buyer_enterprise_id = :enterprise_id
+                """
+            ),
+            {"group_id": group_id, "enterprise_id": enterprise_id},
+        )
+        if existing.scalar_one_or_none() is not None:
+            raise HTTPException(status_code=409, detail="Enterprise has already joined this group")
         result = await session.execute(
             text(
                 """
@@ -867,6 +900,12 @@ async def create_group_order(
             raise HTTPException(status_code=404, detail="Participant not found")
         if participant["status"] != "confirmed":
             raise HTTPException(status_code=409, detail="Only confirmed participation can become an order")
+        existing_order = await session.execute(
+            text("SELECT 1 FROM group_production_order WHERE participant_id = :participant_id"),
+            {"participant_id": participant_id},
+        )
+        if existing_order.scalar_one_or_none() is not None:
+            raise HTTPException(status_code=409, detail="An order already exists for this participation")
         if payload.order_quantity > participant["requested_quantity"]:
             raise HTTPException(status_code=422, detail="order_quantity cannot exceed confirmed intent")
         snapshot = {
@@ -910,6 +949,82 @@ async def create_group_order(
         return dict(result.mappings().one())
 
 
+
+
+async def _transition_group_status(
+    group_id: UUID,
+    enterprise_id: UUID,
+    account: dict[str, Any],
+    session: AsyncSession,
+    from_status: str,
+    to_status: str,
+) -> dict[str, Any]:
+    await _require_writer(session, account["id"], enterprise_id)
+    await session.commit()
+    async with session.begin():
+        await _require_writer(session, account["id"], enterprise_id)
+        result = await session.execute(
+            text(
+                """
+                UPDATE group_production
+                SET status = :to_status, updated_at = now()
+                WHERE id = :group_id AND enterprise_id = :enterprise_id
+                  AND status = :from_status
+                RETURNING id::text AS group_production_id, status, updated_at
+                """
+            ),
+            {
+                "group_id": group_id,
+                "enterprise_id": enterprise_id,
+                "from_status": from_status,
+                "to_status": to_status,
+            },
+        )
+        row = result.mappings().one_or_none()
+        if row is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Group production cannot transition from {from_status} to {to_status}",
+            )
+        return dict(row)
+
+
+@router.post("/{group_id}/confirm")
+async def confirm_group_production(
+    group_id: UUID,
+    enterprise_id: UUID,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    return await _transition_group_status(
+        group_id, enterprise_id, account, session, "target_reached", "confirmed"
+    )
+
+
+@router.post("/{group_id}/start-production")
+async def start_group_production(
+    group_id: UUID,
+    enterprise_id: UUID,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    return await _transition_group_status(
+        group_id, enterprise_id, account, session, "confirmed", "in_production"
+    )
+
+
+@router.post("/{group_id}/complete")
+async def complete_group_production(
+    group_id: UUID,
+    enterprise_id: UUID,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    return await _transition_group_status(
+        group_id, enterprise_id, account, session, "in_production", "completed"
+    )
+
+
 @router.post("/{group_id}/progress", status_code=status.HTTP_201_CREATED)
 async def create_group_progress(
     group_id: UUID,
@@ -919,6 +1034,8 @@ async def create_group_progress(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     group = await _require_owner_writer(session, account["id"], group_id, enterprise_id)
+    if group["status"] not in {"confirmed", "in_production", "completed"}:
+        raise HTTPException(status_code=409, detail="Production progress is not available in this group state")
     if payload.quantity_unit is not None and payload.quantity_unit != group["quantity_unit"]:
         raise HTTPException(status_code=422, detail="quantity_unit must match the group production unit")
     await session.commit()
