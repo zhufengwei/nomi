@@ -1,24 +1,51 @@
 -- Pre-migration audit for 0015_relation_identity.
 -- Read-only. Run on a verified copy before applying the migration.
--- Any non-zero count is a blocker until the rows are reconciled explicitly.
+-- Any non-zero blocker count requires explicit reconciliation. The migration
+-- refuses to pick one relation when several match.
 
 -- 1. Product factory relations missing an enterprise identity.
 SELECT 'product_factory_relation_missing_enterprise' AS finding, count(*) AS row_count
 FROM product_factory_relation
 WHERE enterprise_id IS NULL;
 
--- 2. Product factory relations with no enterprise factory relation.
-SELECT 'product_factory_relation_without_enterprise_relation' AS finding, count(*) AS row_count
-FROM product_factory_relation AS pfr
-WHERE pfr.enterprise_id IS NOT NULL
-  AND NOT EXISTS (
-      SELECT 1
-      FROM enterprise_factory_relation AS efr
-      WHERE efr.enterprise_id = pfr.enterprise_id
-        AND efr.factory_profile_id = pfr.factory_profile_id
-  );
+-- 2. Candidate enterprise factory relations per product factory relation.
+--    candidate_count must be exactly 1.
+SELECT 'product_factory_relation_candidate_count' AS finding,
+       count(*) FILTER (WHERE candidate_count = 0) AS no_candidate,
+       count(*) FILTER (WHERE candidate_count = 1) AS unique_candidate,
+       count(*) FILTER (WHERE candidate_count > 1) AS multiple_candidates
+FROM (
+    SELECT pfr.id, count(efr.id) AS candidate_count
+    FROM product_factory_relation AS pfr
+    LEFT JOIN enterprise_factory_relation AS efr
+      ON efr.enterprise_id = pfr.enterprise_id
+     AND efr.factory_profile_id = pfr.factory_profile_id
+    GROUP BY pfr.id
+) AS candidates;
 
--- 3. Product factory relations whose selected relation identity does not match.
+-- 3. Rows needing manual mapping: every candidate relation with its identity.
+SELECT pfr.id AS product_factory_relation_id,
+       pfr.product_id,
+       pfr.factory_profile_id,
+       pfr.enterprise_id,
+       pfr.production_relation_type,
+       efr.id AS candidate_enterprise_factory_relation_id,
+       efr.relation_type,
+       efr.relation_status,
+       efr.created_at
+FROM product_factory_relation AS pfr
+JOIN enterprise_factory_relation AS efr
+  ON efr.enterprise_id = pfr.enterprise_id
+ AND efr.factory_profile_id = pfr.factory_profile_id
+WHERE (
+    SELECT count(*)
+    FROM enterprise_factory_relation AS efr2
+    WHERE efr2.enterprise_id = pfr.enterprise_id
+      AND efr2.factory_profile_id = pfr.factory_profile_id
+) <> 1
+ORDER BY pfr.id, efr.created_at, efr.id;
+
+-- 4. Product factory relations whose stored relation identity does not match.
 SELECT 'product_factory_relation_identity_mismatch' AS finding, count(*) AS row_count
 FROM product_factory_relation AS pfr
 LEFT JOIN enterprise_factory_relation AS efr
@@ -30,18 +57,45 @@ WHERE pfr.enterprise_factory_relation_id IS NOT NULL
       OR efr.factory_profile_id <> pfr.factory_profile_id
   );
 
--- 4. Group productions with no matching product factory relation.
-SELECT 'group_production_without_product_factory_relation' AS finding, count(*) AS row_count
-FROM group_production AS gp
-WHERE NOT EXISTS (
-    SELECT 1
-    FROM product_factory_relation AS pfr
-    WHERE pfr.product_id = gp.product_id
-      AND pfr.factory_profile_id = gp.factory_profile_id
-      AND pfr.enterprise_id = gp.enterprise_id
-);
+-- 5. Group productions and their product factory relation candidate count.
+SELECT 'group_production_candidate_count' AS finding,
+       count(*) FILTER (WHERE candidate_count = 0) AS no_candidate,
+       count(*) FILTER (WHERE candidate_count = 1) AS unique_candidate,
+       count(*) FILTER (WHERE candidate_count > 1) AS multiple_candidates
+FROM (
+    SELECT gp.id, count(pfr.id) AS candidate_count
+    FROM group_production AS gp
+    LEFT JOIN product_factory_relation AS pfr
+      ON pfr.product_id = gp.product_id
+     AND pfr.factory_profile_id = gp.factory_profile_id
+     AND pfr.enterprise_id = gp.enterprise_id
+    GROUP BY gp.id
+) AS candidates;
 
--- 5. Group productions whose stored relation identity does not match its triple.
+-- 6. Group productions needing manual mapping, with candidate rows.
+SELECT gp.id AS group_production_id,
+       gp.product_id,
+       gp.factory_profile_id,
+       gp.enterprise_id,
+       pfr.id AS candidate_product_factory_relation_id,
+       pfr.production_relation_type,
+       pfr.relation_status,
+       pfr.created_at
+FROM group_production AS gp
+JOIN product_factory_relation AS pfr
+  ON pfr.product_id = gp.product_id
+ AND pfr.factory_profile_id = gp.factory_profile_id
+ AND pfr.enterprise_id = gp.enterprise_id
+WHERE (
+    SELECT count(*)
+    FROM product_factory_relation AS pfr2
+    WHERE pfr2.product_id = gp.product_id
+      AND pfr2.factory_profile_id = gp.factory_profile_id
+      AND pfr2.enterprise_id = gp.enterprise_id
+) <> 1
+ORDER BY gp.id, pfr.created_at, pfr.id;
+
+-- 7. Group productions whose stored relation identity does not match its triple.
 SELECT 'group_production_relation_identity_mismatch' AS finding, count(*) AS row_count
 FROM group_production AS gp
 LEFT JOIN product_factory_relation AS pfr

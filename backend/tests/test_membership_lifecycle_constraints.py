@@ -1,6 +1,7 @@
 from uuid import uuid4
 
 import pytest
+from runtime_role_helper import as_runtime_role, ensure_runtime_role
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 
@@ -113,30 +114,38 @@ def test_membership_lifecycle_constraints_and_events() -> None:
                     {"account_id": outsider_id, "enterprise_id": enterprise},
                 )
 
-            with pytest.raises((IntegrityError, ProgrammingError)), connection.begin_nested():
-                connection.execute(
-                    text(
-                        """
-                        UPDATE enterprise_membership
-                        SET membership_role = 'viewer'
-                        WHERE id = :membership_id
-                        """
-                    ),
-                    {"membership_id": owner_membership},
-                )
-                connection.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+            ensure_runtime_role(
+                connection,
+                "enterprise",
+                "enterprise_membership",
+                "enterprise_membership_event",
+            )
 
-            with pytest.raises((IntegrityError, ProgrammingError)), connection.begin_nested():
-                connection.execute(
-                    text(
-                        """
-                        DELETE FROM enterprise_membership
-                        WHERE id = :membership_id
-                        """
-                    ),
-                    {"membership_id": owner_membership},
-                )
-                connection.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+            with as_runtime_role(connection):
+                with pytest.raises((IntegrityError, ProgrammingError)), connection.begin_nested():
+                    connection.execute(
+                        text(
+                            """
+                            UPDATE enterprise_membership
+                            SET membership_role = 'viewer'
+                            WHERE id = :membership_id
+                            """
+                        ),
+                        {"membership_id": owner_membership},
+                    )
+                    connection.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+
+                with pytest.raises((IntegrityError, ProgrammingError)), connection.begin_nested():
+                    connection.execute(
+                        text(
+                            """
+                            DELETE FROM enterprise_membership
+                            WHERE id = :membership_id
+                            """
+                        ),
+                        {"membership_id": owner_membership},
+                    )
+                    connection.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
 
             event_id = _scalar(
                 connection,
@@ -159,19 +168,21 @@ def test_membership_lifecycle_constraints_and_events() -> None:
                 },
             )
 
-            with pytest.raises((IntegrityError, ProgrammingError)), connection.begin_nested():
-                connection.execute(
-                    text(
-                        "UPDATE enterprise_membership_event SET reason = 'rewrite' WHERE id = :id"
-                    ),
-                    {"id": event_id},
-                )
+            with as_runtime_role(connection):
+                with pytest.raises((IntegrityError, ProgrammingError)), connection.begin_nested():
+                    connection.execute(
+                        text(
+                            "UPDATE enterprise_membership_event "
+                            "SET reason = 'rewrite' WHERE id = :id"
+                        ),
+                        {"id": event_id},
+                    )
 
-            with pytest.raises((IntegrityError, ProgrammingError)), connection.begin_nested():
-                connection.execute(
-                    text("DELETE FROM enterprise_membership_event WHERE id = :id"),
-                    {"id": event_id},
-                )
+                with pytest.raises((IntegrityError, ProgrammingError)), connection.begin_nested():
+                    connection.execute(
+                        text("DELETE FROM enterprise_membership_event WHERE id = :id"),
+                        {"id": event_id},
+                    )
 
             connection.execute(
                 text(
@@ -291,9 +302,6 @@ def test_concurrent_owner_demotions_cannot_leave_zero_owners() -> None:
         assert owner_count >= 1
     finally:
         with engine.begin() as connection:
-            connection.execute(
-                text("SELECT set_config('nomi.allow_owner_removal', 'on', true)")
-            )
             connection.execute(
                 text("DELETE FROM enterprise_membership_event WHERE enterprise_id = :enterprise_id"),
                 {"enterprise_id": enterprise},

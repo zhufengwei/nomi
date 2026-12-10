@@ -43,31 +43,48 @@ def upgrade() -> None:
             """
             UPDATE platform_conversation AS c
             SET initiator_membership_id = (
-                SELECT em.id
+                SELECT (array_agg(em.id))[1]
                 FROM enterprise_membership AS em
                 WHERE em.user_account_id = c.initiator_account_id
                   AND em.enterprise_id = c.initiator_enterprise_id
-                ORDER BY (em.membership_status = 'active') DESC, em.created_at, em.id
-                LIMIT 1
+                  AND em.joined_at IS NOT NULL
+                  AND em.joined_at <= c.created_at
+                  AND (em.ended_at IS NULL OR em.ended_at > c.created_at)
+                HAVING count(*) = 1
             )
             """
         )
     )
-    missing_initiator = bind.execute(
+    ambiguous_initiators = bind.execute(
         sa.text(
             """
-            SELECT count(*)
-            FROM platform_conversation
-            WHERE conversation_type <> 'system_notification'
-              AND initiator_membership_id IS NULL
+            SELECT
+                count(*) FILTER (WHERE candidate_count = 0) AS no_candidate,
+                count(*) FILTER (WHERE candidate_count > 1) AS multiple_candidates
+            FROM (
+                SELECT c.id,
+                       count(em.id) AS candidate_count
+                FROM platform_conversation AS c
+                LEFT JOIN enterprise_membership AS em
+                  ON em.user_account_id = c.initiator_account_id
+                 AND em.enterprise_id = c.initiator_enterprise_id
+                 AND em.joined_at IS NOT NULL
+                 AND em.joined_at <= c.created_at
+                 AND (em.ended_at IS NULL OR em.ended_at > c.created_at)
+                WHERE c.conversation_type <> 'system_notification'
+                GROUP BY c.id
+            ) AS candidates
+            WHERE candidate_count <> 1
             """
         )
-    ).scalar_one()
-    if missing_initiator:
+    ).mappings().one()
+    if ambiguous_initiators["no_candidate"] or ambiguous_initiators["multiple_candidates"]:
         raise RuntimeError(
             "Cannot enforce conversation initiator identity: "
-            f"{missing_initiator} conversation(s) have no membership record. "
-            "Run backend/scripts/audit_message_cooperation_identity.sql and reconcile."
+            f"{ambiguous_initiators['no_candidate']} conversation(s) have no membership "
+            f"episode valid at creation and {ambiguous_initiators['multiple_candidates']} "
+            "have more than one. The migration will not pick one silently. Run "
+            "backend/scripts/audit_message_cooperation_identity.sql and reconcile."
         )
     op.create_check_constraint(
         "ck_platform_conversation_initiator_membership",
@@ -212,31 +229,48 @@ def upgrade() -> None:
             """
             UPDATE platform_message AS m
             SET sender_membership_id = (
-                SELECT em.id
+                SELECT (array_agg(em.id))[1]
                 FROM enterprise_membership AS em
                 WHERE em.user_account_id = m.sender_account_id
                   AND em.enterprise_id = m.sender_enterprise_id
-                ORDER BY (em.membership_status = 'active') DESC, em.created_at, em.id
-                LIMIT 1
+                  AND em.joined_at IS NOT NULL
+                  AND em.joined_at <= m.created_at
+                  AND (em.ended_at IS NULL OR em.ended_at > m.created_at)
+                HAVING count(*) = 1
             )
             """
         )
     )
-    missing_sender = bind.execute(
+    ambiguous_senders = bind.execute(
         sa.text(
             """
-            SELECT count(*)
-            FROM platform_message
-            WHERE sender_kind = 'user'
-              AND sender_membership_id IS NULL
+            SELECT
+                count(*) FILTER (WHERE candidate_count = 0) AS no_candidate,
+                count(*) FILTER (WHERE candidate_count > 1) AS multiple_candidates
+            FROM (
+                SELECT m.id,
+                       count(em.id) AS candidate_count
+                FROM platform_message AS m
+                LEFT JOIN enterprise_membership AS em
+                  ON em.user_account_id = m.sender_account_id
+                 AND em.enterprise_id = m.sender_enterprise_id
+                 AND em.joined_at IS NOT NULL
+                 AND em.joined_at <= m.created_at
+                 AND (em.ended_at IS NULL OR em.ended_at > m.created_at)
+                WHERE m.sender_kind = 'user'
+                GROUP BY m.id
+            ) AS candidates
+            WHERE candidate_count <> 1
             """
         )
-    ).scalar_one()
-    if missing_sender:
+    ).mappings().one()
+    if ambiguous_senders["no_candidate"] or ambiguous_senders["multiple_candidates"]:
         raise RuntimeError(
             "Cannot enforce message sender identity: "
-            f"{missing_sender} user message(s) have no membership record. "
-            "Run backend/scripts/audit_message_cooperation_identity.sql and reconcile."
+            f"{ambiguous_senders['no_candidate']} user message(s) have no membership "
+            f"episode valid at send time and {ambiguous_senders['multiple_candidates']} "
+            "have more than one. The migration will not pick one silently. Run "
+            "backend/scripts/audit_message_cooperation_identity.sql and reconcile."
         )
     op.create_check_constraint(
         "ck_platform_message_sender_membership",
@@ -273,45 +307,73 @@ def upgrade() -> None:
         sa.text(
             """
             UPDATE platform_conversation_read_state AS rs
-            SET enterprise_id = matched.enterprise_id,
-                membership_id = matched.membership_id
+            SET enterprise_id = (
+                    SELECT (array_agg(em.enterprise_id))[1]
+                    FROM platform_conversation AS c
+                    JOIN enterprise_membership AS em
+                      ON em.user_account_id = rs.account_id
+                     AND em.enterprise_id IN (
+                         c.initiator_enterprise_id,
+                         c.recipient_enterprise_id
+                     )
+                     AND em.joined_at IS NOT NULL
+                     AND em.joined_at <= rs.last_read_at
+                     AND (em.ended_at IS NULL OR em.ended_at > rs.last_read_at)
+                    WHERE c.id = rs.conversation_id
+                    HAVING count(*) = 1
+                ),
+                membership_id = (
+                    SELECT (array_agg(em.id))[1]
+                    FROM platform_conversation AS c
+                    JOIN enterprise_membership AS em
+                      ON em.user_account_id = rs.account_id
+                     AND em.enterprise_id IN (
+                         c.initiator_enterprise_id,
+                         c.recipient_enterprise_id
+                     )
+                     AND em.joined_at IS NOT NULL
+                     AND em.joined_at <= rs.last_read_at
+                     AND (em.ended_at IS NULL OR em.ended_at > rs.last_read_at)
+                    WHERE c.id = rs.conversation_id
+                    HAVING count(*) = 1
+                )
+            """
+        )
+    )
+    ambiguous_read_state = bind.execute(
+        sa.text(
+            """
+            SELECT
+                count(*) FILTER (WHERE candidate_count = 0) AS no_candidate,
+                count(*) FILTER (WHERE candidate_count > 1) AS multiple_candidates
             FROM (
-                SELECT DISTINCT ON (rs_inner.conversation_id, rs_inner.account_id)
-                       rs_inner.conversation_id,
-                       rs_inner.account_id,
-                       em.enterprise_id,
-                       em.id AS membership_id
-                FROM platform_conversation_read_state AS rs_inner
-                JOIN platform_conversation c ON c.id = rs_inner.conversation_id
-                JOIN enterprise_membership em
-                  ON em.user_account_id = rs_inner.account_id
+                SELECT rs.conversation_id, rs.account_id,
+                       count(em.id) AS candidate_count
+                FROM platform_conversation_read_state AS rs
+                JOIN platform_conversation AS c ON c.id = rs.conversation_id
+                LEFT JOIN enterprise_membership AS em
+                  ON em.user_account_id = rs.account_id
                  AND em.enterprise_id IN (
                      c.initiator_enterprise_id,
                      c.recipient_enterprise_id
                  )
-                ORDER BY rs_inner.conversation_id, rs_inner.account_id,
-                         (em.membership_status = 'active') DESC,
-                         em.created_at, em.id
-            ) AS matched
-            WHERE rs.conversation_id = matched.conversation_id
-              AND rs.account_id = matched.account_id
+                 AND em.joined_at IS NOT NULL
+                 AND em.joined_at <= rs.last_read_at
+                 AND (em.ended_at IS NULL OR em.ended_at > rs.last_read_at)
+                GROUP BY rs.conversation_id, rs.account_id
+            ) AS candidates
+            WHERE candidate_count <> 1
             """
         )
-    )
-    missing_read_state = bind.execute(
-        sa.text(
-            """
-            SELECT count(*)
-            FROM platform_conversation_read_state
-            WHERE enterprise_id IS NULL OR membership_id IS NULL
-            """
-        )
-    ).scalar_one()
-    if missing_read_state:
+    ).mappings().one()
+    if ambiguous_read_state["no_candidate"] or ambiguous_read_state["multiple_candidates"]:
         raise RuntimeError(
             "Cannot enforce read-state identity: "
-            f"{missing_read_state} read marker(s) have no participant membership. "
-            "Run backend/scripts/audit_message_cooperation_identity.sql and reconcile."
+            f"{ambiguous_read_state['no_candidate']} read marker(s) have no membership "
+            f"episode valid at read time and {ambiguous_read_state['multiple_candidates']} "
+            "match both conversation parties or several episodes. The migration will not "
+            "pick one side silently. Run "
+            "backend/scripts/audit_message_cooperation_identity.sql and reconcile."
         )
     op.alter_column("platform_conversation_read_state", "enterprise_id", nullable=False)
     op.alter_column("platform_conversation_read_state", "membership_id", nullable=False)
@@ -341,30 +403,47 @@ def upgrade() -> None:
             """
             UPDATE enterprise_cooperation_relationship AS ecr
             SET accepted_by_membership_id = (
-                SELECT em.id
+                SELECT (array_agg(em.id))[1]
                 FROM enterprise_membership AS em
                 WHERE em.user_account_id = ecr.accepted_by_account_id
                   AND em.enterprise_id = ecr.recipient_enterprise_id
-                ORDER BY (em.membership_status = 'active') DESC, em.created_at, em.id
-                LIMIT 1
+                  AND em.joined_at IS NOT NULL
+                  AND em.joined_at <= ecr.accepted_at
+                  AND (em.ended_at IS NULL OR em.ended_at > ecr.accepted_at)
+                HAVING count(*) = 1
             )
             """
         )
     )
-    missing_acceptor = bind.execute(
+    ambiguous_acceptors = bind.execute(
         sa.text(
             """
-            SELECT count(*)
-            FROM enterprise_cooperation_relationship
-            WHERE accepted_by_membership_id IS NULL
+            SELECT
+                count(*) FILTER (WHERE candidate_count = 0) AS no_candidate,
+                count(*) FILTER (WHERE candidate_count > 1) AS multiple_candidates
+            FROM (
+                SELECT ecr.id,
+                       count(em.id) AS candidate_count
+                FROM enterprise_cooperation_relationship AS ecr
+                LEFT JOIN enterprise_membership AS em
+                  ON em.user_account_id = ecr.accepted_by_account_id
+                 AND em.enterprise_id = ecr.recipient_enterprise_id
+                 AND em.joined_at IS NOT NULL
+                 AND em.joined_at <= ecr.accepted_at
+                 AND (em.ended_at IS NULL OR em.ended_at > ecr.accepted_at)
+                GROUP BY ecr.id
+            ) AS candidates
+            WHERE candidate_count <> 1
             """
         )
-    ).scalar_one()
-    if missing_acceptor:
+    ).mappings().one()
+    if ambiguous_acceptors["no_candidate"] or ambiguous_acceptors["multiple_candidates"]:
         raise RuntimeError(
             "Cannot enforce cooperation acceptor identity: "
-            f"{missing_acceptor} cooperation row(s) have no recipient membership. "
-            "Run backend/scripts/audit_message_cooperation_identity.sql and reconcile."
+            f"{ambiguous_acceptors['no_candidate']} cooperation row(s) have no membership "
+            f"episode valid at acceptance and {ambiguous_acceptors['multiple_candidates']} "
+            "have more than one. The migration will not pick one silently. Run "
+            "backend/scripts/audit_message_cooperation_identity.sql and reconcile."
         )
     op.alter_column(
         "enterprise_cooperation_relationship",

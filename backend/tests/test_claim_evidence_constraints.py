@@ -1,6 +1,7 @@
 from uuid import uuid4
 
 import pytest
+from runtime_role_helper import as_runtime_role, ensure_runtime_role
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 
@@ -211,23 +212,26 @@ def test_claim_evidence_constraints_and_approval_identity() -> None:
                     },
                 )
 
-            with pytest.raises(ProgrammingError), connection.begin_nested():
-                connection.execute(
-                    text(
-                        """
-                        UPDATE factory_claim_revision
-                        SET payload = '{"rewritten": true}'::jsonb
-                        WHERE id = :revision_id
-                        """
-                    ),
-                    {"revision_id": revision_a},
-                )
+            ensure_runtime_role(connection, "factory_claim_revision")
 
-            with pytest.raises(ProgrammingError), connection.begin_nested():
-                connection.execute(
-                    text("DELETE FROM factory_claim_revision WHERE id = :revision_id"),
-                    {"revision_id": revision_a},
-                )
+            with as_runtime_role(connection):
+                with pytest.raises(ProgrammingError), connection.begin_nested():
+                    connection.execute(
+                        text(
+                            """
+                            UPDATE factory_claim_revision
+                            SET payload = '{"rewritten": true}'::jsonb
+                            WHERE id = :revision_id
+                            """
+                        ),
+                        {"revision_id": revision_a},
+                    )
+
+                with pytest.raises(ProgrammingError), connection.begin_nested():
+                    connection.execute(
+                        text("DELETE FROM factory_claim_revision WHERE id = :revision_id"),
+                        {"revision_id": revision_a},
+                    )
 
             review_event = _scalar(
                 connection,

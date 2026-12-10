@@ -370,9 +370,6 @@ def test_product_structure_and_commercial_terms_lifecycle(monkeypatch) -> None:
         if enterprise_id is not None:
             with engine.begin() as connection:
                 connection.execute(
-                    text("SELECT set_config('nomi.allow_owner_removal', 'on', true)")
-                )
-                connection.execute(
                     text("DELETE FROM enterprise_membership WHERE enterprise_id = :enterprise_id"),
                     {"enterprise_id": enterprise_id},
                 )

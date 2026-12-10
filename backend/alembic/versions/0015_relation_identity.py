@@ -50,32 +50,43 @@ def upgrade() -> None:
             """
             UPDATE product_factory_relation AS pfr
             SET enterprise_factory_relation_id = (
-                SELECT efr.id
+                SELECT (array_agg(efr.id))[1]
                 FROM enterprise_factory_relation AS efr
                 WHERE efr.enterprise_id = pfr.enterprise_id
                   AND efr.factory_profile_id = pfr.factory_profile_id
-                ORDER BY efr.created_at, efr.id
-                LIMIT 1
+                HAVING count(*) = 1
             )
             """
         )
     )
 
-    relation_orphans = bind.execute(
+    ambiguous_relations = bind.execute(
         sa.text(
             """
-            SELECT count(*)
-            FROM product_factory_relation
-            WHERE enterprise_id IS NULL
-               OR enterprise_factory_relation_id IS NULL
+            SELECT
+                count(*) FILTER (WHERE candidate_count = 0) AS no_candidate,
+                count(*) FILTER (WHERE candidate_count > 1) AS multiple_candidates
+            FROM (
+                SELECT pfr.id,
+                       count(efr.id) AS candidate_count
+                FROM product_factory_relation AS pfr
+                LEFT JOIN enterprise_factory_relation AS efr
+                  ON efr.enterprise_id = pfr.enterprise_id
+                 AND efr.factory_profile_id = pfr.factory_profile_id
+                GROUP BY pfr.id
+            ) AS candidates
+            WHERE candidate_count <> 1
             """
         )
-    ).scalar_one()
-    if relation_orphans:
+    ).mappings().one()
+    if ambiguous_relations["no_candidate"] or ambiguous_relations["multiple_candidates"]:
         raise RuntimeError(
             "Cannot enforce product_factory_relation identity: "
-            f"{relation_orphans} row(s) have no matching enterprise factory relation. "
-            "Run backend/scripts/audit_relation_identity.sql and reconcile before retrying."
+            f"{ambiguous_relations['no_candidate']} row(s) have no enterprise factory "
+            f"relation and {ambiguous_relations['multiple_candidates']} row(s) match "
+            "more than one. The migration will not pick one silently. Run "
+            "backend/scripts/audit_relation_identity.sql and provide an explicit "
+            "product_factory_relation -> enterprise_factory_relation mapping."
         )
 
     op.alter_column("product_factory_relation", "enterprise_id", nullable=False)
@@ -125,31 +136,45 @@ def upgrade() -> None:
             """
             UPDATE group_production AS gp
             SET product_factory_relation_id = (
-                SELECT pfr.id
+                SELECT (array_agg(pfr.id))[1]
                 FROM product_factory_relation AS pfr
                 WHERE pfr.product_id = gp.product_id
                   AND pfr.factory_profile_id = gp.factory_profile_id
                   AND pfr.enterprise_id = gp.enterprise_id
-                ORDER BY pfr.created_at, pfr.id
-                LIMIT 1
+                HAVING count(*) = 1
             )
             """
         )
     )
-    group_orphans = bind.execute(
+    ambiguous_group_productions = bind.execute(
         sa.text(
             """
-            SELECT count(*)
-            FROM group_production
-            WHERE product_factory_relation_id IS NULL
+            SELECT
+                count(*) FILTER (WHERE candidate_count = 0) AS no_candidate,
+                count(*) FILTER (WHERE candidate_count > 1) AS multiple_candidates
+            FROM (
+                SELECT gp.id,
+                       count(pfr.id) AS candidate_count
+                FROM group_production AS gp
+                LEFT JOIN product_factory_relation AS pfr
+                  ON pfr.product_id = gp.product_id
+                 AND pfr.factory_profile_id = gp.factory_profile_id
+                 AND pfr.enterprise_id = gp.enterprise_id
+                GROUP BY gp.id
+            ) AS candidates
+            WHERE candidate_count <> 1
             """
         )
-    ).scalar_one()
-    if group_orphans:
+    ).mappings().one()
+    if ambiguous_group_productions["no_candidate"] or ambiguous_group_productions[
+        "multiple_candidates"
+    ]:
         raise RuntimeError(
             "Cannot enforce group_production relation identity: "
-            f"{group_orphans} row(s) have no matching product factory relation. "
-            "Run backend/scripts/audit_relation_identity.sql and reconcile before retrying."
+            f"{ambiguous_group_productions['no_candidate']} row(s) have no product "
+            f"factory relation and {ambiguous_group_productions['multiple_candidates']} "
+            "row(s) match more than one. Run backend/scripts/audit_relation_identity.sql "
+            "and provide an explicit group_production -> product_factory_relation mapping."
         )
 
     op.alter_column("group_production", "product_factory_relation_id", nullable=False)

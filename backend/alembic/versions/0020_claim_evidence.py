@@ -114,34 +114,47 @@ def upgrade() -> None:
             """
             UPDATE enterprise_claim_request AS claim
             SET approved_enterprise_factory_relation_id = (
-                    SELECT relation.id
+                    SELECT (array_agg(relation.id))[1]
                     FROM enterprise_factory_relation AS relation
                     WHERE relation.enterprise_id = claim.enterprise_id
                       AND relation.factory_profile_id = claim.factory_profile_id
                       AND relation.relation_type = claim.requested_relation_type
-                    ORDER BY relation.created_at, relation.id
-                    LIMIT 1
+                    HAVING count(*) = 1
                 ),
                 approved_at = COALESCE(claim.approved_at, claim.decided_at)
             WHERE claim.status = 'approved'
             """
         )
     )
-    unbackfilled_approvals = bind.execute(
+    ambiguous_approvals = bind.execute(
         sa.text(
             """
-            SELECT count(*)
-            FROM enterprise_claim_request
-            WHERE status = 'approved'
-              AND approved_enterprise_factory_relation_id IS NULL
+            SELECT
+                count(*) FILTER (WHERE candidate_count = 0) AS no_candidate,
+                count(*) FILTER (WHERE candidate_count > 1) AS multiple_candidates
+            FROM (
+                SELECT claim.id,
+                       count(relation.id) AS candidate_count
+                FROM enterprise_claim_request AS claim
+                LEFT JOIN enterprise_factory_relation AS relation
+                  ON relation.enterprise_id = claim.enterprise_id
+                 AND relation.factory_profile_id = claim.factory_profile_id
+                 AND relation.relation_type = claim.requested_relation_type
+                WHERE claim.status = 'approved'
+                GROUP BY claim.id
+            ) AS candidates
+            WHERE candidate_count <> 1
             """
         )
-    ).scalar_one()
-    if unbackfilled_approvals:
+    ).mappings().one()
+    if ambiguous_approvals["no_candidate"] or ambiguous_approvals["multiple_candidates"]:
         raise RuntimeError(
             "Cannot backfill approved claim relation identity: "
-            f"{unbackfilled_approvals} approved claim(s) have no matching enterprise factory relation. "
-            "Run backend/scripts/audit_claim_evidence.sql and reconcile."
+            f"{ambiguous_approvals['no_candidate']} approved claim(s) have no matching "
+            f"relation and {ambiguous_approvals['multiple_candidates']} match more than "
+            "one historical relation episode. The migration will not pick one silently. "
+            "Run backend/scripts/audit_claim_evidence.sql and supply an explicit "
+            "claim -> enterprise_factory_relation mapping."
         )
     op.create_check_constraint(
         "ck_claim_approved_relation_identity",
@@ -220,11 +233,11 @@ def upgrade() -> None:
             AS $$
             BEGIN
                 IF TG_OP = 'UPDATE'
-                   AND current_setting('nomi.allow_claim_revision_mutation', true) = 'on' THEN
+                   AND (current_user = 'nomi_maintenance' OR current_setting('is_superuser') = 'on') THEN
                     RETURN NEW;
                 END IF;
                 IF TG_OP = 'DELETE'
-                   AND current_setting('nomi.allow_claim_revision_removal', true) = 'on' THEN
+                   AND (current_user = 'nomi_maintenance' OR current_setting('is_superuser') = 'on') THEN
                     RETURN OLD;
                 END IF;
                 RAISE EXCEPTION

@@ -24,6 +24,23 @@ depends_on = None
 def upgrade() -> None:
     bind = op.get_bind()
 
+    # Maintenance bypasses are role-gated, not session-settable GUCs. The
+    # runtime role is never granted membership; a maintenance job connects as
+    # (or SET ROLEs to) this role explicitly.
+    op.execute(
+        sa.text(
+            """
+            DO $$
+            BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'nomi_maintenance') THEN
+                    CREATE ROLE nomi_maintenance NOLOGIN;
+                END IF;
+            END;
+            $$
+            """
+        )
+    )
+
     duplicate_invitations = bind.execute(
         sa.text(
             """
@@ -187,7 +204,7 @@ def upgrade() -> None:
             AS $$
             BEGIN
                 IF TG_OP = 'DELETE'
-                   AND current_setting('nomi.allow_event_removal', true) = 'on' THEN
+                   AND (current_user = 'nomi_maintenance' OR current_setting('is_superuser') = 'on') THEN
                     RETURN OLD;
                 END IF;
                 RAISE EXCEPTION
@@ -241,7 +258,7 @@ def upgrade() -> None:
             AS $$
             BEGIN
                 IF TG_OP = 'DELETE'
-                   AND current_setting('nomi.allow_owner_removal', true) = 'on' THEN
+                   AND (current_user = 'nomi_maintenance' OR current_setting('is_superuser') = 'on') THEN
                     RETURN NULL;
                 END IF;
                 IF TG_OP IN ('UPDATE', 'DELETE')
@@ -264,6 +281,18 @@ def upgrade() -> None:
             AFTER INSERT OR UPDATE OR DELETE ON enterprise_membership
             DEFERRABLE INITIALLY DEFERRED
             FOR EACH ROW EXECUTE FUNCTION nomi_guard_enterprise_owner()
+            """
+        )
+    )
+    # Explicit maintenance path. The runtime role never receives this role, so
+    # a normal session cannot grant itself the bypass.
+    op.execute(
+        sa.text(
+            """
+            GRANT DELETE ON enterprise_membership_event TO nomi_maintenance;
+            GRANT DELETE ON enterprise_membership TO nomi_maintenance;
+            GRANT UPDATE, DELETE ON supplier_application_revision TO nomi_maintenance;
+            GRANT UPDATE, DELETE ON factory_claim_revision TO nomi_maintenance;
             """
         )
     )

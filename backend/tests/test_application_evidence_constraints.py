@@ -1,6 +1,7 @@
 from uuid import uuid4
 
 import pytest
+from runtime_role_helper import as_runtime_role, ensure_runtime_role
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 
@@ -193,23 +194,28 @@ def test_application_revision_and_admission_evidence_identity() -> None:
                     },
                 )
 
-            with pytest.raises(ProgrammingError), connection.begin_nested():
-                connection.execute(
-                    text(
-                        """
-                        UPDATE supplier_application_revision
-                        SET payload = '{"rewritten": true}'::jsonb
-                        WHERE id = :revision_id
-                        """
-                    ),
-                    {"revision_id": revision_a},
-                )
+            ensure_runtime_role(connection, "supplier_application_revision")
 
-            with pytest.raises(ProgrammingError), connection.begin_nested():
-                connection.execute(
-                    text("DELETE FROM supplier_application_revision WHERE id = :revision_id"),
-                    {"revision_id": revision_a},
-                )
+            with as_runtime_role(connection):
+                with pytest.raises(ProgrammingError), connection.begin_nested():
+                    connection.execute(
+                        text(
+                            """
+                            UPDATE supplier_application_revision
+                            SET payload = '{"rewritten": true}'::jsonb
+                            WHERE id = :revision_id
+                            """
+                        ),
+                        {"revision_id": revision_a},
+                    )
+
+                with pytest.raises(ProgrammingError), connection.begin_nested():
+                    connection.execute(
+                        text(
+                            "DELETE FROM supplier_application_revision WHERE id = :revision_id"
+                        ),
+                        {"revision_id": revision_a},
+                    )
 
             connection.execute(
                 text(

@@ -155,9 +155,6 @@ def test_enterprise_members_can_read_and_edit_supplier_applications(monkeypatch)
                     {"id": application_id},
                 )
                 connection.execute(
-                    text("SELECT set_config('nomi.allow_revision_removal', 'on', true)")
-                )
-                connection.execute(
                     text("DELETE FROM supplier_application_revision WHERE application_id = CAST(:id AS uuid)"),
                     {"id": application_id},
                 )
@@ -165,9 +162,6 @@ def test_enterprise_members_can_read_and_edit_supplier_applications(monkeypatch)
                     text("DELETE FROM supplier_application WHERE id = CAST(:id AS uuid)"),
                     {"id": application_id},
                 )
-            connection.execute(
-                text("SELECT set_config('nomi.allow_owner_removal', 'on', true)")
-            )
             connection.execute(
                 text("DELETE FROM enterprise_membership WHERE enterprise_id = :id"),
                 {"id": enterprise_id},

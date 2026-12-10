@@ -213,9 +213,6 @@ def test_reviewer_attachments_are_limited_to_exact_current_revision_snapshot(mon
                     {"id": application_id},
                 )
                 connection.execute(
-                    text("SELECT set_config('nomi.allow_revision_removal', 'on', true)")
-                )
-                connection.execute(
                     text(
                         "DELETE FROM supplier_application_revision "
                         "WHERE application_id=CAST(:id AS uuid)"

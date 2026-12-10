@@ -181,11 +181,11 @@ def upgrade() -> None:
             AS $$
             BEGIN
                 IF TG_OP = 'UPDATE'
-                   AND current_setting('nomi.allow_revision_mutation', true) = 'on' THEN
+                   AND (current_user = 'nomi_maintenance' OR current_setting('is_superuser') = 'on') THEN
                     RETURN NEW;
                 END IF;
                 IF TG_OP = 'DELETE'
-                   AND current_setting('nomi.allow_revision_removal', true) = 'on' THEN
+                   AND (current_user = 'nomi_maintenance' OR current_setting('is_superuser') = 'on') THEN
                     RETURN OLD;
                 END IF;
                 RAISE EXCEPTION

@@ -197,9 +197,6 @@ def test_platform_review_requires_separate_permissions_and_records_revision(monk
 
             with engine.begin() as connection:
                 connection.execute(
-                    text("SELECT set_config('nomi.allow_revision_mutation', 'on', true)")
-                )
-                connection.execute(
                     text(
                         """
                         UPDATE supplier_application_revision
@@ -221,9 +218,6 @@ def test_platform_review_requires_separate_permissions_and_records_revision(monk
             wrong_version_id = str(uuid4())
             with engine.begin() as connection:
                 connection.execute(
-                    text("SELECT set_config('nomi.allow_revision_mutation', 'on', true)")
-                )
-                connection.execute(
                     text(
                         """
                         UPDATE supplier_application_revision
@@ -244,9 +238,6 @@ def test_platform_review_requires_separate_permissions_and_records_revision(monk
             assert version_mismatch_list.json()["items"] == []
 
             with engine.begin() as connection:
-                connection.execute(
-                    text("SELECT set_config('nomi.allow_revision_mutation', 'on', true)")
-                )
                 connection.execute(
                     text(
                         """
@@ -277,9 +268,6 @@ def test_platform_review_requires_separate_permissions_and_records_revision(monk
 
             with engine.begin() as connection:
                 connection.execute(
-                    text("SELECT set_config('nomi.allow_revision_mutation', 'on', true)")
-                )
-                connection.execute(
                     text(
                         """
                         UPDATE supplier_application_revision
@@ -301,9 +289,6 @@ def test_platform_review_requires_separate_permissions_and_records_revision(monk
             assert pending_download.status_code == 404
 
             with engine.begin() as connection:
-                connection.execute(
-                    text("SELECT set_config('nomi.allow_revision_mutation', 'on', true)")
-                )
                 connection.execute(
                     text(
                         """
@@ -335,9 +320,6 @@ def test_platform_review_requires_separate_permissions_and_records_revision(monk
 
             with engine.begin() as connection:
                 connection.execute(
-                    text("SELECT set_config('nomi.allow_revision_mutation', 'on', true)")
-                )
-                connection.execute(
                     text(
                         """
                         UPDATE supplier_application_revision
@@ -365,9 +347,6 @@ def test_platform_review_requires_separate_permissions_and_records_revision(monk
             assert checksum_mismatch_download.status_code == 404
 
             with engine.begin() as connection:
-                connection.execute(
-                    text("SELECT set_config('nomi.allow_revision_mutation', 'on', true)")
-                )
                 connection.execute(
                     text(
                         """
@@ -572,9 +551,6 @@ def test_platform_review_requires_separate_permissions_and_records_revision(monk
                 connection.execute(
                     text("DELETE FROM user_platform_role WHERE user_account_id=CAST(:id AS uuid)"),
                     {"id": operator_id},
-                )
-                connection.execute(
-                    text("SELECT set_config('nomi.allow_revision_removal', 'on', true)")
                 )
                 connection.execute(
                     text("DELETE FROM supplier_application_revision WHERE application_id=CAST(:id AS uuid)"),

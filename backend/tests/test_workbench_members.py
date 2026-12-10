@@ -215,12 +215,6 @@ def test_enterprise_member_invitation_acceptance_and_owner_protection(monkeypatc
         if enterprise_id is not None:
             with engine.begin() as connection:
                 connection.execute(
-                    text("SELECT set_config('nomi.allow_owner_removal', 'on', true)")
-                )
-                connection.execute(
-                    text("SELECT set_config('nomi.allow_event_removal', 'on', true)")
-                )
-                connection.execute(
                     text(
                         "DELETE FROM enterprise_membership_event WHERE enterprise_id = :enterprise_id"
                     ),
