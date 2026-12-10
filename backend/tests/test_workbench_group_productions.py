@@ -35,7 +35,7 @@ def test_group_production_create_normalizes_required_text() -> None:
 
     assert parsed.title == "Joint production run"
     assert parsed.quantity_unit == "pieces"
-    assert parsed.minimum_quantity == Decimal("200")
+    assert parsed.minimum_quantity == Decimal(200)
 
 
 def test_group_production_create_rejects_invalid_quantity_range() -> None:
