@@ -115,6 +115,25 @@
 7. 创建订单与 participant 状态变化的顺序要定义清楚；不得产生已拒绝 participant 的订单。
 8. 每次状态迁移写入审计事件/业务事件，记录 actor、enterprise、from/to、reason、request_id。
 
+### 5.1 数据库强制归属完整性（migration `0022_group_order_integrity`）
+
+服务层校验不能替代数据库最终约束。`0022_group_order_integrity` 在保留现有单列外键与 `participant_id` 唯一约束的前提下，新增：
+
+- `group_production_participant` 候选键：
+  `UNIQUE (id, group_production_id, buyer_enterprise_id)`，约束名 `uq_group_production_participant_order_identity`。
+- `group_production_order` 复合外键：
+  `(participant_id, group_production_id, buyer_enterprise_id)`
+  → `group_production_participant(id, group_production_id, buyer_enterprise_id)`，
+  约束名 `fk_group_production_order_participant_identity`，`ON DELETE RESTRICT`。
+
+因此数据库保证：订单引用的 participant 必须属于同一拼单、同一买方企业。以下写入即使绕过 API 也会被数据库拒绝：
+
+- participant 属于拼单 B，订单写入拼单 A（即使两者 buyer 相同）；
+- participant 属于买方 A，订单写入买方 B（即使同一拼单）；
+- participant、group、buyer 任意一项错配。
+
+迁移在创建约束前执行历史数据预检：若存在 `group_production_order` 与 `group_production_participant` 的 group 或 buyer 不一致，迁移 fail closed，输出冲突的 `order_id`、`participant_id`、两侧 `group_production_id` 与两侧 `buyer_enterprise_id`，不会自动猜测修复。API 仍应返回清晰的 409/422 提示，但数据库约束是最终事实来源。
+
 ## 6. 租户与披露安全
 
 - 发起企业只能管理自己创建的拼单。
