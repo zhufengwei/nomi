@@ -5,7 +5,7 @@ import {
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useEffect, useState } from "react";
-import { apiErrorMessage, apiFetch } from "@/lib/api";
+import { apiErrorMessage, apiFetch, uploadToIntent } from "@/lib/api";
 import { useAuth } from "@/components/auth-provider";
 
 interface ProductRow {
@@ -21,6 +21,19 @@ interface ProductRow {
   updated_at: string;
 }
 interface FactoryOption { factory_id: string; profile_name: string; }
+interface ApplicationOption { id: string; enterprise_id?: string | null; status: string; application_kind: string; }
+interface UploadedAsset { file_asset_id: string; file_asset_version_id: string; }
+interface PendingImage {
+  enterpriseId: string;
+  productId: string;
+  fileAssetId: string;
+  fileAssetVersionId: string;
+  caption: string;
+  modelId?: string;
+  variantId?: string;
+  isPrimary: boolean;
+  sortOrder: number;
+}
 interface ProductImage {
   image_id: string;
   original_filename: string;
@@ -84,6 +97,18 @@ export default function ProductsPage() {
   const [editMaterial, setEditMaterial] = useState("");
   const [editBrand, setEditBrand] = useState("");
   const [editDescription, setEditDescription] = useState("");
+  const [imageModalOpen, setImageModalOpen] = useState(false);
+  const [imageContextEnterpriseId, setImageContextEnterpriseId] = useState<string | null>(null);
+  const [imageApplicationsState, setImageApplicationsState] = useState<{ enterpriseId: string | null; items: ApplicationOption[] }>({ enterpriseId: null, items: [] });
+  const imageApplications = imageApplicationsState.enterpriseId === selectedEnterpriseId ? imageApplicationsState.items : [];
+  const [imageApplicationId, setImageApplicationId] = useState<string>();
+  const [imageFile, setImageFile] = useState<File | null>(null);
+  const [imageCaption, setImageCaption] = useState("");
+  const [imageModelId, setImageModelId] = useState<string>();
+  const [imageVariantId, setImageVariantId] = useState<string>();
+  const [imagePrimary, setImagePrimary] = useState(false);
+  const [imageBusy, setImageBusy] = useState(false);
+  const [pendingImage, setPendingImage] = useState<PendingImage | null>(null);
   const [detailState, setDetailState] = useState<{
     enterpriseId: string | null;
     productId: string | null;
@@ -202,6 +227,148 @@ export default function ProductsPage() {
     setState({ enterpriseId, items: data.items || [], error: "" });
   }
 
+  async function openImageUpload() {
+    if (!selectedEnterpriseId || !detail) return;
+    const enterpriseId = selectedEnterpriseId;
+    setImageContextEnterpriseId(enterpriseId);
+    setImageApplicationsState({ enterpriseId, items: [] });
+    setImageApplicationId(undefined);
+    setImageFile(null);
+    setImageCaption("");
+    setImageModelId(undefined);
+    setImageVariantId(undefined);
+    setImagePrimary(false);
+    setImageModalOpen(true);
+    try {
+      const result = await apiFetch<{ items: ApplicationOption[] }>("supplier-applications");
+      setImageApplicationsState((current) => current.enterpriseId === enterpriseId
+        ? { enterpriseId, items: (result.items || []).filter((item) => item.enterprise_id === enterpriseId && ["draft", "supplement_required"].includes(item.status)) }
+        : current);
+    } catch (reason) {
+      message.error(apiErrorMessage(reason));
+    }
+  }
+
+  async function bindImageAsset(pending: PendingImage) {
+    await apiFetch(`workbench/products/${pending.productId}/images`, {
+      method: "POST",
+      body: JSON.stringify({
+        enterprise_id: pending.enterpriseId,
+        file_asset_id: pending.fileAssetId,
+        file_asset_version_id: pending.fileAssetVersionId,
+        model_id: pending.modelId || null,
+        variant_id: pending.variantId || null,
+        caption: pending.caption || null,
+        sort_order: pending.sortOrder,
+        is_primary: pending.isPrimary,
+      }),
+    });
+  }
+
+  async function submitImageUpload() {
+    if (!selectedEnterpriseId || imageContextEnterpriseId !== selectedEnterpriseId || !detail || !imageApplicationId || !imageFile) {
+      message.warning("请选择当前企业的申请和图片文件");
+      return;
+    }
+    if (!["image/jpeg", "image/png"].includes(imageFile.type)) {
+      message.error("产品图片仅支持 JPEG 或 PNG");
+      return;
+    }
+    if (imageFile.size > 20 * 1024 * 1024) {
+      message.error("图片不能超过 20 MB");
+      return;
+    }
+    setImageBusy(true);
+    try {
+      const intent = await apiFetch<{ upload_path: string; upload_token: string }>(
+        `workbench/products/${detail.product_id}/images/upload-intents`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            enterprise_id: selectedEnterpriseId,
+            application_id: imageApplicationId,
+            filename: imageFile.name,
+            mime_type: imageFile.type,
+            size_bytes: imageFile.size,
+          }),
+        },
+      );
+      const uploaded = await uploadToIntent(intent.upload_path, intent.upload_token, imageFile) as UploadedAsset;
+      const pending: PendingImage = {
+        enterpriseId: selectedEnterpriseId,
+        productId: detail.product_id,
+        fileAssetId: uploaded.file_asset_id,
+        fileAssetVersionId: uploaded.file_asset_version_id,
+        caption: imageCaption.trim(),
+        modelId: imageModelId,
+        variantId: imageVariantId,
+        isPrimary: imagePrimary,
+        sortOrder: detail.images.length,
+      };
+      try {
+        await bindImageAsset(pending);
+        setImageModalOpen(false);
+        setImageContextEnterpriseId(null);
+        await openProduct(detail.product_id);
+        message.success("产品图片已添加");
+      } catch {
+        setPendingImage(pending);
+        setImageModalOpen(false);
+        setImageContextEnterpriseId(null);
+        message.info("图片已上传，当前扫描状态可能尚未 clean；扫描通过后可在详情中重试绑定。");
+      }
+    } catch (reason) {
+      message.error(apiErrorMessage(reason));
+    } finally {
+      setImageBusy(false);
+    }
+  }
+
+  async function retryBindPendingImage() {
+    if (!pendingImage || pendingImage.enterpriseId !== selectedEnterpriseId) return;
+    setImageBusy(true);
+    try {
+      await bindImageAsset(pendingImage);
+      setPendingImage(null);
+      await openProduct(pendingImage.productId);
+      message.success("图片已绑定到产品");
+    } catch (reason) {
+      message.error(apiErrorMessage(reason));
+    } finally {
+      setImageBusy(false);
+    }
+  }
+
+  async function updateImage(imageId: string, patch: { is_primary?: boolean }) {
+    if (!selectedEnterpriseId || !detail) return;
+    setImageBusy(true);
+    try {
+      await apiFetch(`workbench/products/${detail.product_id}/images/${imageId}?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+      await openProduct(detail.product_id);
+    } catch (reason) {
+      message.error(apiErrorMessage(reason));
+    } finally {
+      setImageBusy(false);
+    }
+  }
+
+  async function removeImage(imageId: string) {
+    if (!selectedEnterpriseId || !detail) return;
+    setImageBusy(true);
+    try {
+      await apiFetch(`workbench/products/${detail.product_id}/images/${imageId}?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`, { method: "DELETE" });
+      await openProduct(detail.product_id);
+      message.success("产品图片已解除");
+    } catch (reason) {
+      message.error(apiErrorMessage(reason));
+    } finally {
+      setImageBusy(false);
+    }
+  }
+
   async function openProduct(productId: string) {
     if (!selectedEnterpriseId) return;
     setSelectedProductId(productId);
@@ -291,7 +458,14 @@ export default function ProductsPage() {
               {detail.factories.length ? <List size="small" dataSource={detail.factories} renderItem={(item) => <List.Item>{item.factory_name}<Tag>{item.production_relation_type}</Tag></List.Item>} /> : <Typography.Text type="secondary">尚未关联工厂</Typography.Text>}
             </section>
             <section>
-              <Typography.Title level={5}>产品图片</Typography.Title>
+              <Space style={{ width: "100%", justifyContent: "space-between" }}>
+                <Typography.Title level={5}>产品图片</Typography.Title>
+                {canWrite && <Button onClick={() => void openImageUpload()}>上传图片</Button>}
+              </Space>
+              {pendingImage && pendingImage.enterpriseId === selectedEnterpriseId && pendingImage.productId === detail.product_id && (
+                <Alert type="warning" showIcon message="有一张图片等待安全扫描"
+                  description={<Button type="link" loading={imageBusy} onClick={() => void retryBindPendingImage()}>扫描完成后重试绑定</Button>} />
+              )}
               <div className="product-image-grid">
                 {detail.images.map((item) => (
                   <div key={item.image_id} className="product-image-item">
@@ -303,7 +477,11 @@ export default function ProductsPage() {
                       alt={item.caption || item.original_filename}
                     />
                     <div className="table-subtext">{item.caption || item.original_filename}</div>
-                    {item.is_primary && <Tag color="blue">主图</Tag>}
+                    {item.is_primary ? <Tag color="blue">主图</Tag> : null}
+                    {canWrite && <Space size={4}>
+                      {!item.is_primary && <Button size="small" type="link" loading={imageBusy} onClick={() => void updateImage(item.image_id, { is_primary: true })}>设为主图</Button>}
+                      <Button size="small" type="link" danger loading={imageBusy} onClick={() => void removeImage(item.image_id)}>删除</Button>
+                    </Space>}
                   </div>
                 ))}
                 {!detail.images.length && <Typography.Text type="secondary">尚未上传产品图片</Typography.Text>}
@@ -335,6 +513,47 @@ export default function ProductsPage() {
           </Space>
         ) : null}
       </Drawer>
+      <Modal
+        title="上传产品图片"
+        open={imageModalOpen && imageContextEnterpriseId === selectedEnterpriseId}
+        onCancel={() => { setImageModalOpen(false); setImageContextEnterpriseId(null); }}
+        onOk={() => void submitImageUpload()}
+        confirmLoading={imageBusy}
+        okText="上传并绑定"
+      >
+        <div className="invite-field">
+          <Typography.Text strong>关联供应商申请</Typography.Text>
+          <Select style={{ width: "100%" }} value={imageApplicationId} onChange={setImageApplicationId}
+            options={imageApplications.map((item) => ({ value: item.id, label: `${item.application_kind} · ${item.status} · ${item.id.slice(0, 8)}` }))} />
+        </div>
+        <div className="invite-field">
+          <Typography.Text strong>选择图片（JPEG/PNG，最大 20 MB）</Typography.Text>
+          <input className="file-input" type="file" accept="image/jpeg,image/png" onChange={(event) => setImageFile(event.target.files?.[0] || null)} />
+          {imageFile && <Typography.Text type="secondary">{imageFile.name} · {(imageFile.size / 1024 / 1024).toFixed(2)} MB</Typography.Text>}
+        </div>
+        <div className="invite-field">
+          <Typography.Text strong>图片说明</Typography.Text>
+          <Input value={imageCaption} onChange={(event) => setImageCaption(event.target.value)} maxLength={300} />
+        </div>
+        <div className="form-grid-two">
+          <div className="invite-field">
+            <Typography.Text strong>关联型号</Typography.Text>
+            <Select allowClear style={{ width: "100%" }} value={imageModelId}
+              options={(detail?.models || []).map((item) => ({ value: item.model_id, label: [item.model_code, item.model_name].filter(Boolean).join(" · ") }))}
+              onChange={(value) => { setImageModelId(value); setImageVariantId(undefined); }} />
+          </div>
+          <div className="invite-field">
+            <Typography.Text strong>关联规格</Typography.Text>
+            <Select allowClear style={{ width: "100%" }} value={imageVariantId} disabled={!imageModelId}
+              options={(detail?.models.find((item) => item.model_id === imageModelId)?.variants || []).map((item) => ({ value: item.variant_id, label: [item.variant_code, item.variant_name].filter(Boolean).join(" · ") }))}
+              onChange={setImageVariantId} />
+          </div>
+        </div>
+        <div className="invite-field">
+          <label className="inline-checkbox"><input type="checkbox" checked={imagePrimary} onChange={(event) => setImagePrimary(event.target.checked)} /> 设为产品主图</label>
+        </div>
+        <Typography.Paragraph className="page-note">上传后必须通过安全扫描才可绑定和展示。图片由企业自主提交，不代表平台核验产品真实性。</Typography.Paragraph>
+      </Modal>
       <Modal title="新建产品档案" open={createOpen && createContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setCreateOpen(false); setCreateContextEnterpriseId(null); }} onOk={() => void createProduct()} confirmLoading={createLoading} okText="创建产品" width={620}>
         <div className="invite-field"><Typography.Text strong>产品名称</Typography.Text><Input value={createName} onChange={(event) => setCreateName(event.target.value)} maxLength={300} /></div>
         <div className="form-grid-two">
