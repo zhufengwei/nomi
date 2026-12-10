@@ -538,17 +538,20 @@ async def update_capacity(
     await _require_factory_access(session, payload.enterprise_id, factory_id)
     if payload.period_start and payload.period_end and payload.period_end < payload.period_start:
         raise HTTPException(status_code=422, detail="period_end cannot precede period_start")
+    product_factory_relation_id = None
     if payload.product_id is not None:
         product = await session.execute(
             text(
                 """
-                SELECT 1
+                SELECT pfr.id::text AS product_factory_relation_id
                 FROM product_factory_relation pfr
                 JOIN product p ON p.id = pfr.product_id
                 WHERE pfr.factory_profile_id = :factory_id
                   AND pfr.product_id = :product_id
                   AND pfr.relation_status = 'active'
                   AND p.enterprise_id = :enterprise_id
+                ORDER BY pfr.created_at, pfr.id
+                LIMIT 1
                 """
             ),
             {
@@ -557,7 +560,8 @@ async def update_capacity(
                 "enterprise_id": payload.enterprise_id,
             },
         )
-        if product.scalar_one_or_none() is None:
+        product_factory_relation_id = product.scalar_one_or_none()
+        if product_factory_relation_id is None:
             raise HTTPException(
                 status_code=422,
                 detail="Product must belong to this enterprise and be linked to this factory",
@@ -570,6 +574,7 @@ async def update_capacity(
                 """
                 UPDATE factory_capacity_record
                 SET product_id = :product_id,
+                    product_factory_relation_id = CAST(:product_factory_relation_id AS uuid),
                     capacity_type = :capacity_type,
                     quantity = :quantity,
                     quantity_unit = :quantity_unit,
@@ -588,6 +593,7 @@ async def update_capacity(
                 "capacity_record_id": capacity_record_id,
                 "factory_id": factory_id,
                 "product_id": payload.product_id,
+                "product_factory_relation_id": product_factory_relation_id,
                 "capacity_type": payload.capacity_type,
                 "quantity": payload.quantity,
                 "quantity_unit": payload.quantity_unit.strip(),
@@ -612,17 +618,20 @@ async def create_capacity(
 ) -> dict[str, Any]:
     await _require_writer(session, account["id"], payload.enterprise_id)
     await _require_factory_access(session, payload.enterprise_id, factory_id)
+    product_factory_relation_id = None
     if payload.product_id is not None:
         product = await session.execute(
             text(
                 """
-                SELECT 1
+                SELECT pfr.id::text AS product_factory_relation_id
                 FROM product_factory_relation pfr
                 JOIN product p ON p.id = pfr.product_id
                 WHERE pfr.factory_profile_id = :factory_id
                   AND pfr.product_id = :product_id
                   AND pfr.relation_status = 'active'
                   AND p.enterprise_id = :enterprise_id
+                ORDER BY pfr.created_at, pfr.id
+                LIMIT 1
                 """
             ),
             {
@@ -631,7 +640,8 @@ async def create_capacity(
                 "enterprise_id": payload.enterprise_id,
             },
         )
-        if product.scalar_one_or_none() is None:
+        product_factory_relation_id = product.scalar_one_or_none()
+        if product_factory_relation_id is None:
             raise HTTPException(
                 status_code=422,
                 detail="Product must belong to this enterprise and be linked to this factory",
@@ -643,11 +653,14 @@ async def create_capacity(
             text(
                 """
                 INSERT INTO factory_capacity_record
-                    (factory_profile_id, product_id, capacity_type, quantity,
-                     quantity_unit, period_type, period_start, period_end, statistic_date)
+                    (factory_profile_id, product_id, product_factory_relation_id,
+                     capacity_type, quantity, quantity_unit, period_type,
+                     period_start, period_end, statistic_date)
                 VALUES
-                    (:factory_id, :product_id, :capacity_type, :quantity,
-                     :quantity_unit, :period_type, :period_start, :period_end, :statistic_date)
+                    (:factory_id, :product_id,
+                     CAST(:product_factory_relation_id AS uuid),
+                     :capacity_type, :quantity, :quantity_unit, :period_type,
+                     :period_start, :period_end, :statistic_date)
                 RETURNING id::text AS capacity_record_id, product_id::text AS product_id,
                           capacity_type, quantity, quantity_unit, period_type,
                           period_start, period_end, statistic_date, created_at
@@ -656,6 +669,7 @@ async def create_capacity(
             {
                 "factory_id": factory_id,
                 "product_id": payload.product_id,
+                "product_factory_relation_id": product_factory_relation_id,
                 "capacity_type": payload.capacity_type,
                 "quantity": payload.quantity,
                 "quantity_unit": payload.quantity_unit,
