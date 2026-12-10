@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="NOMI 诺米核心供应商入库系统 — Connect capable manufacturers with global procurement needs.">
+  <title>NOMI｜诺米核心供应商入库系统</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <a class="brand" href="#/"><span class="brand-mark">N</span><span><b>NOMI</b><small>SUPPLIER NETWORK</small></span></a>
+      <nav class="main-nav" id="main-nav">
+        <a href="#how" data-scroll="how" data-i18n="navHow">合作流程</a><a href="#why" data-scroll="why" data-i18n="navWhy">加入诺米</a>
+      </nav>
+      <div class="top-actions">
+        <button class="language-switch" id="language-switch" type="button">中 / EN</button>
+        <a class="text-link" href="#/login" data-i18n="login">企业登录</a>
+        <a class="button button-dark button-small" href="#/register" data-i18n="join">企业入库</a>
+        <button class="icon-button mobile-menu" id="mobile-menu" aria-label="打开菜单">☰</button>
+      </div>
+    </header>
+    <div class="prototype-notice" role="status"><strong>原型预览 · Prototype Preview</strong><span>当前页面仅用于界面评审；示例企业、统计数字和搜索结果均为虚构演示数据。注册、登录、申请、审核尚未连接真实后端，不会创建真实供应商档案。</span></div>
+    <main id="view"></main>
+    <footer class="footer"><div class="footer-inner"><div class="brand brand-light"><span class="brand-mark">N</span><span><b>NOMI</b><small>SUPPLIER NETWORK</small></span></div><p data-i18n="footerLine">连接中国制造与全球采购需求。</p><span>© <span id="year"></span> NOMI. All rights reserved.</span></div></footer>
+  </div>
+  <script src="./api.js"></script>
+  <script src="./app.js"></script>
+</body></html>
