@@ -108,6 +108,7 @@ export default function ProductsPage() {
   const [imageApplicationsState, setImageApplicationsState] = useState<{ enterpriseId: string | null; items: ApplicationOption[] }>({ enterpriseId: null, items: [] });
   const imageApplications = imageApplicationsState.enterpriseId === selectedEnterpriseId ? imageApplicationsState.items : [];
   const [imageApplicationId, setImageApplicationId] = useState<string>();
+  const [imageApplicationsLoading, setImageApplicationsLoading] = useState(false);
   const [imageFile, setImageFile] = useState<File | null>(null);
   const [imageCaption, setImageCaption] = useState("");
   const [imageModelId, setImageModelId] = useState<string>();
@@ -476,6 +477,7 @@ export default function ProductsPage() {
     setImageVariantId(undefined);
     setImagePrimary(false);
     setImageModalOpen(true);
+    setImageApplicationsLoading(true);
     try {
       const result = await apiFetch<{ items: ApplicationOption[] }>("supplier-applications");
       setImageApplicationsState((current) => current.enterpriseId === enterpriseId
@@ -483,6 +485,8 @@ export default function ProductsPage() {
         : current);
     } catch (reason) {
       message.error(apiErrorMessage(reason));
+    } finally {
+      setImageApplicationsLoading(false);
     }
   }
 
@@ -872,9 +876,14 @@ export default function ProductsPage() {
         confirmLoading={imageBusy}
         okText="上传并绑定"
       >
+        {!imageApplicationsLoading && imageApplications.length === 0 && (
+          <Alert type="warning" showIcon message="当前企业没有可用的草稿或待补充申请"
+            description="产品图片上传目前复用入库申请附件的安全扫描通道；请先创建或恢复一份草稿/待补充申请。独立企业文件上传仍在后续开发计划中。" />
+        )}
         <div className="invite-field">
           <Typography.Text strong>关联供应商申请</Typography.Text>
-          <Select style={{ width: "100%" }} value={imageApplicationId} onChange={setImageApplicationId}
+          <Select loading={imageApplicationsLoading} disabled={imageApplicationsLoading || imageApplications.length === 0}
+            style={{ width: "100%" }} value={imageApplicationId} onChange={setImageApplicationId}
             options={imageApplications.map((item) => ({ value: item.id, label: `${item.application_kind} · ${item.status} · ${item.id.slice(0, 8)}` }))} />
         </div>
         <div className="invite-field">
