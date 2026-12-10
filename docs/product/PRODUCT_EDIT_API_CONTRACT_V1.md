@@ -68,7 +68,7 @@
 
 ## 6. 当前实现限制
 
-- 产品图片上传/绑定/排序/主图仍没有写 API。
-- 结构和商业条款是两个有版本保护的保存阶段，前端需按顺序调用。
-- 目前尚无浏览器端产品配置编辑器和 E2E。
-- 产品图片表与 file_asset/file_asset_version 的统一关系仍待单独设计。
+- structure 与 commercial-terms 是两个有版本保护的保存阶段，前端需按顺序调用。
+- 当前正式前端已支持产品列表/详情与图片受控读取；产品基础字段、型号/规格、MOQ/价格阶梯编辑器仍待实现。
+- 产品媒体 API 已实现，但上传依赖同企业 supplier_application；生产对象存储/scanner 与浏览器上传 E2E 尚未完成。
+- product_image 与 file_asset/version 通过 storage_key 和 file_asset_relation 关联，尚未引入直接 FK；历史图片数据迁移策略需单独评估。
