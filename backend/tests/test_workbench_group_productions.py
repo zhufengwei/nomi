@@ -46,6 +46,14 @@ def test_group_production_create_rejects_invalid_quantity_range() -> None:
         GroupProductionCreate.model_validate(payload)
 
 
+def test_group_production_variant_requires_model() -> None:
+    payload = valid_group_payload()
+    payload["variant_id"] = uuid4()
+
+    with pytest.raises(ValidationError):
+        GroupProductionCreate.model_validate(payload)
+
+
 def test_group_production_create_requires_timezone_aware_cutoff() -> None:
     payload = valid_group_payload()
     payload["cutoff_at"] = datetime(2027, 1, 1, 10, 0)
@@ -90,6 +98,7 @@ def test_group_production_routes_are_registered() -> None:
     assert "/api/v1/workbench/group-productions" in paths
     assert "/api/v1/workbench/group-productions/{group_id}/participants" in paths
     assert "/api/v1/workbench/group-productions/{group_id}/progress" in paths
+    assert "/api/v1/workbench/group-productions/{group_id}/orders" in paths
     assert "/api/v1/workbench/group-productions/{group_id}/confirm" in paths
     assert "/api/v1/workbench/group-productions/{group_id}/start-production" in paths
     assert "/api/v1/workbench/group-productions/{group_id}/complete" in paths
