@@ -57,6 +57,14 @@ class FileRelationCreate(BaseModel):
 
 
 
+class FileVisibilityUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enterprise_id: UUID
+    visibility: Literal["private", "restricted"]
+
+
+
 async def _membership_role(
     session: AsyncSession,
     account_id: str,
