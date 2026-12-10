@@ -900,7 +900,7 @@ async def create_group_order(
                 WHERE p.id = :participant_id
                   AND p.group_production_id = :group_id
                   AND gp.enterprise_id = :enterprise_id
-                FOR UPDATE OF p
+                FOR UPDATE OF gp, p
                 """
             ),
             {
