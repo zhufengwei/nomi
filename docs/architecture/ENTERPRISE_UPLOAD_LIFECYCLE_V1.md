@@ -846,6 +846,9 @@ The bootstrap schema already has `UNIQUE (file_asset_id, version_no)` on `file_a
 | REV6-2 P2: owner repair allowed unrelated enterprises | DDL C.5c2, E.9b; §11.16, §11.21 | **DESIGN CLOSED** (relation gate + two-person exception) |
 | REV6-2 P2-1: grant script/default ACL flow-back | DDL F.3b, F.5; §11.21 | **DESIGN CLOSED** (defaults tightened; deployment re-check; script update is implementation follow-up) |
 | REV6-2 P2-3: authorization row not bound to membership | DDL E.9a; §11.16, §11.21 | **DESIGN CLOSED** (`pg_has_role ... 'SET'`) |
+| REV6-3: F.4 spot-checks not a full matrix | DDL F.4b; §11.23 | **DESIGN CLOSED** (tables×roles×privileges, columns, functions, PUBLIC) |
+| REV6-3: membership/window lifecycle not atomic | §11.12, §11.22 | **DESIGN CLOSED** (same-transaction + fail-closed fallback) |
+| REV6-3: approver strings not tied to trusted identity | DDL C.5c2, E.9b; §11.22 | **DESIGN CLOSED with external boundary** (subjects/source/reference; human auth is the approval system's proof) |
 | P1-C active job uniqueness / idempotency / callback | DDL C.5, E.5; §11.3 | **DESIGN CLOSED**; NOT RUN |
 | P1-D duplicate/deprecated DDL | DDL rewrite; §11.4 | **CLOSED** (static) |
 | P2-E policy key | DDL C.4; §11.5 | **DESIGN CLOSED**; NOT RUN |
@@ -977,6 +980,27 @@ PART A assertions (all fail-closed, before any DDL): all five roles exist; runti
 5. verify in `pg_auth_members` that the membership is gone and that an expired/revoked window makes the repair functions raise 42501.
 
 The window row is the database record the repair functions check; membership without an active window fails, and a window without membership fails at `SET ROLE` or at E.9a's `pg_has_role` check. Neither the API nor the scanner can create either row.
+
+**Atomicity (REV6-3).** In PostgreSQL, role membership changes and table writes are transactional, so the administrator MUST perform the grant and the window insert in one transaction, and the revocation and window close in one transaction:
+
+```sql
+BEGIN;
+GRANT nomi_maintenance TO nomi_operator;
+INSERT INTO maintenance_authorization
+    (operator_role, ticket_ref, reason, window_start, window_end, granted_by_role)
+VALUES ('nomi_operator', :ticket, :reason, now(), now() + interval '2 hours', session_user);
+COMMIT;
+
+BEGIN;
+UPDATE maintenance_authorization SET revoked_at = now()
+WHERE operator_role = 'nomi_operator' AND ticket_ref = :ticket AND revoked_at IS NULL;
+REVOKE nomi_maintenance FROM nomi_operator;
+COMMIT;
+```
+
+If the deployment identity cannot do both in one transaction (e.g., a managed platform separates role administration from SQL), the only permitted fallback is fail-closed ordering: grant membership first, then insert the window; if the insert fails, immediately revoke membership. On revocation, close the window first, then revoke membership; if the revoke fails, leave the window closed and repeat the revoke. E.9a checks both membership and window, so any intermediate state denies repair; a membership without a window cannot be used.
+
+The same transaction rule applies to `maintenance_exception_approval`: the administrator inserts it only from an authenticated approval system, in the same transaction as the corresponding authorization window, and the repair consumes it in the repair transaction. The DB stores the approval binding; it does not authenticate the two humans (see §11.22).
 
 **Residual:** role bootstrap is an external prerequisite. The current repository script creates only three of the five roles; the implementation PR must extend it or add a reviewed bootstrap script, then prove fresh install → PART A passes on PG16. This design provides the required effect, assertions and credential-handling rules only; it does not ship a production credential process. The migration role name remains a template constant (`NOMI_MIGRATION_USER`).
 
@@ -1165,6 +1189,9 @@ The scanner service must persist `(job_id → nonce)` in its own durable store *
 | 32 | owner repair with a real relation and an exception id supplied | raises (`exception approval is not applicable`) |
 | 33 | administrator revokes `nomi_maintenance` membership but leaves the authorization row unrevoked; operator retries in an existing session | 42501 from `pg_has_role(session_user,'nomi_maintenance','SET')` |
 | 34 | re-run the legacy `grant_runtime_role.sql` / restore default DML after migration, then run F.5 | F.5 raises; deployment blocked |
+| 35 | exception approval with two identical subjects / requester equals an approver / requested_by_role is another operator | CHECK or repair 42501; no change |
+| 36 | F.4b with a deliberately added REFERENCES/TRIGGER/column UPDATE or function EXECUTE for any app role | migration aborts naming the role/table/privilege tuple |
+| 37 | grant membership then window insert fails (simulated), and window close then revoke fails | fallback leaves no usable state; E.9a denies repair in both partial states |
 
 **Status:** all rows NOT RUN. No database was connected; no DDL, Alembic revision or scanner service exists.
 
@@ -1199,3 +1226,28 @@ The scanner service must persist `(job_id → nonce)` in its own durable store *
 **P3 记录（本轮不实现）：** callback timestamp 新鲜度、拒绝路径的 denied 审计（同事务 RAISE 无法保留，需连接日志或独立审计通道）、scanner 实例级 `claimed_by` 标识。均在文档中保留为后续改进，不宣称已实现。
 
 **Status:** 设计层修复；PR #8 仍 Open / Draft / BLOCKED。所有 PG16/HTTP/E2E 测试 NOT RUN。
+
+### 11.22 Exception approver identity boundary
+
+`maintenance_exception_approval` now records three distinct subjects (`requested_by_subject`, `approved_by_subject`, `second_approver_subject`), their database role names, `approval_source` and `approval_reference`, in addition to asset/from/to/ticket/expiry/single-use. The repair function additionally requires `requested_by_role = session_user` and rejects an approval where either approver role equals the operator.
+
+**What the database proves:** two distinct approver identities were recorded, neither is the executing database login, the request names the executing operator, the binding matches asset/old/new enterprise/ticket, it is unexpired and unconsumed, and it is consumed in the same transaction as the repair + audit.
+
+**What the database does NOT prove:** that the two subject strings correspond to two real, independent humans. The table is written only by the administrator/DBA identity from an authenticated approval system (ticket/change-management), not by the API, scanner, operator or a repair function. Human authentication, separation-of-duties and anti-collusion are properties of that approval system and its audit. If DB-level proof is required, the approval system must supply a signed approval artifact whose key the administrator verifies out of band; that integration is out of scope and is not claimed.
+
+**Who can do what:**
+
+| Action | Allowed identity | Not allowed |
+|---|---|---|
+| Insert authorization window / exception approval | DB/role administrator from the authenticated approval system | migration, API runtime, scanner, operator, repair functions |
+| Approve (named as approver) | authenticated human recorded as subject; must differ from requester and from the second approver | the executing operator; the same subject twice |
+| Consume | the repair function, exactly once, in the repair transaction | any application role, manual SQL |
+| Revoke | administrator closes `revoked_at` / `consumed_at`; membership revoke in the same transaction | API/scanner/operator |
+
+Tests #29–#32 and #35 cover the binding, self-approval, reuse, mismatch and subject-distinctness cases. All are NOT RUN.
+
+### 11.23 Machine-checked ACL matrix
+
+F.4b turns the §11.17 matrix into an executable check: for every protected table × `{runtime, scanner, maintenance, operator}` × `{SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER}`, and for every column-level UPDATE grant, the observed privilege must equal the allowlist. It also checks EXECUTE on every `nomi_*` function per role and asserts PUBLIC has none. This closes the "partial spot-check" gap: a future grant that is not in the allowlist aborts the migration with the exact role/table/privilege tuple, rather than being missed by a hand-written list.
+
+**Status:** design check only; PG16 execution is NOT RUN.

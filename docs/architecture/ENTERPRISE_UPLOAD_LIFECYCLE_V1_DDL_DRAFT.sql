@@ -84,6 +84,17 @@
 --   R6-5 E.9a also requires pg_has_role(session_user,'nomi_maintenance','SET'),
 --        binding the authorization row to the live membership.
 --
+-- Revision 4 repair 5 (REV6-3, 2026-12-11):
+--   R6-6 F.4b replaces spot-checks with a machine matrix over every protected
+--        table × application role × table privilege, every column UPDATE, and
+--        every nomi_* function EXECUTE, plus PUBLIC.
+--   R6-7 maintenance_exception_approval records requested/approved/second
+--        subjects, approval source and reference; the repair binds the request
+--        to session_user and the audit carries both subjects. Human identity
+--        remains the external approval system's proof, not the DB's.
+--   R6-8 §11.12 defines same-transaction grant+window and close+revoke, with a
+--        fail-closed fallback if role administration cannot share a transaction.
+--
 -- Every test implied by this file is NOT RUN. No database was connected.
 
 -- ===========================================================================
@@ -847,8 +858,13 @@ CREATE TABLE maintenance_exception_approval (
     ticket_ref VARCHAR(120) NOT NULL,
     reason TEXT NOT NULL,
     requested_by_role TEXT NOT NULL,
+    requested_by_subject TEXT NOT NULL,
     approved_by_role TEXT NOT NULL,
+    approved_by_subject TEXT NOT NULL,
     second_approver_role TEXT NOT NULL,
+    second_approver_subject TEXT NOT NULL,
+    approval_source VARCHAR(120) NOT NULL,
+    approval_reference VARCHAR(240) NOT NULL,
     approved_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at TIMESTAMPTZ NOT NULL,
     consumed_at TIMESTAMPTZ,
@@ -860,13 +876,17 @@ CREATE TABLE maintenance_exception_approval (
     ),
     CONSTRAINT ck_exception_two_approvers CHECK (
         approved_by_role <> second_approver_role
+        AND approved_by_subject <> second_approver_subject
+        AND requested_by_subject <> approved_by_subject
+        AND requested_by_subject <> second_approver_subject
     ),
     CONSTRAINT ck_exception_window CHECK (expires_at > approved_at),
     CONSTRAINT ck_exception_fields CHECK (
         btrim(ticket_ref) <> '' AND btrim(reason) <> ''
-        AND btrim(requested_by_role) <> ''
-        AND btrim(approved_by_role) <> ''
-        AND btrim(second_approver_role) <> ''
+        AND btrim(requested_by_role) <> '' AND btrim(requested_by_subject) <> ''
+        AND btrim(approved_by_role) <> '' AND btrim(approved_by_subject) <> ''
+        AND btrim(second_approver_role) <> '' AND btrim(second_approver_subject) <> ''
+        AND btrim(approval_source) <> '' AND btrim(approval_reference) <> ''
     )
 );
 
@@ -2363,6 +2383,10 @@ DECLARE
     v_relation_evidence text;
     v_approved_by text;
     v_second_approver text;
+    v_approved_subject text;
+    v_second_subject text;
+    v_approval_source text;
+    v_approval_reference text;
     v_audit uuid;
 BEGIN
     v_authorization := nomi_require_maintenance_authorization(p_ticket_ref, p_reason);
@@ -2460,6 +2484,11 @@ BEGIN
             RAISE EXCEPTION
                 'exception approval is missing, expired, already used, or does not match this transfer';
         END IF;
+        IF v_exception.requested_by_role <> session_user THEN
+            RAISE EXCEPTION
+                'exception approval was not requested by the current operator %',
+                session_user;
+        END IF;
         IF v_exception.approved_by_role = session_user
            OR v_exception.second_approver_role = session_user
         THEN
@@ -2472,6 +2501,10 @@ BEGIN
 
         v_approved_by := v_exception.approved_by_role;
         v_second_approver := v_exception.second_approver_role;
+        v_approved_subject := v_exception.approved_by_subject;
+        v_second_subject := v_exception.second_approver_subject;
+        v_approval_source := v_exception.approval_source;
+        v_approval_reference := v_exception.approval_reference;
         v_relation_evidence := 'exception_approval';
     END IF;
 
@@ -2494,6 +2527,10 @@ BEGIN
             'exception_approval_id', p_exception_approval_id,
             'approved_by_role', v_approved_by,
             'second_approver_role', v_second_approver,
+            'approved_by_subject', v_approved_subject,
+            'second_approver_subject', v_second_subject,
+            'approval_source', v_approval_source,
+            'approval_reference', v_approval_reference,
             'reason', p_reason));
 
     RETURN v_audit;
@@ -3098,6 +3135,136 @@ BEGIN
           )
     ) THEN
         RAISE EXCEPTION 'a SECURITY DEFINER function lacks a fixed search_path';
+    END IF;
+END;
+$$;
+
+-- F.4b exhaustive protected-object matrix. Every protected table is checked
+-- for every role against SELECT/INSERT/UPDATE/DELETE/TRUNCATE/REFERENCES/
+-- TRIGGER, plus every column UPDATE grant; every nomi_* function is checked for
+-- EXECUTE per role, and PUBLIC EXECUTE is checked directly. This is the machine
+-- form of §11.17, so a future grant cannot pass on a partial spot-check.
+DO $$
+DECLARE
+    protected_table text;
+    role_name text;
+    privilege_name text;
+    column_name text;
+    fn record;
+    expected boolean;
+    roles text[] := ARRAY['nomi_runtime', 'nomi_scanner', 'nomi_maintenance', 'nomi_operator'];
+    tables text[] := ARRAY[
+        'file_asset',
+        'file_asset_version',
+        'file_asset_version_scan_state',
+        'supplier_attachment_scan_job',
+        'platform_audit_event',
+        'enterprise_upload_session',
+        'scan_job_dispatch_proof',
+        'maintenance_authorization',
+        'maintenance_exception_approval'
+    ];
+    privileges text[] := ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'];
+BEGIN
+    FOREACH protected_table IN ARRAY tables LOOP
+        CONTINUE WHEN to_regclass('public.' || protected_table) IS NULL;
+        FOREACH role_name IN ARRAY roles LOOP
+            FOREACH privilege_name IN ARRAY privileges LOOP
+                expected :=
+                    (role_name = 'nomi_runtime'
+                     AND privilege_name = 'SELECT'
+                     AND protected_table IN (
+                         'file_asset', 'file_asset_version',
+                         'file_asset_version_scan_state',
+                         'supplier_attachment_scan_job',
+                         'platform_audit_event',
+                         'enterprise_upload_session'))
+                    OR (role_name = 'nomi_runtime'
+                        AND privilege_name = 'INSERT'
+                        AND protected_table IN (
+                            'platform_audit_event', 'enterprise_upload_session'))
+                    OR (role_name = 'nomi_maintenance'
+                        AND privilege_name = 'SELECT'
+                        AND protected_table IN (
+                            'file_asset', 'file_asset_version',
+                            'file_asset_version_scan_state'));
+
+                IF has_table_privilege(
+                       role_name, 'public.' || protected_table, privilege_name
+                   ) <> expected
+                THEN
+                    RAISE EXCEPTION
+                        'ACL matrix mismatch: role=% table=% privilege=% expected=%',
+                        role_name, protected_table, privilege_name, expected;
+                END IF;
+            END LOOP;
+
+            FOR column_name IN
+                SELECT c.column_name
+                FROM information_schema.columns c
+                WHERE c.table_schema = 'public'
+                  AND c.table_name = protected_table
+            LOOP
+                expected :=
+                    (role_name = 'nomi_runtime'
+                     AND protected_table = 'file_asset'
+                     AND column_name = 'visibility')
+                    OR (role_name = 'nomi_runtime'
+                        AND protected_table = 'enterprise_upload_session'
+                        AND column_name = 'revoked_at');
+                IF has_column_privilege(
+                       role_name, 'public.' || protected_table,
+                       column_name, 'UPDATE'
+                   ) <> expected
+                THEN
+                    RAISE EXCEPTION
+                        'ACL column mismatch: role=% table=%.% expected=%',
+                        role_name, protected_table, column_name, expected;
+                END IF;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+
+    -- Function EXECUTE matrix. Trigger and helper functions are executable by
+    -- no application role; only the listed controlled functions are granted.
+    FOR fn IN
+        SELECT p.oid, p.proname
+        FROM pg_proc p
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public'
+          AND p.proname LIKE 'nomi\_%'
+    LOOP
+        FOREACH role_name IN ARRAY roles LOOP
+            expected :=
+                (fn.proname IN ('nomi_complete_upload_session', 'nomi_enqueue_scan_job')
+                 AND role_name = 'nomi_runtime')
+                OR (fn.proname IN ('nomi_claim_scan_jobs', 'nomi_apply_scan_verdict',
+                                   'nomi_fail_scan_dispatch')
+                    AND role_name = 'nomi_scanner')
+                OR (fn.proname IN ('nomi_repair_file_asset_owner',
+                                   'nomi_delete_file_asset_version',
+                                   'nomi_repair_scan_state')
+                    AND role_name = 'nomi_maintenance');
+            IF has_function_privilege(role_name, fn.oid, 'EXECUTE') <> expected THEN
+                RAISE EXCEPTION
+                    'ACL function mismatch: role=% function=%(%) expected=%',
+                    role_name, fn.proname, fn.oid, expected;
+            END IF;
+        END LOOP;
+    END LOOP;
+
+    IF EXISTS (
+        SELECT 1
+        FROM pg_proc p
+        CROSS JOIN LATERAL aclexplode(
+            COALESCE(p.proacl, acldefault('f', p.proowner))) a
+        JOIN pg_namespace n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public'
+          AND p.proname LIKE 'nomi\_%'
+          AND a.grantee = 0
+          AND a.privilege_type = 'EXECUTE'
+    ) THEN
+        RAISE EXCEPTION 'PUBLIC can execute a nomi_* function';
     END IF;
 END;
 $$;
