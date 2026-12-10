@@ -2,7 +2,7 @@
 
 - 代码：`backend/app/api/workbench_product_configuration.py`
 - 数据表：product、product_factory_relation、product_model、product_variant、product_variant_specification、product_moq、product_price_tier
-- 状态：初版已实现；PostgreSQL 16 集成测试与 CI 验收中
+- 状态：初版已实现；以最新 Backend CI/Schema CI 结果为准，浏览器编辑器尚未完成
 - 设计目标：创建后的产品型号、规格、MOQ、价格阶梯可完整维护；保持稳定 ID、租户隔离和并发保护。
 
 ## 1. 当前代码事实
@@ -50,7 +50,7 @@
 2. 再保存工厂、型号、variant、规格；成功后使用响应返回的 model_id/variant_id 更新本地状态。
 3. 最后保存 MOQ 与价格阶梯，并引用稳定 ID。
 4. 任一请求返回 409，提示刷新和重新合并；不得自动用旧数据重试覆盖。
-5. 图片编辑控件仍保持禁用，直到独立产品媒体 API 完成。
+5. 图片媒体 API 已独立实现；当前前端只支持产品详情中的受控图片读取，上传/排序/主图编辑器仍待完成。
 6. 未披露价格与无权限价格应分别呈现，不得把私有价格渲染到公共搜索结果。
 
 ## 5. 测试要求
