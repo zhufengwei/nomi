@@ -77,7 +77,15 @@ jobs:
           CORS_ORIGINS: '["http://localhost:3000"]'
         run: |
           set -euo pipefail
+          set +e
           docker compose --env-file .env.example up --build -d
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ]; then
+            docker compose --env-file .env.example ps
+            docker compose --env-file .env.example logs postgres db-roles migrate api
+            exit "$status"
+          fi
           for attempt in $(seq 1 60); do
             if curl --fail --silent http://localhost:8000/api/v1/health >/dev/null; then
               exit 0
@@ -85,7 +93,7 @@ jobs:
             sleep 2
           done
           docker compose --env-file .env.example ps
-          docker compose --env-file .env.example logs migrate db-roles api
+          docker compose --env-file .env.example logs postgres db-roles migrate api
           exit 1
       - name: Verify API and database health
         run: |

@@ -1,10 +1,14 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # PostgreSQL init: separate bootstrap, migration and runtime roles.
 #
 # The official postgres image creates POSTGRES_USER as the database
 # superuser. That credential is used only for initialization. The API must
 # connect as NOMI_RUNTIME_USER, and Alembic runs as NOMI_MIGRATION_USER.
-set -euo pipefail
+#
+# Runs under /bin/sh in postgres:16-alpine; keep this file POSIX sh only.
+# Existing roles keep their password and grants: rerunning is idempotent and
+# does not rotate credentials.
+set -eu
 
 : "${POSTGRES_DB:?POSTGRES_DB is required}"
 : "${POSTGRES_USER:?POSTGRES_USER is required}"
@@ -19,7 +23,7 @@ MIGRATION_USER="${NOMI_MIGRATION_USER:-nomi_migration}"
 export PGPASSWORD="${PGPASSWORD:-${POSTGRES_PASSWORD:-}}"
 
 for name in "$RUNTIME_USER" "$MIGRATION_USER"; do
-    if ! [[ "$name" =~ ^[a-z_][a-z0-9_]*$ ]]; then
+    if ! printf '%s' "$name" | grep -Eq '^[a-z_][a-z0-9_]*$'; then
         echo "invalid role name: $name" >&2
         exit 1
     fi
