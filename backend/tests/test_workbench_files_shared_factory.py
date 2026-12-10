@@ -40,6 +40,7 @@ def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
     owner_enterprise_id = None
     partner_enterprise_id = None
     factory_id = None
+    factory_b_id = uuid4()
     application_id = None
     asset_id = uuid4()
     version_id = uuid4()
@@ -123,6 +124,28 @@ def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
                         "owner_enterprise": owner_enterprise_id,
                         "partner_enterprise": partner_enterprise_id,
                         "factory_id": factory_id,
+                    },
+                )
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO factory_profile (id, profile_name)
+                        VALUES (:factory_b_id, 'Uncooperative Second Factory')
+                        """
+                    ),
+                    {"factory_b_id": factory_b_id},
+                )
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_factory_relation
+                            (enterprise_id, factory_profile_id, relation_type)
+                        VALUES (:partner_enterprise, :factory_b_id, 'partner')
+                        """
+                    ),
+                    {
+                        "partner_enterprise": partner_enterprise_id,
+                        "factory_b_id": factory_b_id,
                     },
                 )
                 application_id = connection.execute(
@@ -220,6 +243,16 @@ def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
                 connection.execute(
                     text(
                         """
+                        INSERT INTO file_asset_relation
+                            (file_asset_id, relation_type, factory_profile_id)
+                        VALUES (:asset_id, 'factory_document', :factory_b_id)
+                        """
+                    ),
+                    {"asset_id": asset_id, "factory_b_id": factory_b_id},
+                )
+                connection.execute(
+                    text(
+                        """
                         INSERT INTO platform_conversation
                             (id, conversation_type, subject, initiator_account_id,
                              initiator_enterprise_id, recipient_enterprise_id, status)
@@ -283,6 +316,22 @@ def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
                 item["relation_id"] == str(relation_id)
                 for item in partner_detail.json()["relations"]
             )
+            # The second factory has no owner-side relation, so it must not be
+            # projected even though the partner has an active relation to it.
+            assert all(
+                item["factory_profile_id"] != str(factory_b_id)
+                for item in partner_detail.json()["relations"]
+            )
+
+            owner_detail = client.get(
+                f"/api/v1/workbench/files/{asset_id}",
+                params={"enterprise_id": str(owner_enterprise_id)},
+                headers=owner_headers,
+            )
+            assert owner_detail.status_code == 200, owner_detail.text
+            assert {
+                item["factory_profile_id"] for item in owner_detail.json()["relations"]
+            } == {str(factory_id), str(factory_b_id)}
 
             partner_content = client.get(
                 f"/api/v1/workbench/files/{asset_id}/content",
@@ -518,8 +567,8 @@ def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
                     {"ids": [str(owner_enterprise_id), str(partner_enterprise_id)]},
                 )
                 connection.execute(
-                    text("DELETE FROM factory_profile WHERE id = :id"),
-                    {"id": factory_id},
+                    text("DELETE FROM factory_profile WHERE id = ANY(CAST(:ids AS uuid[]))"),
+                    {"ids": [str(factory_id), str(factory_b_id)]},
                 )
                 connection.execute(
                     text(
