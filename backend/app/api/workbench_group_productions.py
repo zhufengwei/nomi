@@ -892,7 +892,9 @@ async def create_group_order(
                 """
                 SELECT p.id, p.buyer_enterprise_id, p.requested_quantity,
                        p.quantity_unit, p.status, gp.title, gp.product_name_snapshot,
-                       gp.model_code_snapshot, gp.variant_name_snapshot, gp.expected_delivery_date
+                       gp.model_code_snapshot, gp.variant_name_snapshot, gp.expected_delivery_date,
+                       gp.target_quantity, gp.minimum_quantity, gp.visibility_scope,
+                       gp.status AS group_status
                 FROM group_production_participant p
                 JOIN group_production gp ON gp.id = p.group_production_id
                 WHERE p.id = :participant_id
