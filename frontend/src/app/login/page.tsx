@@ -2,20 +2,13 @@
 
 import { Alert, Button, Typography } from "antd";
 import { LockOutlined } from "@ant-design/icons";
-import { useEffect, useState } from "react";
+import { Suspense, useState } from "react";
+import { useSearchParams } from "next/navigation";
 
-export default function LoginPage() {
+function LoginContent() {
+  const params = useSearchParams();
   const [starting, setStarting] = useState(false);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    setError(new URLSearchParams(window.location.search).get("error") || "");
-  }, []);
-
-  function startLogin() {
-    setStarting(true);
-    window.location.assign("/api/auth/login");
-  }
+  const error = params.get("error") || "";
 
   return (
     <main className="auth-screen">
@@ -34,7 +27,15 @@ export default function LoginPage() {
             description="认证流程未能完成，请重新尝试；如持续失败，请联系平台管理员。"
             style={{ margin: "20px 0" }} />
         )}
-        <Button type="primary" size="large" block icon={<LockOutlined />} loading={starting} onClick={startLogin}>
+        <Button
+          type="primary"
+          size="large"
+          block
+          href="/api/auth/login"
+          icon={<LockOutlined />}
+          loading={starting}
+          onClick={() => setStarting(true)}
+        >
           使用企业账号登录
         </Button>
         <p className="page-note" style={{ marginTop: 22 }}>
@@ -43,4 +44,8 @@ export default function LoginPage() {
       </section>
     </main>
   );
+}
+
+export default function LoginPage() {
+  return <Suspense fallback={<main className="auth-screen"><div className="auth-panel">正在加载登录页面…</div></main>}><LoginContent /></Suspense>;
 }
