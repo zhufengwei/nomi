@@ -420,6 +420,26 @@ def test_shared_factory_can_read_but_not_mutate_owner_file(monkeypatch) -> None:
                 headers=partner_headers,
             )
             assert partner_restricted_content.status_code == 404
+            partner_restricted_list = client.get(
+                "/api/v1/workbench/files",
+                params={"enterprise_id": str(partner_enterprise_id)},
+                headers=partner_headers,
+            )
+            assert partner_restricted_list.status_code == 200
+            assert all(
+                item["file_asset_id"] != str(asset_id)
+                for item in partner_restricted_list.json()["items"]
+            )
+            owner_restricted_list = client.get(
+                "/api/v1/workbench/files",
+                params={"enterprise_id": str(owner_enterprise_id)},
+                headers=owner_headers,
+            )
+            assert owner_restricted_list.status_code == 200
+            assert any(
+                item["file_asset_id"] == str(asset_id)
+                for item in owner_restricted_list.json()["items"]
+            )
 
             owner_delete = client.delete(
                 f"/api/v1/workbench/files/{asset_id}/relations/{relation_id}",
