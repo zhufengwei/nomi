@@ -74,9 +74,13 @@ const textFields: Record<StepCode, { key: string; label: string; multiline?: boo
   factory: [
     { key: "profile_name", label: "工厂名称" },
     { key: "profile_description", label: "工厂简介", multiline: true },
+    { key: "country_code", label: "国家/地区代码（两位）", placeholder: "例如 CN、SG、US" },
+    { key: "admin_area_1", label: "省/州/一级行政区" },
     { key: "city", label: "所在城市" },
-    { key: "country_code", label: "国家/地区代码" },
+    { key: "admin_area_2", label: "区/县/二级行政区" },
     { key: "address_line", label: "生产地址" },
+    { key: "postal_code", label: "邮政编码" },
+    { key: "production_status", label: "生产状态（operating / temporarily_stopped / under_construction / closed / unknown）" },
     { key: "production_scope", label: "主要生产范围", multiline: true },
   ],
   products: [
@@ -375,12 +379,12 @@ export default function EnrollmentPage() {
         message.warning("请至少登记一项设备或一条产能记录");
         return;
       }
-      if (equipment.some((row) => row.equipment_name?.trim() && (!row.quantity?.trim() || !Number.isFinite(Number(row.quantity)) || Number(row.quantity) <= 0))) {
-        message.warning("设备数量必须是大于零的数字");
+      if (equipment.some((row) => row.equipment_name?.trim() && (!row.equipment_category?.trim() || !row.quantity?.trim() || !Number.isFinite(Number(row.quantity)) || Number(row.quantity) <= 0))) {
+        message.warning("设备类别、名称必填，设备数量必须是大于零的数字");
         return;
       }
-      if (capacity.some((row) => row.quantity?.trim() && (!Number.isFinite(Number(row.quantity)) || Number(row.quantity) < 0 || !row.quantity_unit?.trim() || !row.period_type?.trim()))) {
-        message.warning("产能记录请填写有效数量、单位和周期");
+      if (capacity.some((row) => row.quantity?.trim() && (!Number.isFinite(Number(row.quantity)) || Number(row.quantity) < 0 || !row.quantity_unit?.trim() || !row.period_type?.trim() || !row.statistic_date?.trim()))) {
+        message.warning("产能记录请填写有效数量、单位、周期和统计日期");
         return;
       }
     }
@@ -585,7 +589,7 @@ export default function EnrollmentPage() {
                   ], { product_name: "", category_name: "", material: "", brand_name: "", production_factory_name: "" })}
                   {activeStep === "equipment_capacity" && <>
                     {renderStructuredList("设备登记", "equipment", [
-                      { key: "equipment_category", label: "设备类别" },
+                      { key: "equipment_category", label: "设备类别（必填）" },
                       { key: "equipment_name", label: "设备名称（必填）" },
                       { key: "brand", label: "品牌" },
                       { key: "model", label: "型号" },
@@ -594,7 +598,11 @@ export default function EnrollmentPage() {
                         { value: "in_use", label: "使用中" }, { value: "idle", label: "闲置" },
                         { value: "stopped", label: "停用" }, { value: "unknown", label: "未知" },
                       ] },
-                    ], { equipment_category: "", equipment_name: "", brand: "", model: "", quantity: "1", equipment_status: "unknown" })}
+                      { key: "equipment_source", label: "设备来源", options: [
+                        { value: "owned", label: "自有" }, { value: "leased", label: "租赁" },
+                        { value: "partner_provided", label: "合作方提供" }, { value: "unknown", label: "未知" },
+                      ] },
+                    ], { equipment_category: "", equipment_name: "", brand: "", model: "", quantity: "1", equipment_status: "unknown", equipment_source: "unknown" })}
                     {renderStructuredList("产能记录", "capacity_records", [
                       { key: "product_name", label: "对应产品" },
                       { key: "capacity_type", label: "记录类型", options: [
