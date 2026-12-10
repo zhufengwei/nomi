@@ -1,7 +1,7 @@
 # Enterprise Upload Lifecycle — Architecture Proposal v1
 
 > Status: proposed design; not implementation approval.
-> Revision 4 (2026-12-11) closes the CHATGPT-PR8-REV3-REVIEW-001 P1-A…P1-D / P2-E/F blockers and the DB-REVIEW-002 M2/M4/N3 findings. Section 11 supersedes conflicting statements in §2–§10. The companion DDL draft was rewritten as one ordered, self-consistent document (revision 4).
+> Revision 4 (2026-12-11) closes the CHATGPT-PR8-REV3-REVIEW-001 P1-A…P1-D / P2-E/F blockers and the DB-REVIEW-002 M2/M4/N3 findings. Section 11 supersedes conflicting statements in §2–§10. The companion DDL draft was rewritten as one ordered, self-consistent document (revision 4). Revision 4 was rebased onto PR #6 HEAD `569ea27a267a26bc0af42a4d52124cdba8fc2c9a`; evidence line numbers below refer to that SHA.
 > Revision 3 rebases this design onto PR #6 HEAD `8fcb02e9f3d392f3f47344421dda32b779ca540e` (base PR #2 `2e40d6261fa408ab2f6070c1145cb94410404a4b`, migrations `0022_group_order_integrity` → `0023_product_config_version` → `0024_file_visibility_shared`) and resolves the PR #6 integration review findings: application-coupled file center, shared historical version access, canonical version metadata, content immutability, and the scanner-worker boundary. Section 10 supersedes conflicting statements in earlier sections.
 > Revision 2 adds the canonical owner, version scan-state ownership, relation uniqueness, caller matrix, migration reconciliation and test plan required by PR #8 review comments #7587910583 and #7587921453.
 > Branch baseline: rebased onto PR #6 `fix/nomi-core-acceptance-v1` at `8fcb02e`; PR #8 base branch changed to `fix/nomi-core-acceptance-v1`. Backup ref: `backup/pr8-before-design-rebase-cc69336` → `cc69336`.
@@ -368,25 +368,26 @@ This section supersedes conflicting statements in §2–§9. It is design eviden
 
 ### 10.1 Baseline and evidence matrix
 
-- PR #8 branch rebased onto PR #6 `fix/nomi-core-acceptance-v1` HEAD `8fcb02e9f3d392f3f47344421dda32b779ca540e`; PR #8 base changed to `fix/nomi-core-acceptance-v1`.
+- PR #8 branch rebased onto PR #6 `fix/nomi-core-acceptance-v1` HEAD `569ea27a267a26bc0af42a4d52124cdba8fc2c9a` (previous revision-3 baseline was `8fcb02e9f3d392f3f47344421dda32b779ca540e`); PR #8 base remains `fix/nomi-core-acceptance-v1`.
 - PR #6 base / PR #2 HEAD: `2e40d6261fa408ab2f6070c1145cb94410404a4b`.
-- Backup ref before this design revision: `backup/pr8-before-design-rebase-cc69336` → `cc69336002283d1c1485b298a8ed7da22f61a463`.
+- Backup refs: `backup/pr8-before-design-rebase-cc69336` → `cc69336002283d1c1485b298a8ed7da22f61a463` (revision 3); `backup/pr8-before-rev4-rebase-23d32a1` → `23d32a12bc4cb7434020db4bbfe4183c81034753` (revision 4 before this rebase).
 - Current migration chain at this baseline: `0021_product_image_asset → 0022_group_order_integrity → 0023_product_config_version → 0024_file_visibility_shared` (single head). Future design revisions must start after `0024` and must not rename or rewrite these.
+- PR #6 `569ea27` implements the partner latest-only / no-fallback / explicit-old-version-404 policy at the attachment layer (`SHARED_READER_LATEST_VERSION_SQL`). Revision 4's canonical scan-state migration replaces only the state source; the caller policy is unchanged.
 
 | Evidence | Fixed-SHA location | Fact used by this design |
 |---|---|---|
 | product-image DB trigger | `backend/alembic/versions/0021_product_image_asset.py:195-238` | `nomi_validate_product_image_asset()` requires a clean/available `supplier_application_attachment` joined to `supplier_application`; session-only assets fail. |
 | product-image binding | `backend/app/api/workbench_product_media.py:130-166` | `_get_clean_image_asset()` joins attachment/application; no attachment means 409. |
 | product-image list/content | `workbench_product_media.py:383-401`, `:508-541` | list and content re-check attachment clean/available; canonical state alone is insufficient today. |
-| file upload intent | `backend/app/api/workbench_files.py:23-32`, `:272-288` | `application_id` is required and an application from the enterprise must exist. |
-| owner resolution | `workbench_files.py:68-84` | owner is inferred from attachment→application or an explicit enterprise relation. |
+| file upload intent | `backend/app/api/workbench_files.py:23-32`, `:320-337` | `application_id` is required and an application from the enterprise must exist. |
+| owner resolution | `workbench_files.py:70-84` | owner is inferred from attachment→application or an explicit enterprise relation. |
 | shared reader | `workbench_files.py:91-122` | shared access derives the owner enterprise from attachment→application. |
-| clean-version checks | `workbench_files.py:201-233`, `:238-268` | clean/available and latest-clean both JOIN `supplier_application_attachment`. |
-| file detail | `workbench_files.py:349-440` | returns all versions to any caller passing visibility, with attachment-derived status. |
-| file download | `workbench_files.py:649-697` | accepts an arbitrary `version_id`, checking only that version's attachment clean state. |
+| clean-version checks | `workbench_files.py:249-281`, `:286-316` | clean/available and latest-clean both JOIN `supplier_application_attachment`. |
+| file detail | `workbench_files.py:398-516` | returns all versions to a caller with access, with attachment-derived status; shared readers now receive only the latest version via `SHARED_READER_LATEST_VERSION_SQL` (`:206-247`). |
+| file download | `workbench_files.py:721-772` | owner may pass an arbitrary clean `version_id`; shared readers are restricted to the latest clean/available version and old ids return 404. |
 | legacy upload intent | `backend/app/api/supplier_attachments.py:173-193` | supplier upload intents require `draft`/`supplement_required` applications. |
-| callback | `backend/app/api/scanner_callbacks.py:24-27`, `:95-197` | callback requires `attachment_id`; state writes are attachment-first. |
-| job queue | `backend/app/storage/scan_jobs.py:30-206` | idempotency key, attempt, lease expiry and bounded retry already exist and must be reused. |
+| callback | `backend/app/api/scanner_callbacks.py:21-33`, `:34-199` | callback requires `attachment_id`; state writes are attachment-first. |
+| job queue | `backend/app/storage/scan_jobs.py:16-206` | idempotency key, attempt, lease expiry and bounded retry already exist and must be reused. |
 | scanner implementation | `backend/app/storage/scanning.py:31-39` | default `UnavailableMalwareScanner` returns `UNAVAILABLE`; no real provider is wired. |
 | worker deployment | `docker-compose.yml:4-62` | only `postgres`, `db-roles`, `migrate`, `api`; no scanner worker service. |
 
@@ -525,6 +526,8 @@ Explicit policy choices:
 3. **Revocation is immediate for new requests.** Visibility, relation, cooperation and membership are evaluated per request; no cached authorization. Revoking sharing invalidates all versions on the next request. An already-streaming response may finish; the design does not claim mid-stream cancellation.
 4. **TOCTOU semantics.** Authorization + version resolution occur in one transaction/snapshot; the object stream starts after commit. A concurrent new version does not change the resolved version for the in-flight request. A scan-state change after authorization may allow that one in-flight stream to complete; the next request is blocked. If strict pre-stream cancellation is required, the download handler must re-read canonical state immediately before opening the object and abort on change; this is an implementation choice to review.
 5. **Concurrency.** Two concurrent new-version appends must each get a unique `(file_asset_id, version_no)`; download resolves latest inside a transaction. A pending new version blocks partner fallback by design.
+
+**Implementation status at PR #6 `569ea27`:** the partner latest-only / no-fallback / explicit-old-version-404 policy is implemented against attachment-derived state (`workbench_files.py:206-247`, `:731-772`) with PG16 API tests. This satisfies the caller behavior but not the canonical-state requirement: the source of truth is still `supplier_application_attachment`, which is the part revision 4 replaces. The design must not be read as claiming canonical state is implemented.
 
 ### 10.9 Scanner worker boundary (honest status)
 
