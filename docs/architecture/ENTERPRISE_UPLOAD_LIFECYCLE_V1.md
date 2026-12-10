@@ -839,6 +839,8 @@ The bootstrap schema already has `UNIQUE (file_asset_id, version_no)` on `file_a
 | REV5-003 S2: runtime could forge submitted/lease/verdict | DDL C.5a–C.5b, E.5/E.5d/E.5e, PART A, F.3/F.4; §11.18 | **DESIGN CLOSED**; NOT RUN |
 | REV5-003 S3: maintenance direct DML bypassed audit | DDL E.8, E.9a–E.9d, F.2/F.4; §11.16 | **DESIGN CLOSED**; NOT RUN |
 | REV5-003 S4: audit lacked operator identity/window/ticket | DDL C.5c–C.5d, E.8/E.9; §11.16 | **DESIGN CLOSED**; NOT RUN |
+| REV6 P1: scanner/operator roles absent from current bootstrap script | DDL PART A, A.2; §11.12–§11.13 | **DESIGN CLOSED** (gap documented; script update is implementation follow-up, NOT RUN) |
+| REV6 P2: enqueue actor parameter treated as authenticated identity | DDL E.5c; §11.18–§11.19 | **DESIGN CLOSED** (reclassified as app-layer assertion; residual documented) |
 | P1-C active job uniqueness / idempotency / callback | DDL C.5, E.5; §11.3 | **DESIGN CLOSED**; NOT RUN |
 | P1-D duplicate/deprecated DDL | DDL rewrite; §11.4 | **CLOSED** (static) |
 | P2-E policy key | DDL C.4; §11.5 | **DESIGN CLOSED**; NOT RUN |
@@ -911,7 +913,7 @@ These rows extend §10.13; none has been executed.
 
 ### 11.11 Revision 4 status
 
-Revision 4 closes the listed blockers at the design and DDL level only. `CLAUDE-PR8-REV4-BACKFILL-REPAIR-001` replaced the invalid `unavailable` mapping in D.3 and added B.9–B.11. `CLAUDE-PR8-REV4-P1-REPAIR-002` removed the migration role's unexecutable REVOKE, added the session purpose/target binding with three validation points, closed the P2 compatibility set, and defined the maintenance operator authorization path. The REV5-002 follow-up added maintenance object privileges and an audit writer (F.2/E.8) and blocked terminal-job downgrade and reversible session revocation. `CLAUDE-PR8-REV5-SECURITY-REPAIR-003` then removed all runtime job DML (E.5c–E.5e, F.1, F.4), introduced the independent `nomi_scanner` principal with a one-time dispatch proof and nonce-bound verdict (C.5a–C.5b, E.5, §11.18), replaced the maintenance direct DML and free audit writer with three audited repair functions (E.8–E.9d, §11.16), and added the full privilege/ownership matrix and negative tests (§11.17, §11.19). All changes are design documents only. Implementation remains **BLOCKED**: no DDL or migration has been executed, no scanner worker/provider exists, and every test in §10.13, §11.10 and §11.19 — including the repair rows — is **NOT RUN**. Passing static review is not implementation or acceptance.
+Revision 4 closes the listed blockers at the design and DDL level only. `CLAUDE-PR8-REV4-BACKFILL-REPAIR-001` replaced the invalid `unavailable` mapping in D.3 and added B.9–B.11. `CLAUDE-PR8-REV4-P1-REPAIR-002` removed the migration role's unexecutable REVOKE, added the session purpose/target binding with three validation points, closed the P2 compatibility set, and defined the maintenance operator authorization path. The REV5-002 follow-up added maintenance object privileges and an audit writer (F.2/E.8) and blocked terminal-job downgrade and reversible session revocation. `CLAUDE-PR8-REV5-SECURITY-REPAIR-003` then removed all runtime job DML (E.5c–E.5e, F.1, F.4), introduced the independent `nomi_scanner` principal with a one-time dispatch proof and nonce-bound verdict (C.5a–C.5b, E.5, §11.18), replaced the maintenance direct DML and free audit writer with three audited repair functions (E.8–E.9d, §11.16), and added the full privilege/ownership matrix and negative tests (§11.17, §11.19). The REV6 follow-up corrected the bootstrap claim (the current script does not create `nomi_scanner`/`nomi_operator`; stage 0 is now explicit) and reclassified the enqueue actor UUID as an application-layer assertion rather than DB-authenticated identity (§11.12, §11.18, §11.20). All changes are design documents only. Implementation remains **BLOCKED**: no DDL or migration has been executed, no scanner worker/provider exists, and every test in §10.13, §11.10, §11.19 — including the repair and fresh-install rows — is **NOT RUN**. Passing static review is not implementation or acceptance.
 
 **Status:** DESIGN REVIEW READY — implementation BLOCKED; all tests NOT RUN.
 
@@ -921,19 +923,33 @@ Revision 4 closes the listed blockers at the design and DDL level only. `CLAUDE-
 
 **Repair.** The role mutation is deleted from the migration. PART A now only asserts the topology and aborts if it is wrong. Role creation and membership belong to the bootstrap/role-administrator, which runs before Alembic. The migration never grants or revokes a role, so the migration role does not need CREATEROLE or ADMIN OPTION.
 
-Required bootstrap effect (run once by a superuser or authorized role administrator; `CREATE ROLE` is not idempotent, so use the existing `backend/scripts/postgres-init-roles.sh` or guard each statement in the deployment runbook):
+**Bootstrap gap found by REV6 (P1).** The design previously claimed all five roles are created by `backend/scripts/postgres-init-roles.sh`. That is not true for the base: the script (`PR #6 @ 4795a90`, L18–L58) creates `nomi_migration`, `nomi_runtime` and `nomi_maintenance` only. It has no `nomi_scanner` or `nomi_operator` and no credential provisioning for them. A fresh install that runs only the current script would therefore stop at PART A with `required roles missing` — fail-closed, but a deployment gap.
+
+**Required bootstrap effect (run once by a superuser or authorized role administrator before Alembic; `CREATE ROLE` is not idempotent, so the implementation must extend the script or use equivalent guarded statements):**
 
 ```sql
-CREATE ROLE nomi_migration   LOGIN NOCREATEROLE;
-CREATE ROLE nomi_runtime     LOGIN NOCREATEROLE;
-CREATE ROLE nomi_maintenance NOLOGIN;
-CREATE ROLE nomi_scanner     LOGIN NOCREATEROLE NOSUPERUSER;  -- trusted callback service
-CREATE ROLE nomi_operator    LOGIN NOCREATEROLE NOSUPERUSER;  -- human break-glass
+-- Already created by the current backend/scripts/postgres-init-roles.sh:
+--   nomi_migration, nomi_runtime (LOGIN, password from secret manager)
+--   nomi_maintenance (NOLOGIN)
+-- NOT created by the current script; must be added by the controlled
+-- bootstrap change before this migration:
+CREATE ROLE nomi_scanner   LOGIN NOCREATEROLE NOSUPERUSER;  -- secret manager password
+CREATE ROLE nomi_operator  LOGIN NOCREATEROLE NOSUPERUSER;  -- secret manager password
 -- Only when a prior grant exists; an administrator, never the migration:
 REVOKE nomi_maintenance FROM nomi_runtime;
 -- Time-bound, administrator-issued break-glass grant (never by the migration):
 -- GRANT nomi_maintenance TO nomi_operator;
 ```
+
+Provisioning ownership and rotation:
+
+| Item | Created by | Credential source / rotation | Revoked by |
+|---|---|---|---|
+| `nomi_scanner` | DB/role administrator (bootstrap change) | deployment secret manager; rotated by the scanner service owner | administrator, on service retirement or suspicion |
+| `nomi_operator` | DB/role administrator (bootstrap change) | human break-glass secret store; rotated after each use window | administrator revokes `nomi_maintenance` membership and `maintenance_authorization.revoked_at` is set |
+| `nomi_maintenance` | current script | NOLOGIN, no credential | not revoked; only membership is time-bound |
+
+No password or connection string is written into this document, the repository, migration SQL, or logs. The migration never creates a role, sets a password, or grants/revokes membership; PART A only asserts. The implementation follow-up — extending `postgres-init-roles.sh` or adding a reviewed bootstrap script, plus a fresh-install PG16 test that runs bootstrap → precheck — is **out of scope for this design-only PR and NOT RUN**. Until it ships, a fresh install fails closed at PART A by design.
 
 Privilege matrix:
 
@@ -956,11 +972,13 @@ PART A assertions (all fail-closed, before any DDL): all five roles exist; runti
 
 The window row is the database record the repair functions check; membership without an active window fails, and a window without membership fails at `SET ROLE`. Neither the API nor the scanner can create either.
 
-**Residual:** role bootstrap is an external prerequisite; this design provides the required effect and assertion, not a production credential process. The migration role name remains a template constant (`NOMI_MIGRATION_USER`).
+**Residual:** role bootstrap is an external prerequisite. The current repository script creates only three of the five roles; the implementation PR must extend it or add a reviewed bootstrap script, then prove fresh install → PART A passes on PG16. This design provides the required effect, assertions and credential-handling rules only; it does not ship a production credential process. The migration role name remains a template constant (`NOMI_MIGRATION_USER`).
 
 ### 11.13 P2-1 repair — deployment order and legacy compatibility
 
-A single migration cannot both install the guards/revokes and keep the legacy runtime path alive. Three ordered stages are mandatory:
+A single migration cannot both install the guards/revokes and keep the legacy runtime path alive. Three ordered stages are mandatory, after a prerequisite stage 0:
+
+- **Stage 0 (prerequisite, outside this design PR):** the controlled bootstrap creates `nomi_scanner` and `nomi_operator` (the current script creates only migration/runtime/maintenance), injects credentials from the secret manager, and runs a fresh-install test that PART A passes. Without stage 0, the migration fails closed with `required roles missing`.
 
 | Stage | Objects enabled | Code state | Failure if applied early |
 |---|---|---|---|
@@ -1086,7 +1104,7 @@ Ownership and bypass notes:
 
 | Step | Principal | DDL | What the database proves |
 |---|---|---|---|
-| Enqueue | API runtime | `nomi_enqueue_scan_job(version, attachment, provider, actor, attempt)` (EXECUTE runtime) | version exists, attachment (if any) belongs to it and matches the digest, the actor has an active writer membership for the version owner or the legacy application enterprise, idempotency key is version-scoped, no duplicate active job; returns an existing job instead of creating one |
+| Enqueue | API runtime | `nomi_enqueue_scan_job(version, attachment, provider, asserted_actor, attempt)` (EXECUTE runtime) | version exists, attachment (if any) belongs to it and matches the digest, the **asserted** actor has active writer membership, idempotency key is version-scoped, no duplicate active job; returns an existing job instead of creating one. The actor is an app-layer assertion; the DB cannot authenticate it (see Honest limits). |
 | Claim | scanner service | `nomi_claim_scan_jobs` (EXECUTE scanner only) | login is `nomi_scanner`; job is queued/error or its lease expired; row locked `SKIP LOCKED`; old proof invalidated; new random 32-byte nonce issued; hash stored; lease 15 min; dispatch attempt incremented |
 | Deliver | scanner → provider | none | provider authenticity is **outside** the DB; the trusted callback service verifies the provider signature/MAC with its own secret |
 | Verdict | scanner service | `nomi_apply_scan_verdict(..., nonce)` (EXECUTE scanner only) | login is `nomi_scanner`; job is submitted with a live lease; exactly one active proof; nonce hash matches; proof not expired/consumed/invalidated; provider/event/digest match; infected terminal rule; proof consumed in the same transaction as the verdict |
@@ -1098,7 +1116,8 @@ The scanner service must persist `(job_id → nonce)` in its own durable store *
 
 - The database does **not** authenticate the external provider. Provider HMAC/signature, timestamp skew and replay windows belong to the trusted callback service. If that service is deployed inside the same process/credential boundary as the API runtime, the separation is not achieved; the design requires a distinct service identity and secret store. The DDL cannot enforce process separation.
 - A holder of the `nomi_scanner` credential is indistinguishable from the scanner at the DB layer and can claim jobs and submit verdicts for jobs it claimed. Containment is credential management (secret store, rotation, network policy), not SQL. This file does not claim otherwise.
-- A holder of the `nomi_runtime` credential cannot: insert/update/delete jobs, set submitted/lease, read proof rows, call claim/verdict/fail, or read the proof table. It can call `nomi_enqueue_scan_job`, which only creates a queued job for a version it can already see; that produces a scan, not a clean verdict.
+- A holder of the `nomi_runtime` credential cannot: insert/update/delete jobs, set submitted/lease, read proof rows, call claim/verdict/fail, or read the proof table. It can call `nomi_enqueue_scan_job`, which only creates a queued job for a version whose asserted actor has a writer membership; that produces a scan, not a clean verdict.
+- **Enqueue actor is an application-layer assertion, not DB authentication.** `nomi_enqueue_scan_job` receives `p_asserted_actor_account_id` from the API. PostgreSQL can only check that the UUID belongs to an active writer of the version owner or application enterprise; it cannot prove the UUID is the authenticated HTTP principal, because the shared `nomi_runtime` login cannot attest it. A compromised runtime credential can pass any writer UUID. The check limits accidental cross-tenant enqueue by a correct caller; it is not a defense against a compromised runtime. DB-level actor proof would require a separate enqueue service identity or a runtime-unforgeable signed assertion; that is a phase-2 residual, and this design does not claim it.
 - The proof is one-time and per-dispatch. A late callback after a reclaim, or a second callback racing the first, fails closed (`FOR UPDATE` + unique active proof + 42501), and G.4 surfaces abandoned/consumed-proof drift for review.
 
 ### 11.19 REV5-003 negative tests (all NOT RUN)
@@ -1128,7 +1147,20 @@ The scanner service must persist `(job_id → nonce)` in its own durable store *
 | 21 | maintenance calls `nomi_write_maintenance_audit` directly | 42501 |
 | 22 | audit row content after a successful repair | `actor_type='maintenance_operator'`, `actor_db_session_user='nomi_operator'`, `authorization_id`, `ticket_ref`, old/new values, reason |
 | 23 | administrator revokes membership and window; operator retries | `SET ROLE` fails or repair 42501 |
-| 24 | runtime enqueues a version whose owner/application enterprise gives the actor no writer membership | 42501; no job |
-| 25 | runtime enqueues the same (version, provider, attempt) twice | second call returns the existing job, `job_created=false`; no duplicate |
+| 24 | runtime enqueues with an asserted actor UUID that has no writer membership | 42501; no job (DB consistency check) |
+| 25 | runtime passes another tenant writer's UUID (known to the runtime) | function **accepts**; classified as an API-authorization test, not a DB privilege rejection; no report may claim DB rejected it |
+| 26 | runtime enqueues the same (version, provider, attempt) twice | second call returns the existing job, `job_created=false`; no duplicate |
 
 **Status:** all rows NOT RUN. No database was connected; no DDL, Alembic revision or scanner service exists.
+
+### 11.20 REV6 repair — bootstrap gap and enqueue actor boundary
+
+**Finding P1 (bootstrap gap).** The design said `nomi_scanner` and `nomi_operator` are created by `backend/scripts/postgres-init-roles.sh`, but the PR #6 script creates only `nomi_migration`, `nomi_runtime`, `nomi_maintenance`. A fresh install running only the current script would stop at PART A.
+
+**Repair.** The DDL comment and §11.12 now state the two-source reality explicitly: the current script creates three roles; the other two are **not** created and must be added by a controlled bootstrap change before the migration. The design defines who creates/rotates/revokes each role, requires credentials from the secret manager (never SQL/repo/logs), and keeps the migration assertion-only. PART A failing closed on a fresh install is documented as the intended gate until the bootstrap change ships. The implementation follow-up — extend the script or add an equivalent reviewed bootstrap, plus a fresh-install PG16 test `bootstrap → precheck passes` — is out of scope for this design-only PR and **NOT RUN**. No file in PR #6 is modified.
+
+**Finding P2 (enqueue actor).** `nomi_enqueue_scan_job(p_actor_account_id)` looked up membership for a caller-supplied UUID, and the comment claimed a runtime credential could not enqueue for another tenant. That claim was false: the shared `nomi_runtime` login cannot attest the HTTP principal, so a compromised runtime can pass any writer UUID.
+
+**Repair.** The parameter is renamed `p_asserted_actor_account_id`; the DDL comment, §11.18 and the test matrix now classify the membership lookup as an **application-layer assertion**, not database authentication. The API must pass its already-authenticated principal; the DB check only catches an inconsistent or non-writer UUID. Test #25 explicitly expects the function to **accept** another tenant's writer UUID and is classified as an API-authorization test, so no report can cite it as a DB rejection. DB-level actor proof (separate enqueue service identity or a runtime-unforgeable signed assertion) is recorded as a phase-2 residual, not claimed. The scanner nonce boundary is unchanged and remains the mechanism that prevents a forged clean verdict.
+
+**Status:** design-only; both findings are corrected in the two PR #8 documents. All PG16/HTTP/E2E tests remain NOT RUN.
