@@ -18,6 +18,12 @@ interface GroupRow {
   cutoff_at?: string | null;
 }
 
+interface GroupState {
+  enterpriseId: string | null;
+  items: GroupRow[];
+  error: string;
+}
+
 const statusLabels: Record<string, string> = {
   draft: "草稿", open: "开放参与", target_reached: "已达目标",
   confirmed: "已确认", in_production: "生产中", completed: "已完成",
@@ -26,22 +32,23 @@ const statusLabels: Record<string, string> = {
 
 export default function GroupProductionsPage() {
   const { selectedEnterpriseId } = useAuth();
-  const [items, setItems] = useState<GroupRow[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [state, setState] = useState<GroupState>({ enterpriseId: null, items: [], error: "" });
 
   useEffect(() => {
     if (!selectedEnterpriseId) return;
     let active = true;
-    setLoading(true);
-    setError("");
     apiFetch<{ items: GroupRow[] }>(`workbench/group-productions?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`)
-      .then((data) => { if (active) setItems(data.items || []); })
-      .catch((reason: unknown) => { if (active) setError(apiErrorMessage(reason)); })
-      .finally(() => { if (active) setLoading(false); });
+      .then((data) => { if (active) setState({ enterpriseId: selectedEnterpriseId, items: data.items || [], error: "" }); })
+      .catch((reason: unknown) => {
+        if (active) setState({ enterpriseId: selectedEnterpriseId, items: [], error: apiErrorMessage(reason) });
+      });
     return () => { active = false; };
   }, [selectedEnterpriseId]);
 
+  const current = state.enterpriseId === selectedEnterpriseId;
+  const items = current ? state.items : [];
+  const loading = Boolean(selectedEnterpriseId && !current);
+  const error = current ? state.error : "";
   const columns: ColumnsType<GroupRow> = [
     { title: "拼单主题", dataIndex: "title", key: "title", render: (value: string, row) => <><strong>{value}</strong><div className="table-subtext">{row.product_name_snapshot}</div></> },
     { title: "已确认数量", dataIndex: "confirmed_quantity", key: "confirmed_quantity", render: (value, row) => `${value} / ${row.target_quantity} ${row.quantity_unit}` },
