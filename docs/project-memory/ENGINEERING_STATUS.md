@@ -138,3 +138,14 @@ PR #2 已发布正式 COMMENTED review：
 7. 最后做浏览器 E2E、移动端验收和部署准备。
 
 任何阶段都不能未经用户批准合并 main、部署生产、执行破坏性数据库操作或产生付费行为。
+
+
+## 10. 数据库静态审计（2026-12-10）
+- 详细记录见 `docs/project-memory/DATABASE_STATUS.md`。
+- 当前 `main` SHA：`57ae9a9ef90917c6cb01f4427f6b19d9c8eea946`；Alembic head 为 `0013_group_production`（13 个连续 revision）。
+- PR #2 HEAD：`622c9d1185d9fdf7a1bfebaa2e41bdbb9d362e97`，额外包含 `0014_asset_ownership_scope`，因此与 main 的迁移 head 不同；PR #2 未合并。
+- 五份基础 SQL 的静态表数为 88；后续 Alembic revision 新增 13 张表，按静态定义预计 101 张。不是实时数据库 catalog 计数。
+- `backend/alembic/env.py` 的 `target_metadata = None`，当前没有 ORM metadata drift 检查；实际 schema 主要由 SQL bootstrap + 显式 Alembic revision 管理。
+- 多数 revision 的 downgrade 明确禁止，采用前向修复/备份恢复策略。
+- 主要待审：拼单订单与参与者的复合关联一致性、字段披露授权的所有响应投影、产品图片与统一文件资产关联、最终 Alembic head 的 catalog 断言。
+- 本次只读 GitHub 源码；未连接本地 D 盘、NAS 或生产 PostgreSQL，未运行迁移或修改任何数据库。
