@@ -65,6 +65,14 @@ def test_group_participant_rejects_client_supplied_tenant_identity() -> None:
         )
 
 
+def test_group_update_rejects_explicit_null_for_required_fields() -> None:
+    with pytest.raises(ValidationError):
+        GroupProductionUpdate.model_validate({"title": None})
+
+    with pytest.raises(ValidationError):
+        GroupProductionUpdate.model_validate({"visibility_scope": None})
+
+
 def test_group_progress_only_accepts_database_codes() -> None:
     parsed = GroupProgressCreate.model_validate(
         {"progress_code": "quality_check", "quantity_completed": 50}
@@ -82,3 +90,6 @@ def test_group_production_routes_are_registered() -> None:
     assert "/api/v1/workbench/group-productions" in paths
     assert "/api/v1/workbench/group-productions/{group_id}/participants" in paths
     assert "/api/v1/workbench/group-productions/{group_id}/progress" in paths
+    assert "/api/v1/workbench/group-productions/{group_id}/confirm" in paths
+    assert "/api/v1/workbench/group-productions/{group_id}/start-production" in paths
+    assert "/api/v1/workbench/group-productions/{group_id}/complete" in paths
