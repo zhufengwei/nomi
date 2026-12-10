@@ -8,8 +8,8 @@ import { useAuth } from "@/components/auth-provider";
 
 interface Bookmark {
   enterprise_id: string;
-  legal_name: string;
-  country_code: string;
+  legal_name: string | null;
+  country_code: string | null;
   registered_city?: string | null;
   note?: string | null;
   created_at: string;
@@ -113,7 +113,7 @@ export default function PartnersPage() {
   const loading = Boolean(selectedEnterpriseId && !current);
   const error = current ? state.error : "";
   const columns: ColumnsType<Bookmark> = [
-    { title: "企业名称", dataIndex: "legal_name", key: "legal_name", render: (value: string) => <strong>{value}</strong> },
+    { title: "企业名称", dataIndex: "legal_name", key: "legal_name", render: (value: string | null) => <strong>{value || "企业已调整公开范围"}</strong> },
     { title: "地区", key: "location", render: (_, row) => [row.registered_city, row.country_code].filter(Boolean).join(" · ") || "未披露" },
     { title: "备注", dataIndex: "note", key: "note", render: (value?: string) => value || "—" },
     { title: "收藏时间", dataIndex: "created_at", key: "created_at", render: (value: string) => new Date(value).toLocaleDateString() },
