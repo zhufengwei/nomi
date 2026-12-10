@@ -1,6 +1,7 @@
 # Enterprise Upload Lifecycle — Architecture Proposal v1
 
 > Status: proposed design; not implementation approval.
+> Revision 4 (2026-12-11) closes the CHATGPT-PR8-REV3-REVIEW-001 P1-A…P1-D / P2-E/F blockers and the DB-REVIEW-002 M2/M4/N3 findings. Section 11 supersedes conflicting statements in §2–§10. The companion DDL draft was rewritten as one ordered, self-consistent document (revision 4).
 > Revision 3 rebases this design onto PR #6 HEAD `8fcb02e9f3d392f3f47344421dda32b779ca540e` (base PR #2 `2e40d6261fa408ab2f6070c1145cb94410404a4b`, migrations `0022_group_order_integrity` → `0023_product_config_version` → `0024_file_visibility_shared`) and resolves the PR #6 integration review findings: application-coupled file center, shared historical version access, canonical version metadata, content immutability, and the scanner-worker boundary. Section 10 supersedes conflicting statements in earlier sections.
 > Revision 2 adds the canonical owner, version scan-state ownership, relation uniqueness, caller matrix, migration reconciliation and test plan required by PR #8 review comments #7587910583 and #7587921453.
 > Branch baseline: rebased onto PR #6 `fix/nomi-core-acceptance-v1` at `8fcb02e`; PR #8 base branch changed to `fix/nomi-core-acceptance-v1`. Backup ref: `backup/pr8-before-design-rebase-cc69336` → `cc69336`.
@@ -353,10 +354,12 @@ API-level:
 
 ### 9.8 Remaining decisions
 
-- Exact session table name/columns and token format.
-- Whether `file_asset_version_scan_state` is written by the scanner service or by the API callback transaction (one writer must be chosen).
-- Whether multiple concurrent scan policies are needed in the first release; if yes, the key changes before implementation.
-- Idempotent duplicate-relation response: always `409`, or `200` with the existing row under a documented idempotency key.
+These were the open decisions at revision 2. Revision 4 resolves them in §11.3 (single canonical writer and one policy) and §11.2 (idempotency/active-job dimension); the notes below are retained as history.
+
+- Exact session table name/columns and token format. *(Revision 4: DDL draft C.1/E.4.)*
+- Whether `file_asset_version_scan_state` is written by the scanner service or by the API callback transaction (one writer must be chosen). *(Resolved: `nomi_apply_scan_verdict()` is the only writer; §11.3.)*
+- Whether multiple concurrent scan policies are needed in the first release; if yes, the key changes before implementation. *(Resolved: one policy `default_v1` in phase 1; §11.5.)*
+- Idempotent duplicate-relation response: always `409`, or `200` with the existing row under a documented idempotency key. *(Unchanged; API decision, see §11.6.)*
 - Retention/orphan reconciliation remains a separate design (item 12); this revision does not add object deletion.
 
 ## 10. Revision 3 — PR #6 integration baseline (2026-12-11, DESIGN ONLY)
@@ -408,6 +411,8 @@ Removing `application_id` or relaxing one JOIN would leave four independent atta
 - Backfill: exactly one distinct candidate owner is required. Zero or multiple candidates block the migration with row-level output; the migration never picks one silently. Candidate sources: attachment→application, explicit enterprise relation, factory relation→active enterprise, product relation→product enterprise, and `product_image.enterprise_id` when present.
 - Rollout ordering: deploy `nomi_complete_upload_session()` and switch every upload writer to it **before** revoking direct runtime `INSERT`/`UPDATE` privileges. The revoke and the code cutover ship in the same release (or a short dual-compatible window where runtime keeps only the function grant). A migration that revokes first would break the current upload API; this ordering is a hard gate.
 
+**Revision 4 addition:** the owner guard now has a `BEFORE INSERT` branch (INSERT is accepted only from the migration/maintenance roles, i.e. through the SECURITY DEFINER function), and the completion function has a complete PL/pgSQL body with session lock, token/expiry/revocation/consumed checks, membership and intent validation, owner/version/state/job inserts and atomic session consumption. See §11.1 and DDL draft PART E.4.
+
 ### 10.4 Canonical version metadata and immutability
 
 `file_asset_version` becomes the immutable content identity and metadata carrier:
@@ -423,7 +428,7 @@ Removing `application_id` or relaxing one JOIN would leave four independent atta
 
 `file_asset_version_scan_state` is the single authoritative scan/availability record:
 
-- PK `file_asset_version_id`; `policy_code` audited. If concurrent policies become a requirement, a forward migration promotes the key to `(file_asset_version_id, policy_code)`.
+- PK `file_asset_version_id`; phase 1 is frozen to a single `policy_code = 'default_v1'` with a CHECK, so the primary key cannot imply multi-policy support. A future multi-policy release must migrate the key to `(file_asset_version_id, policy_code)` before adding a second policy (§11.5).
 - `scan_status IN ('not_scanned','pending','clean','infected','error','unknown')`.
 - `availability_status IN ('unavailable','available','quarantined')`.
 - CHECK mapping: `clean→available`, `infected→quarantined`, all other scan states→`unavailable`.
@@ -472,12 +477,13 @@ product_image * --- 1 file_asset_version (composite asset/version identity)
 supplier_application_attachment * --- 1 file_asset_version (legacy business projection)
 ```
 
-Key constraints: one canonical scan row per version; `(file_asset_id, version_no)` unique; session job unique on `(file_asset_version_id, attempt_number)` where `attachment_id IS NULL`; callback event id unique; immutable version identity; owner required for `enterprise_owned`; relation partial unique indexes.
+Key constraints: one canonical scan row per version (`policy_code='default_v1'`); `(file_asset_id, version_no)` unique; **one active job per `(file_asset_version_id, provider_id)`** where status is `queued`/`submitted`; callback event id unique; immutable version identity; owner required for `enterprise_owned`; relation exactly-one-target CHECK plus partial unique indexes. (Revision 4 replaces the revision-3 `(version, attempt)` session-job index; see §11.3.)
 
 ### 10.6 Scan job, claim, lease, callback and idempotency
 
-- `supplier_attachment_scan_job.file_asset_version_id` becomes the primary subject. Add a single-column FK to `file_asset_version(id)`; make `attachment_id` nullable; add `CHECK (attachment_id IS NOT NULL OR file_asset_version_id IS NOT NULL)`.
-- Keep the existing composite attachment FK for legacy jobs. Add a partial unique index `(file_asset_version_id, attempt_number) WHERE attachment_id IS NULL` for session jobs. The existing idempotency key remains the delivery identity.
+- `supplier_attachment_scan_job.file_asset_version_id` becomes the primary subject. Add a single-column FK to `file_asset_version(id)`; make `attachment_id` nullable. The version id is mandatory; the attachment is optional and never part of the job identity.
+- Keep the existing composite attachment FK for legacy jobs. **Revision 4 replaces** the `(file_asset_version_id, attempt_number) WHERE attachment_id IS NULL` index with one active-job partial unique index `(file_asset_version_id, provider_id) WHERE status IN ('queued','submitted')`. Retries create a new attempt only after the previous attempt is terminal, so the active set is at most one (§11.3).
+- The idempotency key becomes provider + version + policy + attempt: `sha256(provider:version:default_v1:attempt)`. It no longer contains `attachment_id`; the legacy attachment is recorded on the row but is not part of the delivery identity. Existing rows keep their old keys; new enqueues converge on the version-based key.
 - `enqueue_scan_job` reads `file_asset_version.sha256` in the same transaction; a NULL digest or a caller digest that differs from the version digest is rejected.
 - Claim uses `FOR UPDATE SKIP LOCKED` with a bounded lease (existing 15–900 second range); a crashed worker's lease expires and another worker can reclaim it; attempts are bounded and exhausted leases become `error`.
 - Callback must validate job id, provider, version id, storage object, event id, body hash, live lease, and digest equality:
@@ -566,7 +572,7 @@ All migrations are additive and forward-only; no existing migration is rewritten
 
 1. `0025_enterprise_upload_session` — session table with token hash, expiry, revocation, consumed fields, idempotency evidence.
 2. `0026_file_asset_version_metadata` — immutable `original_name` / `detected_mime_type`; backfill with conflict precheck.
-3. `0027_file_asset_owner_identity` — nullable owner column, deterministic backfill, then CHECK; exact maintenance-role trigger; privilege revokes and SECURITY DEFINER completion function.
+3. `0027_file_asset_owner_identity` — nullable owner column, deterministic backfill, then CHECK; INSERT/UPDATE owner guards; privilege revokes and SECURITY DEFINER completion function. The revokes ship only after the writer cutover (§11.1); the function and session table land before the API switch.
 4. `0028_file_asset_version_scan_state` — table, deterministic backfill per §10.5, conflict precheck, mapping CHECK.
 5. `0029_scan_job_version_binding` — version FK, nullable attachment, partial unique index, digest-equality triggers.
 6. `0030_file_asset_version_immutability` — immutable-field trigger and delete guard.
@@ -646,10 +652,160 @@ This task is design-only. Every row below is a planned test, not an executed res
 ### 10.14 Remaining risks and decisions
 
 - Scanner worker/provider identity, deployment repository, secrets and E2E fixtures remain external and unimplemented.
-- Session table/columns and token format are not final.
-- Whether multiple scan policies are needed in the first release; if yes, the scan-state key must change before implementation.
+- Session table/columns and token format are now specified in revision 4 but remain subject to schema review.
+- Phase 1 supports exactly one scan policy (`default_v1`); a second policy requires a forward key migration (§11.5).
 - In-flight download versus immediate revocation: this design guarantees next-request revocation, not mid-stream interruption; a pre-stream recheck can tighten it.
 - Retention/orphan-object reconciliation remains a separate, conservative design; no eager deletion is introduced.
 - All DDL in the companion draft is illustrative and **NOT EXECUTED**; final DDL requires schema review and a forward-only migration plan.
+- The `0018`–`0020` superuser branch cleanup and the legacy `supplier_attachment_scan_job` table name remain tracked implementation items (§11.1, §11.10).
 
 **Status:** Revision 3 is ready for independent design review. Implementation status remains **BLOCKED**: no owner/scan-state migration, no product-image trigger replacement, no scanner worker/provider, and no PG16/HTTP/E2E test has been executed for this design. Design completion is not implementation or acceptance.
+
+## 11. Revision 4 — closing the Revision 3 review blockers (2026-12-11, DESIGN ONLY)
+
+This section responds to `CHATGPT-PR8-REV3-REVIEW-001` (P1-A…P1-D, P2-E/F) and `DB-REVIEW-002` (B2-1, M1-1, M2-1, M3-1, M4-1, N1, N3, P2-E/F). It supersedes §9.8, §10.5, §10.6 and §10.14 wherever they conflict. The companion DDL draft was rewritten from scratch as one ordered, self-consistent document (revision 4); the old §0–§11 draft is gone, so there is exactly one definition of each object.
+
+Design evidence only: no application code, DDL, migration or database was created, executed or connected; no tests were run; no merge or deployment.
+
+### 11.1 P1-A — owner privilege is now an executable closure
+
+**Role topology (DDL PART A).** The bootstrap script already creates `nomi_migration` (LOGIN), `nomi_runtime` (LOGIN) and `nomi_maintenance` (NOLOGIN), and never grants maintenance to runtime. Revision 4 adds an assertion block that aborts if a role is missing, if runtime is a member of maintenance, if maintenance can log in, or if runtime is superuser, plus an idempotent `REVOKE nomi_maintenance FROM nomi_runtime`. The design treats the deployed migration role name as a template constant: the trigger and `OWNER TO` statements must use the configured `NOMI_MIGRATION_USER` (compose default `nomi_migration`).
+
+**Two-sided owner guard (DDL E.1).**
+
+- `BEFORE INSERT`: an `enterprise_owned` row must carry `owner_enterprise_id`; and `current_user` must be the migration or maintenance role. A runtime session — and any superuser session — cannot insert through the table even if a future grant accidentally restores `INSERT`. Only the SECURITY DEFINER completion function (owned by the migration role, therefore `current_user = nomi_migration` inside it) and an audited migration can insert.
+- `BEFORE UPDATE`: owner changes are rejected outside `nomi_maintenance`, and an `enterprise_owned` asset cannot lose its owner.
+
+**Completion function (DDL E.4).** `nomi_complete_upload_session(...)` now has a real body, not comments:
+
+1. `SELECT ... FROM enterprise_upload_session WHERE token_hash = ... FOR UPDATE` — one session, one consumption.
+2. Reject missing, consumed, revoked and expired sessions.
+3. Compare the caller's `object_sha256`, `storage_key`, `byte_size`, `detected_mime_type` and `original_name` against the session intent; a mismatch aborts.
+4. Require an active `owner`/`admin`/`editor` membership for the session enterprise.
+5. Lock an existing asset (`FOR UPDATE`) when appending a version, or insert `file_asset` with the session enterprise as canonical owner.
+6. Insert the immutable `file_asset_version` with the version sequence, `pending/unavailable` canonical state, and one queued job whose idempotency key is version-based.
+7. Mark the session consumed with the produced asset/version ids and return all three ids.
+
+The function runs in the caller's transaction, so a failure rolls back every insert and the session consumption. It is `SECURITY DEFINER`, `SET search_path = pg_catalog, public`, `OWNER TO` the migration role, `REVOKE ALL ... FROM PUBLIC`, `GRANT EXECUTE ... TO nomi_runtime`. Runtime receives no direct `INSERT` on `file_asset`/`file_asset_version`; its `file_asset` update grant is narrowed to `visibility` only (DDL PART F).
+
+**Why this closes the "revoked but cannot write" gap.** The revoke and the writer cutover remain ordered (DDL PART F): functions and session table first, API cutover second, revokes last, same release or dual-compatible window. After the revoke, the function is the only insert path and it is complete.
+
+**Residual, explicitly out of scope:** the existing `0018`–`0020` triggers still contain a `current_setting('is_superuser')` branch. A later forward migration replaces that branch with the exact maintenance role; it is tracked, not implemented here.
+
+### 11.2 P1-B — scan-state precheck and backfill are executable, not prose
+
+PART B contains runnable `DO` blocks that raise with counts and samples and abort the migration:
+
+- B.1 owner candidates must be exactly one per `enterprise_owned` asset;
+- B.2 at most one distinct `(file_name, detected_mime_type)` per version;
+- B.3 at most one distinct `(scan_status, attachment_status)` pair per version;
+- B.4 every version referenced by an attachment or job has a non-NULL digest equal to both;
+- B.5/B.6 relation duplicates and invalid targets;
+- B.7 duplicate `(file_asset_id, version_no)`;
+- B.8 more than one active job per `(version, provider)`.
+
+The backfills in PART D are real `INSERT`/`UPDATE` statements, executed only after the prechecks in the same migration:
+
+- D.1 owner backfill uses a window count over distinct candidates and writes only when exactly one exists; then `CHECK` is added `NOT VALID` and `VALIDATE` fails the migration if any row was missed.
+- D.2 metadata backfill writes only the single distinct pair.
+- D.3 scan-state backfill maps only the recognized pairs; unknown pairs become `unknown/unavailable`; no attachment and no live job becomes `not_scanned/unavailable`; a live queued/submitted job becomes `pending/unavailable`; `sha256 IS NULL` can never become clean; `ON CONFLICT DO NOTHING` makes reruns idempotent with stable counts.
+
+No `min()`, `max()`, `DISTINCT ON` or arbitrary `LIMIT 1` chooses a status. Version rows with conflicting pairs cannot reach the mapping because B.3 aborts first; the `pair_count = 1` join in D.3 additionally prevents duplicate writes if the gate were ever bypassed.
+
+### 11.3 P1-C — one active job per version, version-based idempotency, single callback writer
+
+**Active-job uniqueness.** The revision-3 `(version, attempt) WHERE attachment_id IS NULL` index only prevented the same attempt twice. Revision 4 adds:
+
+```sql
+CREATE UNIQUE INDEX uq_supplier_scan_job_active_version_provider
+    ON supplier_attachment_scan_job (file_asset_version_id, provider_id)
+    WHERE status IN ('queued', 'submitted');
+```
+
+`queued` and `submitted` are the only non-terminal statuses in `0006`; `clean`/`infected`/`error`/`cancelled` are terminal. A retry creates a new attempt only after the previous attempt became terminal, so the invariant is "at most one live delivery per version and provider" rather than "one row per attempt". Precheck B.8 aborts the migration if existing data violates it.
+
+**Idempotency key.** New jobs use `sha256(provider:version:default_v1:attempt)`; `attachment_id` is no longer part of the key. Legacy rows keep their historical keys (the `uq_supplier_scan_job_idempotency` constraint is unchanged), and new enqueues from both the session path and the legacy attachment adapter converge on the version-based key. The legacy attachment id remains recorded on the job for business traceability but not for identity.
+
+**Two job types.** Session-only jobs have `attachment_id IS NULL`; legacy jobs still carry the attachment and the composite FK. Both share the same version FK, digest-equality trigger and active-job index. The design does not add a second queue or a parallel worker.
+
+**Claim/lease.** Existing `FOR UPDATE SKIP LOCKED` claim, 15–900 s lease, bounded dispatch attempts and expired-lease reclaim are reused unchanged; the active-job index guarantees two workers cannot create two live jobs for one version.
+
+**Single canonical writer (closes M2-1).** `nomi_apply_scan_verdict(...)` is the only writer of `file_asset_version_scan_state` and of the legacy attachment projection. It is `SECURITY DEFINER`, owned by the migration role, `PUBLIC` revoked, `EXECUTE` granted to runtime. It:
+
+1. locks the job and validates provider, `submitted` status and a live lease;
+2. treats an exact `(event_id, body_sha256)` replay as idempotent and raises on the same event with different evidence or on a second terminal event;
+3. requires `job.object_sha256 = version.sha256 = callback.object_sha256`;
+4. makes `infected` terminal for the automated lifecycle (a later non-malicious verdict raises unless maintenance repairs it);
+5. updates the job, the canonical state and every non-deleted attachment of that version in one transaction, with the existing `clean/available`, `infected/quarantined`, `error/pending_validation` projection mapping.
+
+The scanner service is external and holds no database write role; it only submits signed verdicts. Because the callback transaction is the durable write, no outbox is required for the canonical row; a failed callback is retried with the same event id and is rejected as a conflicting replay only if its evidence changed. Runtime loses direct `UPDATE` on `file_asset_version_scan_state` and keeps a narrow `UPDATE` column grant on the job table for claim/lease bookkeeping.
+
+### 11.4 P1-D — the DDL is a single ordered document
+
+The DDL draft was rewritten end-to-end. It has one header, ten parts (A–H plus prechecks/backfills), and exactly one definition of: `enterprise_upload_session`, `owner_enterprise_id`, `ck_file_asset_owner_required`, `file_asset_version_scan_state`, the job alterations and indexes, the relation indexes, each trigger function and each trigger. The old §0–§4 sketches, the duplicate `ADD COLUMN`, the duplicate `CREATE TABLE`, the old `min()` backfill and the old job index are deleted rather than annotated. Copying any fragment cannot hit a duplicate-object error from this file.
+
+### 11.5 P2-E — one scan policy in phase 1
+
+`file_asset_version_scan_state` keeps `PRIMARY KEY (file_asset_version_id)` and adds `CHECK (policy_code = 'default_v1')`. Phase 1 supports exactly one policy per version; the column is not a promise of multi-policy support. Enabling a second policy requires a forward migration that first changes the key to `(file_asset_version_id, policy_code)` and rewrites every reader; that work is explicitly out of scope for this design.
+
+### 11.6 P2-F — relation identity and target rules
+
+- `CHECK ck_file_asset_relation_exactly_one_target` encodes the business rule per relation type: `enterprise_document` sets only `enterprise_id`; `factory_document` sets only `factory_profile_id`; `product_document` sets only `product_id`. Any other combination — including two targets or a target that does not match the type — is rejected by the database, not only by the API validator.
+- Unique business key: one row per `(file_asset_id, relation_type, target)`, enforced by three partial unique indexes. The same asset may link to multiple factories or multiple products, and may carry one relation per type per target; duplicates are rejected.
+- Precheck B.5/B.6 lists existing duplicates and invalid targets before the constraints are added; the migration aborts instead of deleting rows.
+- API behavior for a duplicate create remains a separate decision (§9.8): `409` is the default; an idempotent `200` requires an explicit idempotency contract.
+
+### 11.7 M4-1 — reconciliation SQL
+
+PART G contains read-only queries for: canonical state versus attachment projection, product images whose canonical binding no longer validates, and terminal jobs whose verdict disagrees with the canonical row. They return row ids (no automatic repair); the migration/operations runbook must attach their output before enabling readers.
+
+### 11.8 N3 — version sequence uniqueness
+
+`CREATE UNIQUE INDEX uq_file_asset_version_no ON file_asset_version (file_asset_id, version_no)` is added after precheck B.7. The completion function computes the next sequence while holding the asset row lock, so two concurrent appends cannot produce the same `version_no`; the unique index is the database backstop.
+
+### 11.9 Mapping of review findings to revision 4
+
+| Finding | Revision 4 evidence | Status |
+|---|---|---|
+| P1-A owner privilege / role topology / function body | DDL A, E.1, E.4, F; §11.1 | **DESIGN CLOSED**; NOT RUN |
+| P1-B executable scan-state gate/backfill | DDL B.1–B.4, D.1–D.3; §11.2 | **DESIGN CLOSED**; NOT RUN |
+| P1-C active job uniqueness / idempotency / callback | DDL C.5, E.5; §11.3 | **DESIGN CLOSED**; NOT RUN |
+| P1-D duplicate/deprecated DDL | DDL rewrite; §11.4 | **CLOSED** (static) |
+| P2-E policy key | DDL C.4; §11.5 | **DESIGN CLOSED**; NOT RUN |
+| P2-F relation target/uniques | DDL B.5–B.6, C.6; §11.6 | **DESIGN CLOSED**; NOT RUN |
+| M2-1 single canonical writer | DDL E.5; §11.3 | **DESIGN CLOSED**; NOT RUN |
+| M4-1 reconciliation SQL | DDL PART G; §11.7 | **CLOSED** (query draft) |
+| N3 version sequence unique | DDL C.3, B.7; §11.8 | **DESIGN CLOSED**; NOT RUN |
+| L1/L2/L3 legacy naming/trigger cleanup | Tracked in §11.1 residual and §11.10; not renamed here | **OPEN (tracked)** |
+
+### 11.10 Additional PostgreSQL 16 tests (all NOT RUN)
+
+These rows extend §10.13; none has been executed.
+
+| Area | Planned test | Expected |
+|---|---|---|
+| Owner | runtime direct INSERT, then a re-granted INSERT | trigger rejects (`current_user` is not migration/maintenance) |
+| Owner | completion function with missing/expired/revoked/consumed token | exception; no rows inserted |
+| Owner | completion function with a foreign membership / intent mismatch | exception; session not consumed |
+| Owner | function `OWNER TO`, `search_path`, `PUBLIC` revoke, runtime `SET ROLE nomi_maintenance` | owner is migration role; SET ROLE fails |
+| Precheck | B.1–B.8 each with one violating fixture | migration raises with count/sample and aborts |
+| Backfill | rerun D.1–D.3 twice | second run inserts/updates nothing; counts stable |
+| Backfill | version with NULL sha256, unknown pair, live job | not_scanned / unknown / pending; never clean |
+| Job | two `queued` jobs for one (version, provider) | unique violation |
+| Job | retry after terminal state | new attempt accepted |
+| Job | session job and legacy attachment job for the same version/provider | only one active job |
+| Callback | exact replay (same event id and body) | idempotent, state unchanged |
+| Callback | same event id, different body | exception / 409 |
+| Callback | second terminal event for a finished job | exception |
+| Callback | infected state then clean verdict from another attempt | exception unless maintenance |
+| Callback | stale lease, provider mismatch, digest mismatch | rejected |
+| Projection | callback updates all non-deleted attachments of the version | one canonical state, projections agree |
+| Relation | two targets, wrong target for type, duplicate (asset, type, target) | CHECK / unique violation |
+| Version | two appends with the same version_no | unique violation |
+| Reconciliation | G.1–G.3 against seeded drift | rows returned; no automatic repair |
+
+### 11.11 Revision 4 status
+
+Revision 4 closes the listed blockers at the design and DDL level only. Implementation remains **BLOCKED**: no DDL or migration has been executed, no scanner worker/provider exists, and every test in §10.13 and §11.10 is **NOT RUN**. Passing static review is not implementation or acceptance.
+
+**Status:** DESIGN REVIEW READY — implementation BLOCKED; all tests NOT RUN.
