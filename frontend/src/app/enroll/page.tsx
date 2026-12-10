@@ -154,7 +154,7 @@ export default function EnrollmentPage() {
       if (!item || typeof item !== "object" || Array.isArray(item)) return { value: String(item ?? "") };
       return Object.fromEntries(Object.entries(item as Record<string, unknown>).map(([key, entry]) => [
         key,
-        entry == null ? "" : String(entry),
+        entry == null ? "" : typeof entry === "object" ? `__NOMI_JSON__${JSON.stringify(entry)}` : String(entry),
       ]));
     });
   }
@@ -304,6 +304,7 @@ export default function EnrollmentPage() {
     const cleanRows = (listKey: string, requiredField: string) => (structuredDrafts[listKey] || [])
       .filter((row) => Boolean(row[requiredField]?.trim()))
       .map((row) => Object.fromEntries(Object.entries(row).map(([key, value]) => {
+        if (value.startsWith("__NOMI_JSON__")) return [key, JSON.parse(value.slice("__NOMI_JSON__".length))];
         if (["quantity"].includes(key)) return [key, value.trim() ? Number(value) : null];
         return [key, value.trim() || null];
       })));
