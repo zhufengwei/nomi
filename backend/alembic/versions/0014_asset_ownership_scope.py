@@ -13,10 +13,23 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.drop_constraint(
-        "file_asset_ownership_scope_check",
-        "file_asset",
-        type_="check",
+    op.execute(
+        """
+        DO $
+        DECLARE constraint_name text;
+        BEGIN
+            FOR constraint_name IN
+                SELECT conname
+                FROM pg_constraint
+                WHERE conrelid = 'file_asset'::regclass
+                  AND contype = 'c'
+                  AND pg_get_constraintdef(oid) ILIKE '%ownership_scope%'
+            LOOP
+                EXECUTE format('ALTER TABLE file_asset DROP CONSTRAINT %I', constraint_name);
+            END LOOP;
+        END
+        $;
+        """
     )
     op.create_check_constraint(
         "ck_file_asset_ownership_scope",
