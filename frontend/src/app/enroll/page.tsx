@@ -96,15 +96,7 @@ const textFields: Record<StepCode, { key: string; label: string; multiline?: boo
     { key: "site_photos_json", label: "现场图片说明（JSON 数组，可选）", multiline: true, placeholder: '["生产车间","仓储区域"]' },
   ],
 };
-const jsonFieldMap: Partial<Record<StepCode, { editor: string; payload: string }[]>> = {
-  products: [{ editor: "products_json", payload: "products" }],
-  equipment_capacity: [
-    { editor: "equipment_json", payload: "equipment" },
-    { editor: "capacity_records_json", payload: "capacity_records" },
-  ],
-  quality_qualification: [{ editor: "qualifications_json", payload: "qualifications" }],
-  site_media: [{ editor: "site_photos_json", payload: "site_photos" }],
-};
+
 
 export default function EnrollmentPage() {
   const { account, loading: authLoading, selectedEnterpriseId, organizations } = useAuth();
@@ -119,6 +111,7 @@ export default function EnrollmentPage() {
   });
   const [activeStep, setActiveStep] = useState<StepCode>("enterprise");
   const [draftValues, setDraftValues] = useState<Record<string, string>>({});
+  const [structuredDrafts, setStructuredDrafts] = useState<Record<string, Record<string, string>[]>>({});
   const [saving, setSaving] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -154,6 +147,18 @@ export default function EnrollmentPage() {
     return () => { active = false; };
   }, [message]);
 
+  function rowsFromPayload(value: unknown): Record<string, string>[] {
+    if (!Array.isArray(value)) return [];
+    return value.map((item) => {
+      if (typeof item === "string") return { value: item };
+      if (!item || typeof item !== "object" || Array.isArray(item)) return { value: String(item ?? "") };
+      return Object.fromEntries(Object.entries(item as Record<string, unknown>).map(([key, entry]) => [
+        key,
+        entry == null ? "" : String(entry),
+      ]));
+    });
+  }
+
   function hydrateDraft(step: StepCode, payload: Record<string, unknown>) {
     const values: Record<string, string> = {};
     for (const field of textFields[step]) {
@@ -161,16 +166,80 @@ export default function EnrollmentPage() {
       const value = payload[field.key];
       values[field.key] = typeof value === "string" ? value : value == null ? "" : String(value);
     }
-    for (const field of jsonFieldMap[step] || []) {
-      const value = payload[field.payload];
-      values[field.editor] = JSON.stringify(value ?? [], null, 2);
+    const lists: Record<string, Record<string, string>[]> = {};
+    if (step === "products") lists.products = rowsFromPayload(payload.products);
+    if (step === "equipment_capacity") {
+      lists.equipment = rowsFromPayload(payload.equipment);
+      lists.capacity_records = rowsFromPayload(payload.capacity_records);
     }
+    if (step === "quality_qualification") lists.qualifications = rowsFromPayload(payload.qualifications);
+    if (step === "site_media") lists.site_photos = rowsFromPayload(payload.site_photos);
     setDraftValues(values);
+    setStructuredDrafts((current) => ({ ...current, ...lists }));
+  }
+
+  function updateStructuredRow(listKey: string, index: number, patch: Record<string, string>) {
+    setStructuredDrafts((current) => ({
+      ...current,
+      [listKey]: (current[listKey] || []).map((row, rowIndex) => rowIndex === index ? { ...row, ...patch } : row),
+    }));
+  }
+
+  function addStructuredRow(listKey: string, defaults: Record<string, string>) {
+    setStructuredDrafts((current) => ({ ...current, [listKey]: [...(current[listKey] || []), defaults] }));
+  }
+
+  function removeStructuredRow(listKey: string, index: number) {
+    setStructuredDrafts((current) => ({
+      ...current,
+      [listKey]: (current[listKey] || []).filter((_, rowIndex) => rowIndex !== index),
+    }));
+  }
+
+  function renderStructuredList(
+    title: string,
+    listKey: string,
+    fields: { key: string; label: string }[],
+    defaults: Record<string, string>,
+  ) {
+    const rows = structuredDrafts[listKey] || [];
+    return (
+      <section className="structured-list-editor">
+        <div className="panel-toolbar">
+          <Typography.Title level={5}>{title}</Typography.Title>
+          <Button size="small" onClick={() => addStructuredRow(listKey, defaults)} disabled={!editable}>添加一项</Button>
+        </div>
+        {rows.map((row, index) => (
+          <div className="structured-list-row" key={`${listKey}-${index}`}>
+            <div className="panel-toolbar">
+              <Typography.Text strong>{title} {index + 1}</Typography.Text>
+              <Button type="link" danger size="small" disabled={!editable} onClick={() => removeStructuredRow(listKey, index)}>删除</Button>
+            </div>
+            <Row gutter={[12, 8]}>
+              {fields.map((field) => (
+                <Col xs={24} md={12} key={field.key}>
+                  <div className="invite-field">
+                    <Typography.Text>{field.label}</Typography.Text>
+                    <Input
+                      value={row[field.key] || ""}
+                      onChange={(event) => updateStructuredRow(listKey, index, { [field.key]: event.target.value })}
+                      disabled={!editable}
+                    />
+                  </div>
+                </Col>
+              ))}
+            </Row>
+          </div>
+        ))}
+        {!rows.length && <Typography.Text type="secondary">暂无记录，可按需添加。</Typography.Text>}
+      </section>
+    );
   }
 
   async function selectApplication(applicationId: string) {
     selectedIdRef.current = applicationId;
     setSelectedId(applicationId);
+    setStructuredDrafts({});
     setActiveStep("enterprise");
     setAppState({ applicationId, detail: null, attachments: [], loading: true, error: "" });
     try {
@@ -221,11 +290,22 @@ export default function EnrollmentPage() {
         if (value) payload[field.key] = value;
       }
     }
-    for (const field of jsonFieldMap[activeStep] || []) {
-      const raw = draftValues[field.editor]?.trim();
-      if (!raw) continue;
-      const parsed: unknown = JSON.parse(raw);
-      payload[field.payload] = parsed;
+    const cleanRows = (listKey: string, requiredField: string) => (structuredDrafts[listKey] || [])
+      .filter((row) => Boolean(row[requiredField]?.trim()))
+      .map((row) => Object.fromEntries(Object.entries(row).map(([key, value]) => {
+        if (["quantity"].includes(key)) return [key, value.trim() ? Number(value) : null];
+        return [key, value.trim() || null];
+      })));
+    if (activeStep === "products") payload.products = cleanRows("products", "product_name");
+    if (activeStep === "equipment_capacity") {
+      payload.equipment = cleanRows("equipment", "equipment_name");
+      payload.capacity_records = cleanRows("capacity_records", "quantity");
+    }
+    if (activeStep === "quality_qualification") {
+      payload.qualifications = (structuredDrafts.qualifications || []).map((row) => row.value?.trim()).filter(Boolean);
+    }
+    if (activeStep === "site_media") {
+      payload.site_photos = (structuredDrafts.site_photos || []).map((row) => row.value?.trim()).filter(Boolean);
     }
     return payload;
   }
@@ -236,7 +316,7 @@ export default function EnrollmentPage() {
     try {
       payload = buildPayload();
     } catch {
-      message.error("JSON 数组格式不正确，请检查括号、引号和逗号。");
+      message.error("资料字段格式不正确，请检查必填名称、数量和单位。");
       return;
     }
     setSaving(true);
@@ -393,7 +473,7 @@ export default function EnrollmentPage() {
                   </div>
                   {!editable && <Alert type="warning" showIcon message="当前申请已提交或已结束，资料只读。" />}
                   <Row gutter={[16, 12]}>
-                    {textFields[activeStep].map((field) => (
+                    {textFields[activeStep].filter((field) => !field.key.endsWith("_json")).map((field) => (
                       <Col xs={24} md={field.multiline ? 24 : 12} key={field.key}>
                         <div className="invite-field">
                           <Typography.Text strong>{field.label}</Typography.Text>
@@ -417,6 +497,39 @@ export default function EnrollmentPage() {
                       </Col>
                     ))}
                   </Row>
+                  {activeStep === "products" && renderStructuredList("产品", "products", [
+                    { key: "product_name", label: "产品名称（必填）" },
+                    { key: "category_name", label: "产品分类" },
+                    { key: "material", label: "材质" },
+                    { key: "brand_name", label: "品牌" },
+                    { key: "production_factory_name", label: "实际生产工厂" },
+                  ], { product_name: "", category_name: "", material: "", brand_name: "", production_factory_name: "" })}
+                  {activeStep === "equipment_capacity" && <>
+                    {renderStructuredList("设备登记", "equipment", [
+                      { key: "equipment_category", label: "设备类别" },
+                      { key: "equipment_name", label: "设备名称（必填）" },
+                      { key: "brand", label: "品牌" },
+                      { key: "model", label: "型号" },
+                      { key: "quantity", label: "数量" },
+                      { key: "equipment_status", label: "使用状态（in_use / idle / stopped / unknown）" },
+                    ], { equipment_category: "", equipment_name: "", brand: "", model: "", quantity: "1", equipment_status: "unknown" })}
+                    {renderStructuredList("产能记录", "capacity_records", [
+                      { key: "product_name", label: "对应产品" },
+                      { key: "capacity_type", label: "记录类型（normal / actual_output）" },
+                      { key: "quantity", label: "数量" },
+                      { key: "quantity_unit", label: "单位" },
+                      { key: "period_type", label: "周期（day / month / year / period）" },
+                      { key: "period_start", label: "周期开始日期" },
+                      { key: "period_end", label: "周期结束日期" },
+                      { key: "statistic_date", label: "统计日期" },
+                    ], { product_name: "", capacity_type: "normal", quantity: "", quantity_unit: "件", period_type: "month", period_start: "", period_end: "", statistic_date: "" })}
+                  </>}
+                  {activeStep === "quality_qualification" && renderStructuredList("质量资质", "qualifications", [
+                    { key: "value", label: "资质/证书名称" },
+                  ], { value: "" })}
+                  {activeStep === "site_media" && renderStructuredList("现场图片说明", "site_photos", [
+                    { key: "value", label: "图片说明（图片文件请在下方上传）" },
+                  ], { value: "" })}
                   <Divider />
                   <div className="attachment-toolbar">
                     <div><Typography.Title level={5}>本步骤附件</Typography.Title><Typography.Text type="secondary">PDF、JPEG、PNG，最大 20 MB；上传后须扫描 clean 才可下载。</Typography.Text></div>
