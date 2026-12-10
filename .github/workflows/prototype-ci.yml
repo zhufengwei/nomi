@@ -1,0 +1,53 @@
+name: Prototype CI
+
+on:
+  pull_request:
+    paths:
+      - "prototype/**"
+      - ".github/workflows/prototype-ci.yml"
+  push:
+    branches:
+      - "**"
+    paths:
+      - "prototype/**"
+      - ".github/workflows/prototype-ci.yml"
+
+jobs:
+  prototype:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Check prototype JavaScript syntax
+        run: |
+          node --check prototype/app.js
+          node --check prototype/api.js
+          node --check prototype/api.test.js
+          node --check prototype/company-application.js
+          node --check prototype/company-application.test.js
+          node --check prototype/review-ui.test.js
+          node prototype/api.test.js
+          node prototype/company-application.test.js
+          node prototype/review-ui.test.js
+      - name: Check whitespace errors
+        run: git diff --check
+      - name: Verify required prototype assets
+        run: |
+          test -s prototype/index.html
+          test -s prototype/styles.css
+          test -s prototype/app.js
+          test -s prototype/api.js
+          test -s prototype/company-application.js
+          test -s prototype/company-application.test.js
+          test -s prototype/review-ui.test.js
+          grep -q 'id="view"' prototype/index.html
+          grep -q 'id="main-nav"' prototype/index.html
+          grep -q 'function wizardStepContent' prototype/app.js
+          grep -q 'data-wizard-field' prototype/app.js
+          grep -q 'data-wizard-action="submit"' prototype/app.js
+          grep -q 'NomiCompanyPortal' prototype/app.js
+          grep -q 'NomiAdminPortal' prototype/app.js
+          grep -q 'data-review-action' prototype/app.js
+          grep -q 'renderReviewAttachments' prototype/app.js
