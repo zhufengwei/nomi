@@ -1093,6 +1093,24 @@ async def create_group_progress(
     await session.commit()
     async with session.begin():
         await _require_writer(session, account["id"], enterprise_id)
+        locked_group = await session.execute(
+            text(
+                """
+                SELECT status, quantity_unit
+                FROM group_production
+                WHERE id = :group_id AND enterprise_id = :enterprise_id
+                FOR UPDATE
+                """
+            ),
+            {"group_id": group_id, "enterprise_id": enterprise_id},
+        )
+        current_group = locked_group.mappings().one_or_none()
+        if current_group is None:
+            raise HTTPException(status_code=404, detail="Group production not found")
+        if current_group["status"] not in {"confirmed", "in_production", "completed"}:
+            raise HTTPException(status_code=409, detail="Production progress is not available in this group state")
+        if payload.quantity_unit is not None and payload.quantity_unit != current_group["quantity_unit"]:
+            raise HTTPException(status_code=422, detail="quantity_unit must match the group production unit")
         result = await session.execute(
             text(
                 """
