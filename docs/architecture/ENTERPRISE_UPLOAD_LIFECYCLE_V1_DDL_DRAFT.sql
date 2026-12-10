@@ -74,7 +74,19 @@
 -- ===========================================================================
 -- PART A — Preconditions and role topology
 -- ===========================================================================
--- Roles are created by backend/scripts/postgres-init-roles.sh (bootstrap):
+-- Role provisioning has TWO sources. The statement "all roles are created by
+-- backend/scripts/postgres-init-roles.sh" is NOT true for this base:
+--
+--   1) backend/scripts/postgres-init-roles.sh (PR #6 @ 4795a90) creates only
+--      nomi_migration, nomi_runtime and nomi_maintenance.
+--   2) nomi_scanner and nomi_operator are NOT created by that script. A
+--      controlled bootstrap change (extend the script, or a separately
+--      reviewed admin runbook) must create them BEFORE this migration runs.
+--      Passwords/credentials come from the deployment secret manager or
+--      environment at provisioning time; they are never written into SQL,
+--      this repository, or logs.
+--
+-- Role purposes:
 --   nomi_migration  LOGIN, owns schema objects and runs Alembic
 --   nomi_runtime    LOGIN, used by the API; NOT a member of nomi_maintenance
 --                   or nomi_scanner
@@ -83,7 +95,24 @@
 --                   callback service; the only role that may claim jobs or
 --                   apply verdicts
 --   nomi_operator   LOGIN, human break-glass login; never used by the API
+--
+-- Ownership of provisioning/rotation:
+--   * a database/role administrator (CREATEROLE or ADMIN OPTION) creates and
+--     rotates nomi_scanner and nomi_operator; the scanner service owner
+--     rotates the scanner credential in the secret manager;
+--   * the administrator grants/revokes nomi_maintenance -> nomi_operator and
+--     writes/revokes the maintenance_authorization window; the migration does
+--     neither;
+--   * the migration only asserts. It never creates a role or a password.
+--
 -- The DO block below asserts that topology instead of creating credentials.
+-- A fresh install that runs only the current script stops here with
+-- 'required roles missing' — the intended fail-closed gate until the
+-- bootstrap update ships.
+-- IMPLEMENTATION FOLLOW-UP (not part of this design-only PR): extend
+-- backend/scripts/postgres-init-roles.sh or add an equivalent controlled
+-- bootstrap, then run a fresh-install PG16 test "bootstrap -> migration
+-- precheck passes". All such tests are NOT RUN in this design.
 
 DO $$
 DECLARE
@@ -154,14 +183,19 @@ $$;
 -- bootstrap. The migration never grants or revokes role membership.
 --
 -- Bootstrap (run once by a superuser or a role with CREATEROLE/ADMIN OPTION,
--- before this migration; names are environment constants):
---   CREATE ROLE nomi_migration LOGIN;
---   CREATE ROLE nomi_runtime   LOGIN;
+-- before this migration; names are environment constants). The current
+-- postgres-init-roles.sh already creates the first three; the last two must be
+-- added by the controlled bootstrap change described above. Passwords are
+-- supplied from the secret manager/environment, not typed into this file.
+--   -- current script (backend/scripts/postgres-init-roles.sh @ PR #6):
+--   CREATE ROLE nomi_migration LOGIN PASSWORD <from secret manager>;
+--   CREATE ROLE nomi_runtime   LOGIN PASSWORD <from secret manager>;
 --   CREATE ROLE nomi_maintenance NOLOGIN;
---   CREATE ROLE nomi_scanner   LOGIN;   -- trusted callback/dispatcher service
---   CREATE ROLE nomi_operator  LOGIN;   -- human break-glass login
+--   -- NOT in the current script; required before this migration:
+--   CREATE ROLE nomi_scanner   LOGIN PASSWORD <from secret manager>;
+--   CREATE ROLE nomi_operator  LOGIN PASSWORD <from secret manager>;
 --   -- no membership for runtime; maintenance is used only through audited
---   -- SET ROLE by the migration owner, never by the API role.
+--   -- SET ROLE by the operator, never by the API role.
 --
 -- Privilege matrix (see the design document §11.12 and §11.17):
 --   role              login  createrole  member of maintenance  used by
@@ -1741,11 +1775,23 @@ CREATE TRIGGER trg_guard_scan_job_insert_delete
 -- already see, but cannot write a job row, choose a digest, or create a
 -- terminal/lease state. Idempotency is version-scoped and excludes attachment
 -- id, as in E.4.
+--
+-- TRUST BOUNDARY: p_asserted_actor_account_id is an APPLICATION-LAYER
+-- assertion supplied by the trusted API after it has authenticated the HTTP
+-- user. PostgreSQL only proves that the UUID belongs to some active writer of
+-- the version owner/application enterprise; it cannot prove that the UUID is
+-- the caller's authenticated principal, because the only database login here
+-- is the shared nomi_runtime role. A compromised runtime credential can pass
+-- any writer UUID it knows. This check limits accidental cross-tenant enqueue
+-- by a correct caller; it is NOT database-level caller authentication and must
+-- not be described as such. A DB-verified actor would require a separate
+-- enqueue service identity (like nomi_scanner) or a runtime-unforgeable signed
+-- assertion; that is out of scope for phase 1 and recorded as a residual.
 CREATE OR REPLACE FUNCTION nomi_enqueue_scan_job(
     p_file_asset_version_id uuid,
     p_attachment_id uuid,
     p_provider_id text,
-    p_actor_account_id uuid,
+    p_asserted_actor_account_id uuid,
     p_attempt_number integer DEFAULT 1
 ) RETURNS TABLE (scan_job_id uuid, job_created boolean)
 LANGUAGE plpgsql
@@ -1765,7 +1811,7 @@ BEGIN
     IF p_provider_id IS NULL OR btrim(p_provider_id) = '' THEN
         RAISE EXCEPTION 'provider id is required';
     END IF;
-    IF p_actor_account_id IS NULL THEN
+    IF p_asserted_actor_account_id IS NULL THEN
         RAISE EXCEPTION 'the acting account is required';
     END IF;
     IF p_attempt_number IS NULL OR p_attempt_number < 1 THEN
@@ -1789,17 +1835,19 @@ BEGIN
         RAISE EXCEPTION 'attachment does not belong to the requested version';
     END IF;
 
-    -- The caller must be a writer either for the version owner (file center,
-    -- product media) or for the application enterprise of a live attachment
-    -- (legacy supplier path). A runtime credential alone cannot enqueue scans
-    -- for an arbitrary tenant's version id.
+    -- The asserted actor must be a writer either for the version owner (file
+    -- center, product media) or for the application enterprise of a live
+    -- attachment (legacy supplier path). This is a consistency check on a
+    -- caller-supplied UUID, not proof that the HTTP principal is that account:
+    -- the shared nomi_runtime login cannot attest it. API authorization remains
+    -- the trust boundary for actor identity (see the comment above).
     IF NOT EXISTS (
         SELECT 1
         FROM file_asset_version v
         JOIN file_asset fa ON fa.id = v.file_asset_id
         JOIN enterprise_membership m
           ON m.enterprise_id = fa.owner_enterprise_id
-         AND m.user_account_id = p_actor_account_id
+         AND m.user_account_id = p_asserted_actor_account_id
          AND m.membership_status = 'active'
          AND m.membership_role IN ('owner', 'admin', 'editor')
         WHERE v.id = p_file_asset_version_id
@@ -1809,7 +1857,7 @@ BEGIN
         JOIN supplier_application sa ON sa.id = a.application_id
         JOIN enterprise_membership m
           ON m.enterprise_id = sa.enterprise_id
-         AND m.user_account_id = p_actor_account_id
+         AND m.user_account_id = p_asserted_actor_account_id
          AND m.membership_status = 'active'
          AND m.membership_role IN ('owner', 'admin', 'editor')
         WHERE a.file_asset_version_id = p_file_asset_version_id
