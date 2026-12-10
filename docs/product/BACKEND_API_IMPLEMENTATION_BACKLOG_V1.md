@@ -17,27 +17,30 @@
 
 ## 1. P0 — 产品媒体/图片 API
 
-**原因**：`product_image` 表与产品详情图片读取已存在，但未发现产品图片写入路由。初始 SQL 同时已有 `file_asset`、`file_asset_version`、`file_asset_relation`；实施前先解决两套文件结构的统一关系，不新增重复图片表。
+**状态（2026-12-10）**：已新增 `workbench_product_media.py` 初版，覆盖 upload-intent、clean asset 绑定、列表、caption/sort/main image 更新、解绑和受控内容读取；复用 file_asset/file_asset_version/file_asset_relation 与供应商申请附件扫描链路，不新建图片文件主表。
 
-### 建议接口
+### 当前接口
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| POST | `/workbench/products/{product_id}/images/upload-intents` | 创建产品图片上传意图 |
-| POST | `/workbench/products/{product_id}/images` | 将 clean 文件资产版本绑定到产品/型号/variant |
-| GET | `/workbench/products/{product_id}/images` | 获取图片列表 |
-| PATCH | `/workbench/products/{product_id}/images/{image_id}` | 更新 caption、sort_order、is_primary |
-| DELETE | `/workbench/products/{product_id}/images/{image_id}` | 解绑图片，不删除被其他对象引用的资产 |
+| POST | `/workbench/products/{id}/images/upload-intents` | 通过同企业供应商申请创建图片上传意图 |
+| POST | `/workbench/products/{id}/images` | 绑定 clean file_asset/version |
+| GET | `/workbench/products/{id}/images` | 查询 clean 图片 |
+| PATCH | `/workbench/products/{id}/images/{image_id}` | 修改 caption、sort_order、is_primary |
+| DELETE | `/workbench/products/{id}/images/{image_id}` | 解绑 |
+| GET | `/workbench/products/{id}/images/{image_id}/content` | 私有图片内容读取 |
 
-### 前置设计与规则
-- 先审查 `product_image.storage_key` 与 `file_asset/file_asset_version` 双轨问题；推荐统一以 file_asset/version 为文件真相源，product_image 保留展示属性并关联 asset/version。
-- 如果需调整 schema，新增向前兼容 migration，并定义现存 product_image 的存量迁移/回填方案；不能直接删旧字段或破坏历史图片。
-- 上传意图不能直接复用 `supplier_attachment_upload_intent`，因为它绑定 application_id/step_code；可复用底层上传安全服务，但必须有产品归属授权。
-- 绑定时校验资产属于当前企业、扫描状态 clean、文件未归档/隔离；model/variant 必须属于当前 product。
-- 每个产品最多一个主图；沿用现有 `uq_product_primary_image` 约束。
-- 图片披露范围继承产品目录授权；下载使用短期授权或受控代理，不返回永久公开对象存储地址。
+### 关键规则
+- 当前 upload-intent 必须关联同一企业的可编辑 supplier_application；上传复用申请附件上传路由和扫描队列。
+- 只接受 JPEG/PNG；绑定前必须 attachment_status=available、scan_status=clean、deleted_at IS NULL。
+- file_asset 必须 enterprise_owned 且未归档；version 必须属于该 asset。
+- 绑定事务内再次锁定并检查 clean 附件；不返回永久公开存储 URL。
+- 内容读取每次重新校验 active membership、product.enterprise_id、附件 clean/available 和资产归属。
+- 删除只解除 product_image 与 file_asset_relation 的业务绑定，不删除文件资产或原始申请附件。
+- 产品图片仍依赖企业供应商申请作为上传入口；后续统一文件中心完成后再解耦。
+- 生产对象存储与 scanner provider 的生产配置尚未完成，未扫描文件不可绑定。
 
 ### 验收
-跨企业产品 ID 无法绑定；pending/failed/unavailable 文件无法绑定或展示；主图唯一；解绑不破坏其他业务附件引用；旧图片数据可安全迁移并正常读取。
+新增 schema/路由和 PostgreSQL 集成测试；CI 通过后再标记后端初版通过。浏览器图片管理器、对象存储部署、扫描器生产回调仍待验收。
 
 ## 2. P0 — 企业成员管理 API
 
