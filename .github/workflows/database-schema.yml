@@ -4,14 +4,14 @@ on:
   push:
     branches: ["**"]
     paths:
-      - "docs/database/**"
+      - "backend/alembic/sql/**"
       - "docker-compose.yml"
       - "docker-compose.schema-test.yml"
       - ".github/workflows/database-schema.yml"
   pull_request:
     branches: ["**"]
     paths:
-      - "docs/database/**"
+      - "backend/alembic/sql/**"
       - "docker-compose.yml"
       - "docker-compose.schema-test.yml"
       - ".github/workflows/database-schema.yml"
@@ -44,11 +44,11 @@ jobs:
         run: |
           set -euo pipefail
           for file in \
-            docs/database/001_enterprise_factory_base.sql \
-            docs/database/002_product_catalog.sql \
-            docs/database/003_supplier_enrollment_capability_extension.sql \
-            docs/database/004_identity_geography_research_ai.sql \
-            docs/database/005_platform_operations_authorization.sql
+            backend/alembic/sql/0001_001_enterprise_factory_base.sql \
+            backend/alembic/sql/0002_002_product_catalog.sql \
+            backend/alembic/sql/0003_003_supplier_enrollment_capability_extension.sql \
+            backend/alembic/sql/0004_004_identity_geography_research_ai.sql \
+            backend/alembic/sql/0005_005_platform_operations_authorization.sql
           do
             echo "Applying $file"
             psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 -f "$file"
