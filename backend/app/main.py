@@ -15,8 +15,8 @@ from app.api.workbench_factories import router as workbench_factories_router
 from app.api.workbench_group_productions import router as workbench_group_productions_router
 from app.api.workbench_members import router as workbench_members_router
 from app.api.workbench_messages import router as workbench_messages_router
-from app.api.workbench_products import router as workbench_products_router
 from app.api.workbench_product_configuration import router as workbench_product_configuration_router
+from app.api.workbench_products import router as workbench_products_router
 from app.core.config import get_settings
 from app.db.session import dispose_engine
 
