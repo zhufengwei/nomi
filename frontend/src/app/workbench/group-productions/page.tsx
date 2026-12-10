@@ -2,11 +2,11 @@
 
 import {
   Alert, Button, DatePicker, Descriptions, Drawer, Input, InputNumber, List, Modal,
-  Select, Space, Spin, Table, Tag, Typography, message as antdMessage,
+  Select, Space, Spin, Table, Tag, Typography,
 } from "antd";
 import { App as AntApp } from "antd";
 import type { ColumnsType } from "antd/es/table";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
 import { useAuth } from "@/components/auth-provider";
 
@@ -34,6 +34,7 @@ interface GroupRow {
   my_participation_status?: string | null;
 }
 interface Participation {
+  participant_id: string;
   status: string;
   requested_quantity: string | number;
   quantity_unit: string;
@@ -97,7 +98,7 @@ const progressOptions = [
 ];
 
 export default function GroupProductionsPage() {
-  const { selectedEnterpriseId } = useAuth();
+  const { selectedEnterpriseId, organizations } = useAuth();
   const { message } = AntApp.useApp();
   const [state, setState] = useState<ListState>({ enterpriseId: null, items: [], error: "" });
   const [detailState, setDetailState] = useState<DetailState>({
@@ -110,7 +111,8 @@ export default function GroupProductionsPage() {
   const [products, setProducts] = useState<ProductOption[]>([]);
   const [productLoading, setProductLoading] = useState(false);
   const [selectedProductId, setSelectedProductId] = useState<string>();
-  const [productDetail, setProductDetail] = useState<ProductDetail | null>(null);
+  const [productDetailState, setProductDetailState] = useState<{ productId: string | null; detail: ProductDetail | null }>({ productId: null, detail: null });
+  const productDetail = productDetailState.productId === selectedProductId ? productDetailState.detail : null;
   const [factoryId, setFactoryId] = useState<string>();
   const [modelId, setModelId] = useState<string>();
   const [variantId, setVariantId] = useState<string>();
@@ -160,6 +162,8 @@ export default function GroupProductionsPage() {
   const detailLoading = detailMatches && detailState.loading;
   const detailError = detailMatches ? detailState.error : "";
   const isOwner = Boolean(detail && detail.enterprise_id === selectedEnterpriseId);
+  const currentOrganization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
+  const canWrite = ["owner", "admin", "editor"].includes(currentOrganization?.membership_role || "viewer");
 
   async function openGroup(groupId: string) {
     if (!selectedEnterpriseId) return;
@@ -246,9 +250,9 @@ export default function GroupProductionsPage() {
       const result = await apiFetch<ProductDetail>(
         `workbench/products/${productId}?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`,
       );
-      setProductDetail(result);
+      setProductDetailState((currentState) => currentState.productId === productId ? { productId, detail: result } : currentState);
     } catch (reason) {
-      setProductDetail(null);
+      setProductDetailState((currentState) => currentState.productId === productId ? { productId, detail: null } : currentState);
       message.error(apiErrorMessage(reason));
     }
   }
@@ -280,7 +284,7 @@ export default function GroupProductionsPage() {
       });
       setCreateOpen(false);
       setSelectedProductId(undefined);
-      setProductDetail(null);
+      setProductDetailState({ productId: null, detail: null });
       await loadGroups(selectedEnterpriseId);
       message.success("拼单草稿已创建");
     } catch (reason) {
@@ -419,7 +423,7 @@ export default function GroupProductionsPage() {
           <Typography.Title level={2}>生产拼单</Typography.Title>
           <Typography.Paragraph>发起同款产品拼单、提交参与意向，并跟踪订单与企业申报的生产进度。</Typography.Paragraph>
         </div>
-        <Button type="primary" onClick={() => void openCreate()}>发起拼单</Button>
+        {canWrite && <Button type="primary" onClick={() => void openCreate()}>发起拼单</Button>}
       </div>
       {error && <Alert className="page-error" type="error" showIcon message={error} />}
       <div className="content-panel">
@@ -534,16 +538,16 @@ export default function GroupProductionsPage() {
               { key: "delivery", label: "预计交期", children: detail.expected_delivery_date || "未设置" },
             ]} />
             <Space wrap>
-              {isOwner && detail.status === "draft" && <Button type="primary" loading={busy} onClick={() => void runGroupAction("publish")}>发布拼单</Button>}
-              {isOwner && detail.status === "target_reached" && <Button type="primary" loading={busy} onClick={() => void runGroupAction("confirm")}>确认成团</Button>}
-              {isOwner && detail.status === "confirmed" && <Button type="primary" loading={busy} onClick={() => void runGroupAction("start-production")}>开始生产</Button>}
-              {isOwner && detail.status === "in_production" && <Button type="primary" loading={busy} onClick={() => void runGroupAction("complete")}>标记拼单完成</Button>}
-              {isOwner && ["draft", "open", "target_reached", "confirmed"].includes(detail.status) && <Button danger loading={busy} onClick={() => void runGroupAction("cancel")}>取消拼单</Button>}
-              {!isOwner && detail.status === "open" && !detail.my_participation && <Button type="primary" onClick={() => openJoin(detail)}>提交参与意向</Button>}
-              {!isOwner && detail.my_participation?.status === "pending" && <Button danger loading={busy} onClick={() => void runGroupAction("participants/" + (detailState.detail?.my_participation ? "self" : "") + "/withdraw")}>撤回意向</Button>}
-              {isOwner && ["confirmed", "in_production", "completed"].includes(detail.status) && <Button onClick={() => setProgressOpen(true)}>记录生产进度</Button>}
+              {isOwner && canWrite && detail.status === "draft" && <Button type="primary" loading={busy} onClick={() => void runGroupAction("publish")}>发布拼单</Button>}
+              {isOwner && canWrite && detail.status === "target_reached" && <Button type="primary" loading={busy} onClick={() => void runGroupAction("confirm")}>确认成团</Button>}
+              {isOwner && canWrite && detail.status === "confirmed" && <Button type="primary" loading={busy} onClick={() => void runGroupAction("start-production")}>开始生产</Button>}
+              {isOwner && canWrite && detail.status === "in_production" && <Button type="primary" loading={busy} onClick={() => void runGroupAction("complete")}>标记拼单完成</Button>}
+              {isOwner && canWrite && ["draft", "open", "target_reached", "confirmed"].includes(detail.status) && <Button danger loading={busy} onClick={() => void runGroupAction("cancel")}>取消拼单</Button>}
+              {!isOwner && canWrite && detail.status === "open" && !detail.my_participation && <Button type="primary" onClick={() => openJoin(detail)}>提交参与意向</Button>}
+              {!isOwner && canWrite && detail.my_participation?.status === "pending" && <Button danger loading={busy} onClick={() => void runGroupAction(`participants/${detail.my_participation?.participant_id}/withdraw`)}>撤回意向</Button>}
+              {isOwner && canWrite && ["confirmed", "in_production", "completed"].includes(detail.status) && <Button onClick={() => setProgressOpen(true)}>记录生产进度</Button>}
             </Space>
-            {isOwner && (
+            {isOwner && canWrite && (
               <section>
                 <Typography.Title level={5}>参与企业意向</Typography.Title>
                 <List
