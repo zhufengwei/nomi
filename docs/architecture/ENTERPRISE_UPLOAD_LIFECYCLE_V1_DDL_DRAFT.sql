@@ -25,6 +25,13 @@
 --   M4    reconciliation queries in PART F.
 --   N3    UNIQUE (file_asset_id, version_no).
 --
+-- Revision 4 repair (CLAUDE-PR8-REV4-BACKFILL-REPAIR-001, 2026-12-11):
+--   D.3 previously used attachment_status = 'unavailable', which is not in the
+--   real 0003 CHECK domain. D.3 is rewritten against the actual values
+--   (pending_validation, available, quarantined, rejected, deleted,
+--   legacy_unverified); prechecks B.9-B.11 assert the domain, reject NULL
+--   statuses and reject 'deleted' without deleted_at.
+--
 -- Every test implied by this file is NOT RUN. No database was connected.
 
 -- ===========================================================================
@@ -336,6 +343,96 @@ BEGIN
 END;
 $$;
 
+-- B.9 the attachment status CHECK domains must equal the revision-4 mapping
+-- assumptions exactly. If a future migration adds/removes a value, this aborts
+-- instead of silently mapping rows to unknown. The expected sets are the 0003
+-- domains; there is no attachment_status 'unavailable'.
+DO $$
+DECLARE
+    attachment_def text;
+    scan_def text;
+    attachment_values text[];
+    scan_values text[];
+BEGIN
+    SELECT pg_get_constraintdef(oid) INTO attachment_def
+    FROM pg_constraint
+    WHERE conrelid = 'supplier_application_attachment'::regclass
+      AND conname = 'ck_supplier_attachment_status';
+    SELECT pg_get_constraintdef(oid) INTO scan_def
+    FROM pg_constraint
+    WHERE conrelid = 'supplier_application_attachment'::regclass
+      AND conname = 'ck_supplier_attachment_scan_status';
+
+    IF attachment_def IS NULL OR scan_def IS NULL THEN
+        RAISE EXCEPTION 'attachment status CHECK constraints are missing';
+    END IF;
+
+    -- Collect the quoted literals in the CHECK definition, sorted.
+    SELECT array_agg(m[1] ORDER BY m[1]) INTO attachment_values
+    FROM regexp_matches(attachment_def, $re$'([^']+)'$re$, 'g') AS m;
+    SELECT array_agg(m[1] ORDER BY m[1]) INTO scan_values
+    FROM regexp_matches(scan_def, $re$'([^']+)'$re$, 'g') AS m;
+
+    IF attachment_values IS DISTINCT FROM
+       ARRAY['available', 'deleted', 'legacy_unverified',
+             'pending_validation', 'quarantined', 'rejected']::text[] THEN
+        RAISE EXCEPTION
+            'attachment_status CHECK domain differs from the revision-4 mapping assumption: % (values = %)',
+            attachment_def, attachment_values;
+    END IF;
+
+    IF scan_values IS DISTINCT FROM
+       ARRAY['clean', 'error', 'infected', 'not_scanned',
+             'pending', 'unknown']::text[] THEN
+        RAISE EXCEPTION
+            'scan_status CHECK domain differs from the revision-4 mapping assumption: % (values = %)',
+            scan_def, scan_values;
+    END IF;
+END;
+$$;
+
+-- B.10 no projected attachment may carry a NULL status (defensive; columns are
+-- currently NOT NULL).
+DO $$
+DECLARE
+    bad integer;
+BEGIN
+    SELECT count(*) INTO bad
+    FROM supplier_application_attachment
+    WHERE file_asset_version_id IS NOT NULL
+      AND (scan_status IS NULL OR attachment_status IS NULL);
+    IF bad > 0 THEN
+        RAISE EXCEPTION '% attachment row(s) have a NULL scan/attachment status', bad;
+    END IF;
+END;
+$$;
+
+-- B.11 'deleted' status without deleted_at is an inconsistent projection. Rows
+-- with deleted_at are excluded from the backfill; rows without it must not claim
+-- to be deleted.
+DO $$
+DECLARE
+    bad integer;
+    sample text;
+BEGIN
+    WITH invalid AS (
+        SELECT id
+        FROM supplier_application_attachment
+        WHERE file_asset_version_id IS NOT NULL
+          AND attachment_status = 'deleted'
+          AND deleted_at IS NULL
+    )
+    SELECT count(*), string_agg(id::text, ',' ORDER BY id)
+      INTO bad, sample
+    FROM (SELECT * FROM invalid ORDER BY id LIMIT 20) s;
+    IF bad > 0 THEN
+        RAISE EXCEPTION
+            'deleted projection precheck failed for % row(s); sample = %',
+            bad, sample;
+    END IF;
+END;
+$$;
+
 -- ===========================================================================
 -- PART C — Schema changes (ordered; each step is its own Alembic revision)
 -- ===========================================================================
@@ -551,10 +648,21 @@ WHERE v.id = counted.file_asset_version_id
   AND v.detected_mime_type IS NULL;
 
 -- D.3 canonical scan-state backfill.
--- Exactly one distinct pair per version is guaranteed by precheck B.3. A
--- version with no attachment is not_scanned/unavailable unless a live job
--- exists, in which case it is pending/unavailable. NULL version digest can
--- never become clean. ON CONFLICT DO NOTHING makes reruns idempotent.
+-- Uses the real 0003 CHECK domains (asserted by B.9):
+--   attachment_status: pending_validation | available | quarantined |
+--                      rejected | deleted | legacy_unverified
+--   scan_status:       not_scanned | pending | clean | infected | error | unknown
+-- There is no attachment_status value 'unavailable'; revision 3 incorrectly
+-- assumed one and mapped those branches to unknown. The mapping table below is
+-- exhaustive for recognized pairs and defaults every unrecognized pair to
+-- unknown/unavailable (never clean).
+-- B.3 guarantees one distinct pair per version; a version with more than one
+-- pair is mapped to unknown/unavailable here and is a hard blocker in B.3.
+-- Deleted projections (deleted_at IS NOT NULL) are excluded; a 'deleted'
+-- status without deleted_at is rejected by B.11. A version with no attachment
+-- is not_scanned/unavailable unless a live job exists, then pending/unavailable.
+-- NULL version digest can never become clean. ON CONFLICT DO NOTHING makes
+-- reruns idempotent.
 WITH pairs AS (
     SELECT DISTINCT file_asset_version_id, scan_status, attachment_status
     FROM supplier_application_attachment
@@ -564,40 +672,73 @@ WITH pairs AS (
     SELECT file_asset_version_id, scan_status, attachment_status,
            count(*) OVER (PARTITION BY file_asset_version_id) AS pair_count
     FROM pairs
+), unique_pairs AS (
+    SELECT file_asset_version_id, scan_status, attachment_status
+    FROM counted
+    WHERE pair_count = 1
+), conflicting AS (
+    SELECT DISTINCT file_asset_version_id
+    FROM counted
+    WHERE pair_count > 1
 ), live_job AS (
     SELECT DISTINCT file_asset_version_id
     FROM supplier_attachment_scan_job
     WHERE status IN ('queued', 'submitted')
+), mapping(scan_status, attachment_status, canonical_scan, canonical_availability) AS (
+    VALUES
+        ('clean',       'available',          'clean',       'available'),
+        ('infected',    'quarantined',        'infected',    'quarantined'),
+        -- An infected verdict stays infected/quarantined even when the legacy
+        -- attachment projection was not updated to quarantined. Quarantine is
+        -- the fail-closed container; it never exposes the version.
+        ('infected',    'pending_validation', 'infected',    'quarantined'),
+        ('infected',    'available',          'infected',    'quarantined'),
+        ('infected',    'rejected',           'infected',    'quarantined'),
+        ('infected',    'legacy_unverified',  'infected',    'quarantined'),
+        ('infected',    'deleted',            'infected',    'quarantined'),
+        ('pending',     'pending_validation', 'pending',     'unavailable'),
+        ('error',       'pending_validation', 'error',       'unavailable'),
+        ('not_scanned', 'pending_validation', 'not_scanned', 'unavailable'),
+        ('unknown',     'pending_validation', 'unknown',     'unavailable'),
+        ('not_scanned', 'legacy_unverified',  'not_scanned', 'unavailable'),
+        ('unknown',     'legacy_unverified',  'unknown',     'unavailable'),
+        ('not_scanned', 'rejected',           'unknown',     'unavailable'),
+        ('error',       'rejected',           'unknown',     'unavailable'),
+        ('unknown',     'rejected',           'unknown',     'unavailable'),
+        ('not_scanned', 'deleted',            'unknown',     'unavailable'),
+        ('error',       'deleted',            'unknown',     'unavailable'),
+        ('unknown',     'deleted',            'unknown',     'unavailable')
 )
 INSERT INTO file_asset_version_scan_state
     (file_asset_version_id, scan_status, availability_status, policy_code, updated_at)
 SELECT v.id,
        CASE
            WHEN v.sha256 IS NULL THEN 'not_scanned'
-           WHEN c.file_asset_version_id IS NULL AND l.file_asset_version_id IS NOT NULL THEN 'pending'
-           WHEN c.file_asset_version_id IS NULL THEN 'not_scanned'
-           WHEN c.scan_status = 'clean' AND c.attachment_status = 'available' THEN 'clean'
-           WHEN c.scan_status = 'infected' AND c.attachment_status = 'quarantined' THEN 'infected'
-           WHEN c.scan_status = 'pending' AND c.attachment_status = 'unavailable' THEN 'pending'
-           WHEN c.scan_status = 'error' AND c.attachment_status = 'unavailable' THEN 'error'
-           WHEN c.scan_status = 'not_scanned' AND c.attachment_status = 'unavailable' THEN 'not_scanned'
-           ELSE 'unknown'
+           WHEN cf.file_asset_version_id IS NOT NULL THEN 'unknown'
+           WHEN u.file_asset_version_id IS NULL
+            AND l.file_asset_version_id IS NOT NULL THEN 'pending'
+           WHEN u.file_asset_version_id IS NULL THEN 'not_scanned'
+           ELSE COALESCE(m.canonical_scan, 'unknown')
        END,
        CASE
            WHEN v.sha256 IS NOT NULL
-            AND c.scan_status = 'clean'
-            AND c.attachment_status = 'available' THEN 'available'
-           WHEN c.scan_status = 'infected'
-            AND c.attachment_status = 'quarantined' THEN 'quarantined'
+            AND m.canonical_availability = 'available' THEN 'available'
+           WHEN v.sha256 IS NOT NULL
+            AND m.canonical_availability = 'quarantined' THEN 'quarantined'
            ELSE 'unavailable'
        END,
        'default_v1',
        now()
 FROM file_asset_version v
-LEFT JOIN counted c
-  ON c.file_asset_version_id = v.id
- AND c.pair_count = 1
-LEFT JOIN live_job l ON l.file_asset_version_id = v.id
+LEFT JOIN unique_pairs u
+  ON u.file_asset_version_id = v.id
+LEFT JOIN conflicting cf
+  ON cf.file_asset_version_id = v.id
+LEFT JOIN mapping m
+  ON m.scan_status = u.scan_status
+ AND m.attachment_status = u.attachment_status
+LEFT JOIN live_job l
+  ON l.file_asset_version_id = v.id
 ON CONFLICT (file_asset_version_id) DO NOTHING;
 
 -- ===========================================================================
@@ -1134,6 +1275,10 @@ HAVING s.scan_status IS NULL
         AND NOT (array_agg(DISTINCT a.scan_status) FILTER (WHERE a.id IS NOT NULL) = ARRAY['clean']::varchar[]))
     OR (s.scan_status = 'infected'
         AND NOT (array_agg(DISTINCT a.attachment_status) FILTER (WHERE a.id IS NOT NULL) = ARRAY['quarantined']::varchar[]))
+    -- Fail-closed rows: a version with attachments but an unknown canonical
+    -- scan state came from an unrecognized or conflicting pair in D.3 and must
+    -- be reviewed before readers are enabled.
+    OR (s.scan_status = 'unknown' AND count(a.id) > 0)
 ORDER BY v.id;
 
 -- G.2 product images whose canonical binding no longer validates.
