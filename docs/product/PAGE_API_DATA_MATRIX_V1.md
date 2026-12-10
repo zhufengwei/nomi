@@ -59,8 +59,8 @@
 | WB-02 | 企业搜索 | `GET /workbench/search` | enterprise、factory、product、directory visibility | API 已有；筛选/分页/字段可见性需浏览器验收 |
 | WB-03 | 搜索详情 | 当前有搜索结果和目录资料接口；无独立完整企业详情路由证据 | directory profile、企业/工厂/产品公开字段 | 部分/缺失：不得用前端拼出未授权字段 |
 | WB-04 | 产品列表 | `GET /workbench/products` | product、product_factory | API 已有 |
-| WB-05 | 产品新建/编辑 | `POST/PUT /workbench/products` | product、category、factory relation、models、variants、specifications、MOQs、price tiers | API 已有；创建模型支持完整嵌套结构；PUT 更新模型当前只含产品基础字段，图片媒体关联待开发/核对 |
-| WB-06~07 | 产品详情、型号规格 | `GET /workbench/products/{id}` | product model/variant/specification/MOQ/price tier | 后端请求模型已支持型号、variant、灵活规格、MOQ 与价格阶梯；需继续核对 GET 响应及 PUT 更新是否完整覆盖这些子对象 |
+| WB-05 | 产品新建/编辑 | `POST/PUT /workbench/products`；`PUT /{id}/structure`；`PUT /{id}/commercial-terms` | product、category、factory relation、models、variants、specifications、MOQs、price tiers | **部分已实现**：新增版本保护的结构与商业条款编辑 API；产品图片写接口仍缺 |
+| WB-06~07 | 产品详情、型号规格 | `GET /workbench/products/{id}`；`PUT /{id}/structure`；`PUT /{id}/commercial-terms` | product model/variant/specification/MOQ/price tier | **初版已实现**：稳定 ID、版本冲突和引用保护已覆盖；待 CI/浏览器 E2E |
 | WB-08~09 | 合作消息收件箱/详情 | `GET /workbench/messages`、`GET /{conversation_id}` | conversation、message | API 已有 |
 | WB-10 | 发起合作请求 | `POST /workbench/messages` | conversation、participant、message | API 已有；真实接收方权限、去重和业务关联需 E2E 验证 |
 | WB-11~13 | 生产拼单 | `workbench_group_productions.py` 已注册，覆盖拼单、参与意向、订单、状态迁移、进度 | 0013 已创建四张业务表 | **初版已实现**：待 CI、PostgreSQL 端到端、并发和租户隔离验收 |
@@ -100,7 +100,7 @@
 | P1 | 组织成员管理 API 初版已实现，待浏览器 E2E | WB-22~24 | 补齐页面、错误状态与权限联调；未来再扩展未注册邮箱邀请/邮件投递 |
 | P1 | 通用企业文件中心 API 未见 | WB-20~21 | 定义文件归属、授权、版本、扫描和下载范围 |
 | P1 | 企业搜索详情 API 不完整 | WB-03 | 明确可见字段、详情权限、产品和工厂关联数据 |
-| P1 | 产品型号/规格/MOQ UI 与 API 完整度待核 | WB-06~07 | 对照数据库约束与请求/响应模型做字段级核对 |
+| P1 | 产品配置 API 初版已实现；UI 与图片 API 待开发 | WB-05~07 | 完成产品结构/商业条款编辑器；图片 API 需先统一文件资产关系 |
 | P1 | 平台运营 dashboard/供应商管理 API 缺失 | ADM-01、ADM-09~12 | 定义真实统计口径和平台管理边界 |
 | P2 | 审计查询 API 未见 | ADM-14 | 提供按操作者、动作、对象、时间过滤的只读查询 |
 | P2 | 联系需求提交 API 未见 | PUB-05 | 确认官网表单的接收、反垃圾和隐私告知方式 |
