@@ -112,6 +112,7 @@ export default function EnrollmentPage() {
   const [activeStep, setActiveStep] = useState<StepCode>("enterprise");
   const [draftValues, setDraftValues] = useState<Record<string, string>>({});
   const [structuredDrafts, setStructuredDrafts] = useState<Record<string, Record<string, string>[]>>({});
+  const [stepDraftCache, setStepDraftCache] = useState<Record<StepCode, { values: Record<string, string>; structured: Record<string, Record<string, string>[]> }>>({} as Record<StepCode, { values: Record<string, string>; structured: Record<string, Record<string, string>[]> }>);
   const [saving, setSaving] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -159,7 +160,13 @@ export default function EnrollmentPage() {
     });
   }
 
-  function hydrateDraft(step: StepCode, payload: Record<string, unknown>) {
+  function hydrateDraft(step: StepCode, payload: Record<string, unknown>, force = false) {
+    const cached = !force ? stepDraftCache[step] : undefined;
+    if (cached) {
+      setDraftValues(cached.values);
+      setStructuredDrafts((current) => ({ ...current, ...cached.structured }));
+      return;
+    }
     const values: Record<string, string> = {};
     for (const field of textFields[step]) {
       if (field.key.endsWith("_json")) continue;
@@ -247,11 +254,14 @@ export default function EnrollmentPage() {
     );
   }
 
-  async function selectApplication(applicationId: string) {
+  async function selectApplication(applicationId: string, preserveDrafts = false) {
     selectedIdRef.current = applicationId;
     setSelectedId(applicationId);
-    setStructuredDrafts({});
-    setActiveStep("enterprise");
+    if (!preserveDrafts) {
+      setStructuredDrafts({});
+      setStepDraftCache({} as Record<StepCode, { values: Record<string, string>; structured: Record<string, Record<string, string>[]> }>);
+      setActiveStep("enterprise");
+    }
     setAppState({ applicationId, detail: null, attachments: [], loading: true, error: "" });
     try {
       const [detail, attachments] = await Promise.all([
@@ -264,7 +274,7 @@ export default function EnrollmentPage() {
       const step = next?.key || "enterprise";
       setActiveStep(step);
       const saved = detail.steps.find((item) => item.step_code === step);
-      hydrateDraft(step, saved?.draft_payload || {});
+      hydrateDraft(step, saved?.draft_payload || {}, !preserveDrafts);
     } catch (reason) {
       if (selectedIdRef.current === applicationId) {
         setAppState({ applicationId, detail: null, attachments: [], loading: false, error: apiErrorMessage(reason) });
@@ -287,9 +297,29 @@ export default function EnrollmentPage() {
   }
 
   function changeStep(step: StepCode) {
+    setStepDraftCache((current) => ({
+      ...current,
+      [activeStep]: {
+        values: draftValues,
+        structured: Object.fromEntries(
+          Object.entries(structuredDrafts).filter(([key]) =>
+            (activeStep === "products" && key === "products")
+            || (activeStep === "equipment_capacity" && ["equipment", "capacity_records"].includes(key))
+            || (activeStep === "quality_qualification" && key === "qualifications")
+            || (activeStep === "site_media" && key === "site_photos"),
+          ),
+        ),
+      },
+    }));
     setActiveStep(step);
-    const saved = appState.detail?.steps.find((item) => item.step_code === step);
-    hydrateDraft(step, saved?.draft_payload || {});
+    const cached = stepDraftCache[step];
+    if (cached) {
+      setDraftValues(cached.values);
+      setStructuredDrafts((current) => ({ ...current, ...cached.structured }));
+    } else {
+      const saved = appState.detail?.steps.find((item) => item.step_code === step);
+      hydrateDraft(step, saved?.draft_payload || {}, true);
+    }
     setSelectedFile(null);
   }
 
@@ -360,7 +390,7 @@ export default function EnrollmentPage() {
         method: "PUT",
         body: JSON.stringify({ payload, step_status: stepStatus }),
       });
-      await selectApplication(selectedId);
+      await selectApplication(selectedId, true);
       message.success(stepStatus === "complete" ? "该步骤已标记完成" : "草稿已保存");
     } catch (reason) {
       message.error(apiErrorMessage(reason));
