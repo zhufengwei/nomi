@@ -104,3 +104,12 @@ a { color: inherit; text-decoration: none; }
 @media (max-width: 720px) {
   .spec-editor-row { grid-template-columns: 1fr; }
 }
+
+.platform-page { max-width: 1480px; margin: 0 auto; padding: 28px 32px 48px; }
+.platform-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; margin-bottom: 24px; }
+.platform-header .ant-typography { margin-bottom: 8px; }
+.json-preview { max-height: 520px; overflow: auto; padding: 16px; border: 1px solid #e6eaf0; background: #f7f9fc; color: #26364a; font-size: 12px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 768px) {
+  .platform-page { padding: 18px 14px 32px; }
+  .platform-header { flex-direction: column; }
+}
