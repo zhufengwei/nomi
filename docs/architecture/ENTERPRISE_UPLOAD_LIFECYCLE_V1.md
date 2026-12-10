@@ -43,6 +43,27 @@ The current implementation on the branch above shows:
 
 These code paths explain why a product upload is coupled to an editable application and why a clean version currently needs an attachment association. This document does not claim a live database was inspected.
 
+### 2.1 Database and worker audit findings (static source inspection)
+
+The following findings were verified against the Alembic revisions and SQL/API code on `design/page-inventory-v1`. They are repository-source facts, not live-database observations.
+
+4. **The current version row is object metadata, not a scan-state owner.** The bootstrap definition of `file_asset_version` contains `id`, `file_asset_id`, `version_no`, `storage_key`, `sha256`, `byte_size`, and `created_at`; it has no scan verdict, availability, provider, or verification timestamp.
+5. **The attachment is structurally embedded in the scan queue.** Revision `0006_attachment_scan_jobs` makes `supplier_attachment_scan_job` reference the composite `(attachment_id, file_asset_version_id)` on `supplier_application_attachment`. `enqueue_scan_job()` inserts by selecting an eligible attachment row and checks its pending status. A session-only upload cannot enter this queue without creating an attachment.
+6. **Callback state transitions are attachment-first.** `ScannerCallback` requires `attachment_id`; the callback locks the job, checks a live dispatch lease, then locks and updates the matching attachment. Clean becomes `available/clean`, malicious becomes `quarantined/infected`, and error remains unavailable. Event ID, body hash, timestamp, provider, version, checksum and live lease are checked.
+7. **Dispatch/retry state is already durable and bounded.** Revisions `0006`–`0008` add idempotency keys, callback evidence, dispatch attempts and expiring leases. The same attempt retains its idempotency key on delivery retry; expired leases can be reclaimed. The new design must reuse these semantics, not introduce a parallel worker.
+8. **File-center reads are also attachment-dependent.** In `workbench_files.py`, clean-version selection, version status projections and content download join `supplier_application_attachment`; the asset ownership query can also infer direct enterprise ownership from an application attachment. Removing the attachment dependency only from product media would leave the file center inconsistent.
+9. **Product-image referential integrity is indirect.** The bootstrap `product_image` table stores a unique `storage_key` and product/model/variant IDs, but no `file_asset_id` or `file_asset_version_id` FK. The API resolves versions by matching storage keys and separately inserts a `file_asset_relation`. The migration must preserve this legacy contract while designing a durable asset/version relation; do not assume the current table already enforces it.
+10. **Asset relations are asset-scoped, not version-scoped.** `file_asset_relation` has a file asset FK and one nullable target among enterprise/factory/product, but no version FK. The relation target's ownership is checked in API code. New product media binding must explicitly preserve target ownership and version identity.
+11. **Upload sessions must retain the current content-validation controls.** The existing upload path streams with a configured byte cap, detects PDF/JPEG/PNG from file signatures, checks actual size/MIME/optional SHA-256 against the intent, and supports exact-content replay without duplicating an attachment. A new session path must preserve equivalent controls and storage cleanup behavior.
+
+### 2.2 Consequence for the target design
+
+The audit rules out a direct refactor that merely removes `application_id` from the HTTP request. Three attachment dependencies must be migrated together: (a) scan-job subject/enqueue, (b) callback state transition and legacy projection, and (c) file-center/product-media clean-version and ownership queries.
+
+The current source does **not** support treating `file_asset_version` as the scan-state source of truth without a schema change. The preferred design candidate is a dedicated, uniquely version-scoped scan-state record (one authoritative state per immutable version under the configured scan policy), while `supplier_attachment_scan_job` becomes version-bound and retains delivery/retry/callback evidence. Existing attachment status remains a transactional compatibility projection for legacy supplier-application screens. The exact table shape, handling of multiple scanner providers, and retry/terminal-state policy remain design decisions for a separate schema review; no DDL is approved by this document.
+
+The file-center visibility model must also remain distinct from scan approval. The current PR #6 branch introduces explicit `private`, `restricted`, and `shared` visibility behavior; shared reads require the explicit shared state plus active factory/cooperation relationships. A clean scan never grants sharing. New version-level authorization must combine asset owner scope, explicit relation, active membership/cooperation, and the asset owner's visibility policy.
+
 ## 3. Target domain model
 
 ### 3.1 Enterprise upload session
@@ -67,7 +88,7 @@ A scan job must be addressable by the immutable `file_asset_version_id` and bind
 
 Before implementation, decide one canonical state owner for scan verdict and availability. Preferred rule:
 
-- file asset version (or a dedicated version-scan result row) owns the authoritative scan state;
+- a dedicated version-scan result row should own the authoritative scan state (the existing `file_asset_version` row has no scan columns);
 - scan job owns dispatch/lease/retry/callback delivery state;
 - `supplier_application_attachment` keeps legacy attachment/business status for existing application screens, updated transactionally as a compatibility projection;
 - product media and file-center reads query the canonical version state plus enterprise ownership/visibility, never infer clean status from the mere existence of an attachment.
@@ -99,10 +120,10 @@ Do not rewrite historical attachment rows destructively. Any backfill must be re
 
 ### Phase A — schema and worker inventory (read-only gate)
 
-Before choosing DDL, enumerate:
-- all Alembic revisions and exact definitions/FKs/indexes for upload intents, attachments, scan jobs, file assets, versions, relations, and product images;
-- every scan enqueue, claim/lease, retry, callback, timeout/recovery, and cleanup path;
-- every file read/list/download route and its ownership/visibility checks;
+Before choosing DDL, complete and attach the already-started inventory, including:
+- all Alembic revisions and exact definitions/FKs/indexes for upload intents, attachments, scan jobs, file assets, versions, relations, and product images (the source inspection above is a baseline, not a live catalog audit);
+- every scan enqueue, claim/lease, retry, callback, timeout/recovery, and cleanup path (including every caller of `enqueue_scan_job()` and orphan-object cleanup);
+- every file read/list/download route and its ownership/visibility checks, including shared factory/cooperation paths and product-image content;
 - storage adapter behavior and orphan-object cleanup;
 - existing tests and CI jobs.
 
@@ -110,7 +131,7 @@ Produce a source-to-target state matrix and row-count/backfill plan. No producti
 
 ### Phase B — additive schema
 
-Add enterprise upload sessions and version-level scan lifecycle additively. Keep legacy tables and routes operational. Use explicit constraints and indexes for tenant scope, token hash uniqueness, session expiry/revocation, version identity, and callback event idempotency.
+Add enterprise upload sessions and a dedicated version-level scan-state record additively. Refactor scan jobs to bind directly to immutable file versions while preserving provider, attempt, lease, idempotency and callback evidence. Keep legacy tables and routes operational. Use explicit constraints and indexes for tenant scope, token hash uniqueness, session expiry/revocation, version identity, one canonical scan state per version/policy, and callback event idempotency. The exact schema must be reviewed against PostgreSQL 16 before implementation.
 
 Avoid a polymorphic foreign key that cannot enforce referential integrity. If scan subjects need multiple business associations, model those associations in explicit relation tables while the scan job remains attached to the file version.
 
