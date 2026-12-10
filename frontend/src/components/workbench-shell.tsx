@@ -21,6 +21,8 @@ import {
   FileOutlined,
   LogoutOutlined,
   MessageOutlined,
+  SearchOutlined,
+  ContactsOutlined,
   ShopOutlined,
   TeamOutlined,
   UnorderedListOutlined,
@@ -34,9 +36,11 @@ import { apiErrorMessage, apiFetch } from "@/lib/api";
 const navigation = [
   { key: "/workbench", icon: <AppstoreOutlined />, label: "工作台概览" },
   { key: "/workbench/products", icon: <UnorderedListOutlined />, label: "产品中心" },
+  { key: "/workbench/search", icon: <SearchOutlined />, label: "企业搜索" },
   { key: "/workbench/factories", icon: <ShopOutlined />, label: "工厂档案" },
   { key: "/workbench/group-productions", icon: <TeamOutlined />, label: "生产拼单" },
   { key: "/workbench/messages", icon: <MessageOutlined />, label: "合作消息" },
+  { key: "/workbench/partners", icon: <ContactsOutlined />, label: "客户与合作伙伴" },
   { key: "/workbench/members", icon: <UserOutlined />, label: "组织成员" },
   { key: "/workbench/files", icon: <FileOutlined />, label: "企业文件" },
 ];
