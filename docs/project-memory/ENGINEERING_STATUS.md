@@ -149,3 +149,61 @@ PR #2 已发布正式 COMMENTED review：
 - 多数 revision 的 downgrade 明确禁止，采用前向修复/备份恢复策略。
 - 主要待审：拼单订单与参与者的复合关联一致性、字段披露授权的所有响应投影、产品图片与统一文件资产关联、最终 Alembic head 的 catalog 断言。
 - 本次只读 GitHub 源码；未连接本地 D 盘、NAS 或生产 PostgreSQL，未运行迁移或修改任何数据库。
+
+
+## 11. PR #6 与第二轮独立验收审查（2026-12-10）
+
+### 11.1 PR 状态与提交边界
+
+- PR #6：https://github.com/zhufengwei/nomi/pull/6
+- 标题：TEAM-005: core workbench acceptance fixes。
+- 分支：`fix/nomi-core-acceptance-v1`；base 为 PR #2 的 `design/page-inventory-v1`，不是 main。
+- PR #6 HEAD：`bc9614aba69258a7eae1c67eab2deb86d24cf682`；base SHA：`622c9d1185d9fdf7a1bfebaa2e41bdbb9d362e97`。
+- 对比结果：PR #6 相对 PR #2 base ahead 1、behind 0；9 个变更文件。
+- PR #6 当前 open、未合并。PR #2 仍是 Draft/open/未合并。必须先审查 PR #2，再按堆叠分支顺序处理 PR #6；不可把 PR #6 当成独立 main 分支交付。
+- 本次 ChatGPT 只读 GitHub 代码审查；未修改业务代码、未运行真实数据库迁移、未部署、未合并。
+
+### 11.2 PR #6 CI 证据
+
+- Commit `bc9614a...` 有一个 GitHub Actions workflow run：Backend CI，run ID `48551198426`，completed / success。
+- 本次未检索到该 SHA 对应的 Frontend CI workflow run。PR 描述提到本地 `npm run lint`、`npm run typecheck`、`npm run build` 通过，但当前尚缺少该 SHA 可核实的前端 CI 记录。
+- Codex review bot 评论显示 review 因使用额度限制未能运行；这是审查服务未执行，不是代码测试失败，也不能作为通过证据。
+- 不将单个 Backend CI 成功等同于全量验收通过。
+
+### 11.3 PR #6 已核实的修复方向
+
+- 企业目录搜索：搜索可见性检查增加了名称字段授权约束，并新增回归测试；仍需继续逐一核对搜索、列表、详情及派生响应的实际字段投影。
+- 文件中心：共享工厂合作方可读取共享资产元数据、版本和 clean 内容；本次新增测试覆盖合作方不能修改可见性、创建关系或删除所有方关系。
+- 文件流：产品图片内容下载使用生成器 `finally: file_obj.close()` 关闭底层文件句柄；目前未看到正常完成、客户端提前断开、读取异常三种路径的专门测试。
+- 拼单产品切换：前端通过 latest-selection ref 丢弃过期产品详情响应；尚缺快速 A→B 延迟响应及组件卸载专项测试。
+- 产品配置：当前以 `SELECT ... FOR UPDATE` 锁定产品，并把 `updated_at` 截断到毫秒比较；写入后使用 `updated_at = now()`。两个串行更新若落在同一毫秒内，旧令牌仍可能匹配，不能保证乐观锁令牌唯一。应改用递增 revision/version 或等效无碰撞令牌，并补并发集成测试。
+
+### 11.4 新发现：产品图片上传生命周期限制
+
+证据来源：
+- `docs/product/PRODUCT_MEDIA_API_CONTRACT_V1.md` 明确记载，产品图片上传必须引用同一企业的供应商申请，并注明未来需将上传意图与申请上下文解耦。
+- `backend/app/api/workbench_product_media.py` 的图片上传意图 API 复用 `create_supplier_upload_intent`。
+- `backend/app/api/supplier_attachments.py` 在创建和实际消费上传意图时，都要求申请状态为 `draft` 或 `supplement_required`；其他状态分别拒绝创建或上传。
+- 图片绑定又要求文件必须来自该企业的 `supplier_application_attachment`，且 clean/available。因此不能通过普通文件资产绕过上述限制。
+
+影响：
+- 企业入库申请提交或审核通过后，无法通过现有产品图片上传链路新增图片；已存在的 clean 图片仍可绑定/读取。
+- 这会限制供应商通过产品中心持续维护已入库产品的图片，属于产品生命周期功能缺口，不是 PR #6 新提交单独引入的问题。
+- 建议后续将企业文件上传意图从“可编辑供应商申请”解耦，仍保留企业 writer 权限、enterprise ownership、一次性 token、大小/MIME 校验、扫描 clean/available、资产版本和审计；不要放宽为未扫描文件可绑定。
+- 该项目前记录为待产品/工程验收，不应宣称产品媒体上传已覆盖入库后的完整生命周期。
+
+### 11.5 协作记录
+
+- ChatGPT 已在 PR #6 发布任务评论（comment ID `7586862767`），要求 Claude 补齐版本令牌、并发测试、前端竞态测试、文件句柄关闭测试和前端 CI 证据，并核查目录与共享文件授权。
+- 该评论要求只在 `fix/nomi-core-acceptance-v1` 分支提交，不修改 main，不执行真实数据库迁移，不合并 PR。
+- 后续如追加产品媒体生命周期修复，应先确认修复应落在 PR #2 基础分支还是堆叠 PR #6 分支，避免破坏 PR 堆叠关系。
+
+### 11.6 下一轮验收顺序
+
+1. 等 Claude 对 PR #6 补交后的最新 SHA 和 CI 证据，再重读 diff，不沿用旧 SHA 结论。
+2. 验证递增 revision/version 对两个并发写请求的 1 成功、1 个 409 行为。
+3. 验证 A→B 延迟响应、组件卸载及错误响应处理。
+4. 验证文件流正常关闭、中断关闭和异常关闭。
+5. 为产品图片上传生命周期缺口确定独立企业上传意图设计与迁移/兼容方案。
+6. 继续核对 PR #2 其他业务 API、租户隔离和跨实体关联约束。
+
