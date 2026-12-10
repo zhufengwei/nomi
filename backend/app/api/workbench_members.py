@@ -320,6 +320,15 @@ async def update_enterprise_member(
     await session.commit()
     async with session.begin():
         actor_role = await _require_manager(session, account["id"], enterprise_id)
+        # Serialize membership changes for this enterprise. Without this lock,
+        # two owners could concurrently demote themselves after each sees the other
+        # as the remaining active owner, leaving the enterprise without an owner.
+        enterprise_lock = await session.execute(
+            text("SELECT id FROM enterprise WHERE id = :enterprise_id FOR UPDATE"),
+            {"enterprise_id": enterprise_id},
+        )
+        if enterprise_lock.scalar_one_or_none() is None:
+            raise HTTPException(status_code=404, detail="Enterprise not found")
         result = await session.execute(
             text(
                 """
