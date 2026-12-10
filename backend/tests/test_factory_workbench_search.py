@@ -278,6 +278,18 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
             assert changed_profile.status_code == 200, changed_profile.text
             assert changed_profile.json()["visibility_scope"] == "platform"
 
+            partner_detail = client.get(
+                f"/api/v1/workbench/partners/{listed_enterprise}",
+                params={"enterprise_id": str(owner_enterprise)},
+                headers=headers,
+            )
+            assert partner_detail.status_code == 200, partner_detail.text
+            assert partner_detail.json()["legal_name"] == "Listed Precision Works"
+            assert partner_detail.json()["registered_city"] == "Suzhou"
+            assert len(partner_detail.json()["products"]) == 1
+            assert partner_detail.json()["products"][0]["product_name"] == "Industrial Connector"
+            assert partner_detail.json()["factories"][0]["factory_name"] == "Listed Huzhou Factory"
+
             bookmarked = client.post(
                 "/api/v1/workbench/partners",
                 headers=headers,
@@ -331,12 +343,29 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
             assert partners.json()["items"][0]["note"] == "Follow up after directory opt-out"
             assert partners.json()["items"][0]["legal_name"] is None
 
+            hidden_detail = client.get(
+                f"/api/v1/workbench/partners/{listed_enterprise}",
+                params={"enterprise_id": str(owner_enterprise)},
+                headers=headers,
+            )
+            assert hidden_detail.status_code == 200, hidden_detail.text
+            assert hidden_detail.json()["legal_name"] is None
+            assert hidden_detail.json()["registered_city"] is None
+            assert hidden_detail.json()["products"] == []
+            assert hidden_detail.json()["note"] == "Follow up after directory opt-out"
+
             removed = client.delete(
                 f"/api/v1/workbench/partners/{listed_enterprise}",
                 params={"enterprise_id": str(owner_enterprise)},
                 headers=headers,
             )
             assert removed.status_code == 204
+            unavailable_detail = client.get(
+                f"/api/v1/workbench/partners/{listed_enterprise}",
+                params={"enterprise_id": str(owner_enterprise)},
+                headers=headers,
+            )
+            assert unavailable_detail.status_code == 404
 
             denied = client.get(
                 "/api/v1/workbench/search",
