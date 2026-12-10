@@ -177,7 +177,8 @@ async def _get_enterprise_asset(
             f"""
             SELECT fa.id::text AS file_asset_id, fa.original_name,
                    fa.mime_type, fa.byte_size, fa.sha256, fa.visibility,
-                   fa.created_at, fa.archived_at
+                   fa.created_at, fa.archived_at,
+                   ({DIRECT_FILE_OWNER_SQL}) AS is_owner
             FROM file_asset fa
             WHERE fa.id = :asset_id
               AND fa.ownership_scope = 'enterprise_owned'
@@ -384,24 +385,54 @@ async def get_enterprise_file(
                    r.factory_profile_id::text AS factory_profile_id,
                    r.product_id::text AS product_id, r.created_at
             FROM file_asset_relation r
+            JOIN file_asset fa ON fa.id = r.file_asset_id
             WHERE r.file_asset_id = :asset_id
               AND (
-                  r.enterprise_id = :enterprise_id
-                  OR EXISTS (
-                      SELECT 1 FROM enterprise_factory_relation efr
-                      WHERE efr.enterprise_id = :enterprise_id
-                        AND efr.factory_profile_id = r.factory_profile_id
-                        AND efr.relation_status = 'active'
-                  )
+                  :is_owner
+                  OR r.enterprise_id = :enterprise_id
                   OR EXISTS (
                       SELECT 1 FROM product p
                       WHERE p.enterprise_id = :enterprise_id AND p.id = r.product_id
+                  )
+                  OR (
+                      fa.visibility = 'shared'
+                      AND EXISTS (
+                          SELECT 1
+                          FROM enterprise_factory_relation viewer_factory
+                          JOIN supplier_application_attachment shared_attachment
+                            ON shared_attachment.file_asset_id = fa.id
+                          JOIN supplier_application shared_application
+                            ON shared_application.id = shared_attachment.application_id
+                          JOIN enterprise_factory_relation owner_factory
+                            ON owner_factory.factory_profile_id = r.factory_profile_id
+                           AND owner_factory.enterprise_id = shared_application.enterprise_id
+                           AND owner_factory.relation_status = 'active'
+                          JOIN enterprise_cooperation_relationship cooperation
+                            ON cooperation.relationship_status = 'active'
+                           AND (
+                               (
+                                   cooperation.initiator_enterprise_id = shared_application.enterprise_id
+                                   AND cooperation.recipient_enterprise_id = :enterprise_id
+                               )
+                               OR (
+                                   cooperation.initiator_enterprise_id = :enterprise_id
+                                   AND cooperation.recipient_enterprise_id = shared_application.enterprise_id
+                               )
+                           )
+                          WHERE viewer_factory.enterprise_id = :enterprise_id
+                            AND viewer_factory.factory_profile_id = r.factory_profile_id
+                            AND viewer_factory.relation_status = 'active'
+                      )
                   )
               )
             ORDER BY r.created_at
             """
         ),
-        {"asset_id": asset_id, "enterprise_id": enterprise_id},
+        {
+            "asset_id": asset_id,
+            "enterprise_id": enterprise_id,
+            "is_owner": bool(asset["is_owner"]),
+        },
     )
     asset["versions"] = [dict(row) for row in versions.mappings().all()]
     asset["relations"] = [dict(row) for row in relations.mappings().all()]
