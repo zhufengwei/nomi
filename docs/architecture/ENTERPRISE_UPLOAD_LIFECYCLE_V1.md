@@ -78,16 +78,17 @@ The file-center visibility model must also remain distinct from scan approval. T
 Add a dedicated upload-session record (final table/column names to follow repository naming conventions) with at least:
 
 - immutable session ID;
-- `enterprise_id`, `created_by_account_id`;
-- `purpose` (initially `product_image`; extensible without granting extra access);
-- optional target context (`product_id`, and optionally `model_id` / `variant_id`) validated against the same enterprise;
+- `enterprise_id`, `created_by_account_id`, `created_by_membership_id`;
+- `purpose` (phase 1: exactly `product_image`; a new purpose needs a forward migration);
+- target context: `product_id` NOT NULL, optional `model_id`/`variant_id`; composite FKs prove product→enterprise, model→product and variant→model ownership/hierarchy;
+- a creation guard (`nomi_guard_upload_session`) that rejects a session whose creator has no active writer membership or whose product is not owned by the session enterprise, and makes the intent/target immutable after insert;
 - storage key generated server-side;
 - token hash only (never persist the raw token);
 - declared filename, MIME, byte size and optional expected SHA-256;
 - expiry, revoked, consumed timestamps and resulting asset/version IDs;
 - idempotency evidence sufficient to return the same result for an exact retry without creating a second object.
 
-The session is not itself proof that the file is safe or readable.
+Consumption re-validates purpose, image MIME, enterprise ownership and model/variant hierarchy and returns the validated target ids, so binding cannot silently use a different target. The session is not itself proof that the file is safe or readable.
 
 ### 3.2 Version-level scan lifecycle
 
@@ -274,26 +275,26 @@ Every row matches exactly one partial index because exactly one target is non-nu
 - API duplicate handling catches the unique violation and returns `409` (or the existing relation for a documented idempotent retry). The SELECT-then-INSERT check remains as a fast path, not as the correctness guarantee.
 - Direct SQL duplicate inserts and two concurrent API calls are required tests.
 
-### 9.5 Caller matrix
+### 9.5 Legacy/current caller compatibility matrix
 
 Every file-center, product-media, scanner and legacy-attachment caller must be audited. Target state:
 
 | Caller | Owner decision | Scan / availability decision | Attachment dependency |
 |---|---|---|---|
 | `POST /workbench/files/upload-intents` (current) | writer membership for request enterprise; completion persists `owner_enterprise_id` | none at intent time | current: application required; target: legacy compatibility path only |
-| new enterprise upload-session create/consume | writer membership; creator account; session enterprise is authorization context only | upload starts `pending`; no read before clean | none |
+| new enterprise upload-session create/consume | writer membership; creator account; session enterprise is authorization context; purpose `product_image` + product/model/variant target validated at creation and again at completion | upload starts `pending`; no read before clean | none |
 | `GET /workbench/files` (list) | `owner_enterprise_id = enterprise` OR explicit relation | latest version's canonical scan state; `not_scanned/pending/error/infected` shown as unavailable without content | none required |
 | `GET /workbench/files/{asset_id}` (detail) | same as list | each version joins canonical scan state; no attachment subquery | none required |
 | `GET /workbench/files/{asset_id}/content` | same as list, plus visibility | latest canonical clean/available version only | none required |
 | `POST /workbench/files/{asset_id}/relations` | writer + owner/visibility; target must belong to enterprise | latest canonical clean/available version | none required |
 | `DELETE /workbench/files/{asset_id}/relations/{id}` | writer + owner/visibility + relation target authorization | none | none |
 | `PATCH /workbench/files/{asset_id}/visibility` | owner/admin of owner enterprise | none | none |
-| `POST /workbench/products/{id}/images/upload-intents` | writer + product enterprise | starts pending | target: session path; legacy compatibility adapter |
-| `POST /workbench/products/{id}/images` (bind) | product enterprise = asset owner; product/model/variant same enterprise | canonical version state clean/available; PR #2's asset/version identity constraints | none required |
+| `POST /workbench/products/{id}/images/upload-intents` | writer + product enterprise; session carries product_id + optional model_id/variant_id | starts pending | target: session path with explicit target; legacy adapter only during rollout |
+| `POST /workbench/products/{id}/images` (bind) | product enterprise = asset owner = image enterprise; model/variant hierarchy rechecked | canonical version state clean/available; PR #2's asset/version identity constraints | none required |
 | `GET /workbench/products/{id}/images` and product detail images | product enterprise | canonical state per bound version | none required |
 | `GET /workbench/products/{id}/images/{image_id}/content` | product enterprise + visibility | canonical state per bound version | none required |
-| scan enqueue | n/a | version subject; attachment optional | session jobs have no attachment |
-| scan callback | n/a | job/version/object/lease plus `job = attachment = version = callback` digest equality; writes canonical state and optional projection | optional |
+| scan enqueue | n/a | version subject; attachment optional; key excludes attachment | session jobs have no attachment |
+| scan callback | n/a | job/version/object/lease plus `job = version = callback` digest equality; `attachment_id` optional and must match the job when present; writes canonical state and legacy projection | optional |
 | supplier application attachment list/detail | application enterprise (legacy behavior) | legacy attachment projection for compatibility screens | required by design |
 
 Owner mutation (visibility, relations, unbind) must never require a clean version unless the operation exposes content; binding and download always do.
@@ -672,7 +673,7 @@ Design evidence only: no application code, DDL, migration or database was create
 
 ### 11.1 P1-A — owner privilege is now an executable closure
 
-**Role topology (DDL PART A).** The bootstrap script already creates `nomi_migration` (LOGIN), `nomi_runtime` (LOGIN) and `nomi_maintenance` (NOLOGIN), and never grants maintenance to runtime. Revision 4 adds an assertion block that aborts if a role is missing, if runtime is a member of maintenance, if maintenance can log in, or if runtime is superuser, plus an idempotent `REVOKE nomi_maintenance FROM nomi_runtime`. The design treats the deployed migration role name as a template constant: the trigger and `OWNER TO` statements must use the configured `NOMI_MIGRATION_USER` (compose default `nomi_migration`).
+**Role topology (DDL PART A).** The bootstrap script creates `nomi_migration` (LOGIN), `nomi_runtime` (LOGIN) and `nomi_maintenance` (NOLOGIN), and never grants maintenance to runtime. Revision 4 keeps a fail-closed assertion block that aborts if a role is missing, if runtime is a member of maintenance, if maintenance can log in, or if runtime is superuser. **P1-2 repair:** the previous `REVOKE nomi_maintenance FROM nomi_runtime` could not run as `nomi_migration` (NOCREATEROLE, no ADMIN OPTION; Workbuddy measured `permission denied to revoke role` with and without the membership), so it would abort before any DDL. The statement is removed. Role membership is configured by an authorized bootstrap/admin role before the migration; the migration only asserts and never grants/revokes membership. The executable bootstrap SQL, privilege matrix and deployment order are in §11.12 and §11.13. The design treats the deployed migration role name as a template constant: trigger and `OWNER TO` statements use the configured `NOMI_MIGRATION_USER` (compose default `nomi_migration`).
 
 **Two-sided owner guard (DDL E.1).**
 
@@ -685,9 +686,10 @@ Design evidence only: no application code, DDL, migration or database was create
 2. Reject missing, consumed, revoked and expired sessions.
 3. Compare the caller's `object_sha256`, `storage_key`, `byte_size`, `detected_mime_type` and `original_name` against the session intent; a mismatch aborts.
 4. Require an active `owner`/`admin`/`editor` membership for the session enterprise.
-5. Lock an existing asset (`FOR UPDATE`) when appending a version, or insert `file_asset` with the session enterprise as canonical owner.
-6. Insert the immutable `file_asset_version` with the version sequence, `pending/unavailable` canonical state, and one queued job whose idempotency key is version-based.
-7. Mark the session consumed with the produced asset/version ids and return all three ids.
+5. Re-validate the immutable target at consumption: purpose `product_image`, image MIME, product belongs to the session enterprise, model belongs to the product, variant belongs to the model (the session FKs already prove this at insertion; the re-read gives a stable error if a target changed).
+6. Lock an existing asset (`FOR UPDATE`) when appending a version, or insert `file_asset` with the session enterprise as canonical owner.
+7. Insert the immutable `file_asset_version` with the version sequence, `pending/unavailable` canonical state, and one queued job whose idempotency key is version-based.
+8. Mark the session consumed with the produced asset/version ids and return asset, version, job, purpose, `product_id`, `model_id`, `variant_id`, so the caller binds the exact target that was validated.
 
 The function runs in the caller's transaction, so a failure rolls back every insert and the session consumption. It is `SECURITY DEFINER`, `SET search_path = pg_catalog, public`, `OWNER TO` the migration role, `REVOKE ALL ... FROM PUBLIC`, `GRANT EXECUTE ... TO nomi_runtime`. Runtime receives no direct `INSERT` on `file_asset`/`file_asset_version`; its `file_asset` update grant is narrowed to `visibility` only (DDL PART F).
 
@@ -702,9 +704,9 @@ PART B contains runnable `DO` blocks that raise with counts and samples and abor
 - B.1 owner candidates must be exactly one per `enterprise_owned` asset;
 - B.2 at most one distinct `(file_name, detected_mime_type)` per version;
 - B.3 at most one distinct `(scan_status, attachment_status)` pair per version;
-- B.4 every version referenced by an attachment or job has a non-NULL digest equal to both;
+- B.4 digest policy: any version referenced by a scan job, or by an attachment whose `scan_status` is not `not_scanned`, needs a non-NULL digest equal to every reference; a `not_scanned`/`legacy_unverified` attachment may start with a NULL version digest (§9.6), but a non-NULL digest must still agree everywhere;
 - B.5/B.6 relation duplicates and invalid targets;
-- B.7 duplicate `(file_asset_id, version_no)`;
+- B.7 duplicate `(file_asset_id, version_no)` (the bootstrap schema already has the unique constraint; B.7 is defensive);
 - B.8 more than one active job per `(version, provider)`;
 - B.9 the actual `CHECK` value domains must equal the domains the backfill assumes, compared as exact sorted sets parsed from `pg_get_constraintdef`;
 - B.10 no projected attachment may carry a NULL status;
@@ -781,19 +783,19 @@ CREATE UNIQUE INDEX uq_supplier_scan_job_active_version_provider
 
 **Idempotency key.** New jobs use `sha256(provider:version:default_v1:attempt)`; `attachment_id` is no longer part of the key. Legacy rows keep their historical keys (the `uq_supplier_scan_job_idempotency` constraint is unchanged), and new enqueues from both the session path and the legacy attachment adapter converge on the version-based key. The legacy attachment id remains recorded on the job for business traceability but not for identity.
 
-**Two job types.** Session-only jobs have `attachment_id IS NULL`; legacy jobs still carry the attachment and the composite FK. Both share the same version FK, digest-equality trigger and active-job index. The design does not add a second queue or a parallel worker.
+**Two job types.** Session-only jobs have `attachment_id IS NULL`; legacy jobs still carry the attachment and the composite FK. Both share the same version FK, digest-equality trigger and active-job index. The design does not add a second queue or a parallel worker. **Callback contract:** `ScannerCallback.attachment_id` is optional — NULL for a session-only job, and equal to the job value when present; it is not part of job identity or the idempotency key. The legacy handler must stop requiring it. The projection is derived from `file_asset_version_id`, not from the callback attachment.
 
 **Claim/lease.** Existing `FOR UPDATE SKIP LOCKED` claim, 15–900 s lease, bounded dispatch attempts and expired-lease reclaim are reused unchanged; the active-job index guarantees two workers cannot create two live jobs for one version.
 
-**Single canonical writer (closes M2-1).** `nomi_apply_scan_verdict(...)` is the only writer of `file_asset_version_scan_state` and of the legacy attachment projection. It is `SECURITY DEFINER`, owned by the migration role, `PUBLIC` revoked, `EXECUTE` granted to runtime. It:
+**Single canonical writer (closes M2-1 and Doubao R2).** `nomi_apply_scan_verdict(...)` is the only writer of `file_asset_version_scan_state` and of the legacy attachment projection. It is `SECURITY DEFINER`, owned by the migration role, `PUBLIC` revoked, `EXECUTE` granted to runtime. It:
 
 1. locks the job and validates provider, `submitted` status and a live lease;
-2. treats an exact `(event_id, body_sha256)` replay as idempotent and raises on the same event with different evidence or on a second terminal event;
+2. treats an exact `(event_id, body_sha256)` replay as idempotent and raises on the same event with different evidence or on a second terminal event; an event id already used by another job raises SQLSTATE `23505`, which the API maps to `409` (the unique constraint is the concurrency arbiter), never an unhandled 500;
 3. requires `job.object_sha256 = version.sha256 = callback.object_sha256`;
 4. makes `infected` terminal for the automated lifecycle (a later non-malicious verdict raises unless maintenance repairs it);
-5. updates the job, the canonical state and every non-deleted attachment of that version in one transaction, with the existing `clean/available`, `infected/quarantined`, `error/pending_validation` projection mapping.
+5. updates the job, the canonical state and the legacy projection in one transaction. Projection rules: `malicious` quarantines every non-deleted attachment of the version; `clean`/`error` updates only `pending_validation` and `legacy_unverified` rows; `available`/`rejected`/`deleted` history is not rewritten by the function and needs a reviewed repair.
 
-The scanner service is external and holds no database write role; it only submits signed verdicts. Because the callback transaction is the durable write, no outbox is required for the canonical row; a failed callback is retried with the same event id and is rejected as a conflicting replay only if its evidence changed. Runtime loses direct `UPDATE` on `file_asset_version_scan_state` and keeps a narrow `UPDATE` column grant on the job table for claim/lease bookkeeping.
+The scanner service is external and holds no database write role; it only submits signed verdicts. Because the callback transaction is the durable write, no outbox is required for the canonical row; a failed callback is retried with the same event id and is rejected as a conflicting replay only if its evidence changed. Runtime loses direct `UPDATE` on `file_asset_version_scan_state`. Its job-table column grant remains for claim/lease/dispatch, but E.5a (`trg_guard_scan_job_terminal_state`) rejects any runtime write of `clean`/`infected` status, `clean`/`malicious` verdict, or callback evidence; only the SECURITY DEFINER function (current_user = migration role) may write those. Dispatch recovery may still set `queued`/`submitted`/`error` without a verdict. **Residual:** a compromised runtime can still mark a live job `error` (delivery DoS) but cannot approve content; moving claim/lease into a separate worker role or controlled function is a future hardening step.
 
 ### 11.4 P1-D — the DDL is a single ordered document
 
@@ -812,11 +814,11 @@ The DDL draft was rewritten end-to-end. It has one header, ten parts (A–H plus
 
 ### 11.7 M4-1 — reconciliation SQL
 
-PART G contains read-only queries for: canonical state versus attachment projection, product images whose canonical binding no longer validates, and terminal jobs whose verdict disagrees with the canonical row. G.1 also lists every version that has attachments but an `unknown` canonical scan state — the fail-closed result of an unrecognized or conflicting pair in D.3 — so those rows are reviewed before readers are enabled. They return row ids (no automatic repair); the migration/operations runbook must attach their output before enabling readers.
+PART G contains read-only queries for: canonical state versus attachment projection, product images whose canonical binding no longer validates, and terminal jobs whose verdict disagrees with the canonical row. G.1 lists every version with attachments but an `unknown` canonical scan state, more than one distinct projection pair, a NULL attachment status, or an `unknown`/conflicting pair; it also flags a version with no attachment that does not match its live-job (`pending`) or no-job (`not_scanned`) expectation. They return row ids (no automatic repair); the migration/operations runbook must attach their output before enabling readers.
 
 ### 11.8 N3 — version sequence uniqueness
 
-`CREATE UNIQUE INDEX uq_file_asset_version_no ON file_asset_version (file_asset_id, version_no)` is added after precheck B.7. The completion function computes the next sequence while holding the asset row lock, so two concurrent appends cannot produce the same `version_no`; the unique index is the database backstop.
+The bootstrap schema already has `UNIQUE (file_asset_id, version_no)` on `file_asset_version` (`sql/0003_003_supplier_enrollment_capability_extension.sql:135`). Revision 4 does **not** create a duplicate unique index; B.7 remains as a defensive precheck. The completion function computes the next sequence while holding the asset row lock, so two concurrent appends cannot produce the same `version_no`; the existing unique constraint is the database backstop.
 
 ### 11.9 Mapping of review findings to revision 4
 
@@ -825,13 +827,17 @@ PART G contains read-only queries for: canonical state versus attachment project
 | P1-A owner privilege / role topology / function body | DDL A, E.1, E.4, F; §11.1 | **DESIGN CLOSED**; NOT RUN |
 | P1-B executable scan-state gate/backfill | DDL B.1–B.4, D.1–D.3; §11.2 | **DESIGN CLOSED**; NOT RUN |
 | P1-B repair: D.3 mapped a non-existent `attachment_status='unavailable'` | DDL B.9–B.11, D.3 mapping table; §11.2.1 | **DESIGN CLOSED** (static + evidence); NOT RUN |
+| P1-2 migration role cannot REVOKE role membership | DDL PART A A.2; §11.12–11.13 | **DESIGN CLOSED**; NOT RUN |
+| P1-3 session lacks purpose/target binding | DDL C.1, E.3a, E.4, E.6; §11.14 | **DESIGN CLOSED**; NOT RUN |
+| P2 compatibility batch (trigger order, enqueue/callback contract, legacy projection, B.4 NULL, E.6 nullable MIME, duplicate index, G.1 coverage, event replay) | DDL E.1/E.3a/E.4/E.5/E.5a/E.6/C.3/B.4/G.1; §11.3, §11.7, §11.13 | **DESIGN CLOSED**; NOT RUN |
+| Doubao R2: runtime can write terminal job verdict | DDL E.5a, PART F; §11.3 | **DESIGN CLOSED**; NOT RUN |
 | P1-C active job uniqueness / idempotency / callback | DDL C.5, E.5; §11.3 | **DESIGN CLOSED**; NOT RUN |
 | P1-D duplicate/deprecated DDL | DDL rewrite; §11.4 | **CLOSED** (static) |
 | P2-E policy key | DDL C.4; §11.5 | **DESIGN CLOSED**; NOT RUN |
 | P2-F relation target/uniques | DDL B.5–B.6, C.6; §11.6 | **DESIGN CLOSED**; NOT RUN |
 | M2-1 single canonical writer | DDL E.5; §11.3 | **DESIGN CLOSED**; NOT RUN |
 | M4-1 reconciliation SQL | DDL PART G; §11.7 | **CLOSED** (query draft) |
-| N3 version sequence unique | DDL C.3, B.7; §11.8 | **DESIGN CLOSED**; NOT RUN |
+| N3 version sequence unique | existing bootstrap constraint `UNIQUE (file_asset_id, version_no)`, B.7; §11.8 | **CLOSED** (no duplicate index); NOT RUN |
 | L1/L2/L3 legacy naming/trigger cleanup | Tracked in §11.1 residual and §11.10; not renamed here | **OPEN (tracked)** |
 
 ### 11.10 Additional PostgreSQL 16 tests (all NOT RUN)
@@ -856,18 +862,115 @@ These rows extend §10.13; none has been executed.
 | Job | two `queued` jobs for one (version, provider) | unique violation |
 | Job | retry after terminal state | new attempt accepted |
 | Job | session job and legacy attachment job for the same version/provider | only one active job |
+| Role | PART A run as `nomi_migration` (NOCREATEROLE, no ADMIN OPTION) with correct/incorrect topology | correct: assertions pass, no REVOKE attempted; incorrect: raises |
+| Role | runtime member of maintenance / maintenance LOGIN / runtime superuser | PART A raises before DDL |
+| Session | create with foreign membership, foreign product, model of another product, variant of another model | trigger / composite FK rejects |
+| Session | update purpose/product/model/variant/token/intent after insert | trigger rejects; only revoked_at/consumed fields move |
+| Session | complete after the product/model/variant no longer matches the session | function raises; session not consumed |
+| Callback | event id already used by another job, visible and concurrent | 409 / SQLSTATE 23505; no state change, no 500 |
 | Callback | exact replay (same event id and body) | idempotent, state unchanged |
 | Callback | same event id, different body | exception / 409 |
 | Callback | second terminal event for a finished job | exception |
 | Callback | infected state then clean verdict from another attempt | exception unless maintenance |
 | Callback | stale lease, provider mismatch, digest mismatch | rejected |
-| Projection | callback updates all non-deleted attachments of the version | one canonical state, projections agree |
+| Projection | malicious verdict on `available`/`rejected` attachment | quarantined |
+| Projection | clean/error on `legacy_unverified`; `rejected` untouched | follows verdict / unchanged |
+| Legacy | `not_scanned` + NULL digest + no job / with a job | B.4 passes / B.4 raises |
+| Product image | legacy version with NULL `detected_mime_type`, image snapshot / non-image snapshot | re-bind succeeds / trigger raises |
+| Reconciliation | G.1 conflicting pair, NULL status, no attachment with/without live job | rows returned; no automatic repair |
 | Relation | two targets, wrong target for type, duplicate (asset, type, target) | CHECK / unique violation |
-| Version | two appends with the same version_no | unique violation |
+| Version | two appends with the same version_no | unique violation (existing bootstrap constraint; no duplicate index created) |
 | Reconciliation | G.1–G.3 against seeded drift | rows returned; no automatic repair |
 
 ### 11.11 Revision 4 status
 
-Revision 4 closes the listed blockers at the design and DDL level only. The backfill-repair task (`CLAUDE-PR8-REV4-BACKFILL-REPAIR-001`) replaced the invalid `unavailable` mapping in D.3 with the real 0003 value domains and added prechecks B.9–B.11; it changed design documents only. Implementation remains **BLOCKED**: no DDL or migration has been executed, no scanner worker/provider exists, and every test in §10.13 and §11.10 — including the repair rows — is **NOT RUN**. Passing static review is not implementation or acceptance.
+Revision 4 closes the listed blockers at the design and DDL level only. `CLAUDE-PR8-REV4-BACKFILL-REPAIR-001` replaced the invalid `unavailable` mapping in D.3 and added B.9–B.11. `CLAUDE-PR8-REV4-P1-REPAIR-002` removed the migration role's unexecutable REVOKE, added the session purpose/target binding with three validation points, and closed the P2 compatibility set (§11.12–§11.14). Both changed design documents only. Implementation remains **BLOCKED**: no DDL or migration has been executed, no scanner worker/provider exists, and every test in §10.13 and §11.10 — including the repair rows — is **NOT RUN**. Passing static review is not implementation or acceptance.
 
 **Status:** DESIGN REVIEW READY — implementation BLOCKED; all tests NOT RUN.
+
+### 11.12 P1-2 repair — role topology, bootstrap and privilege matrix
+
+**Finding (Workbuddy P1-2).** The previous PART A ended with `REVOKE nomi_maintenance FROM nomi_runtime`. Workbuddy executed it as `nomi_migration` (NOCREATEROLE, no ADMIN OPTION) with the membership both present and absent; both returned `permission denied to revoke role`. The migration would abort at its first statement.
+
+**Repair.** The role mutation is deleted from the migration. PART A now only asserts the topology and aborts if it is wrong. Role creation and membership belong to the bootstrap/role-administrator, which runs before Alembic. The migration never grants or revokes a role, so the migration role does not need CREATEROLE or ADMIN OPTION.
+
+Required bootstrap effect (run once by a superuser or authorized role administrator; `CREATE ROLE` is not idempotent, so use the existing `backend/scripts/postgres-init-roles.sh` or guard each statement in the deployment runbook):
+
+```sql
+CREATE ROLE nomi_migration   LOGIN NOCREATEROLE;
+CREATE ROLE nomi_runtime     LOGIN NOCREATEROLE;
+CREATE ROLE nomi_maintenance NOLOGIN;
+-- Only when a prior grant exists; an administrator, never the migration:
+REVOKE nomi_maintenance FROM nomi_runtime;
+```
+
+Privilege matrix:
+
+| Role | LOGIN | CREATEROLE | Member of maintenance | Owns | Used by |
+|---|---|---|---|---|---|
+| `nomi_migration` | yes | no | no | schema objects, SECURITY DEFINER functions | Alembic / DDL |
+| `nomi_runtime` | yes | no | no | nothing | FastAPI |
+| `nomi_maintenance` | no | no | n/a | nothing | audited `SET ROLE` only |
+
+PART A assertions (all fail-closed, before any DDL): all three roles exist; runtime is not a member of maintenance; maintenance is NOLOGIN; runtime is not superuser. If a role is missing or the membership is wrong, the migration stops and the runbook directs the administrator to fix the bootstrap; it does not self-repair.
+
+**Residual:** role bootstrap is an external prerequisite; this design provides the required effect and assertion, not a production credential process. The migration role name remains a template constant (`NOMI_MIGRATION_USER`).
+
+### 11.13 P2-1 repair — deployment order and legacy compatibility
+
+A single migration cannot both install the guards/revokes and keep the legacy runtime path alive. Three ordered stages are mandatory:
+
+| Stage | Objects enabled | Code state | Failure if applied early |
+|---|---|---|---|
+| 1 | session table, canonical state, completion/verdict functions, additive columns, PART F grants for new objects | legacy upload and callback still run as `nomi_runtime` | none |
+| 2 | API creates sessions, calls `nomi_complete_upload_session`; product image binds the returned target; callback handler calls `nomi_apply_scan_verdict` | new writers live; legacy rows still readable | session path unused |
+| 3 | `trg_guard_file_asset_owner`, `trg_guard_scan_job_terminal_state`, PART F revokes | legacy inserts/callback no longer used | E.1/E.5a make legacy path 500; revokes make it 42501 |
+
+Legacy compatibility rules (caller-by-caller matrix: §9.5):
+
+- Stage 1 and 2 keep `nomi_runtime` INSERT on `file_asset`/`file_asset_version` and the legacy callback writes. The E.1 trigger and E.5a trigger are created only in stage 3.
+- The legacy attachment adapter continues to create attachment rows and jobs; its job key remains the historical attachment-based key for existing rows. New session jobs use the version-based key. Both share `file_asset_version_id` and the active-job index.
+- The callback handler must be deployed to call `nomi_apply_scan_verdict` before stage 3; otherwise the terminal guard rejects the legacy direct write.
+- Emergency handling after stage 3 is forward-only: a reviewed maintenance operation may disable a trigger for a bounded window, but it must be audited and followed by a forward repair; this design does not add a downgrade.
+
+### 11.14 P1-3 repair — upload-session purpose and target binding
+
+**Finding (Workbuddy P1-3).** C.1 had no `purpose`/`product_id`/`model_id`/`variant_id`, and `nomi_complete_upload_session` had no target parameter or check. The design prose promised target ownership validation, but the schema could not bind or enforce it; checking only at E.6 binding is too late because the object is already stored and scanned.
+
+**Repair.** The session row is the authoritative intent:
+
+| Column | Rule |
+|---|---|
+| `purpose` | NOT NULL; phase 1 CHECK `purpose = 'product_image'` |
+| `product_id` | NOT NULL; composite FK `(product_id, enterprise_id) → product(id, enterprise_id)` proves enterprise ownership |
+| `model_id` | optional; composite FK `(model_id, product_id) → product_model(id, product_id)` |
+| `variant_id` | optional; `variant_id` requires `model_id`; composite FK `(variant_id, model_id) → product_variant(id, model_id)` |
+
+Validation points:
+
+1. **Creation (E.3a):** `nomi_guard_upload_session` requires an active enterprise and an active `owner`/`admin`/`editor` membership for the creator and session enterprise; rejects a product that does not belong to that enterprise; the composite FKs reject a foreign model/variant and a broken hierarchy. The trigger also makes purpose/target/token/intent columns immutable after insert, so a session cannot be retargeted between validation and consumption.
+2. **Completion (E.4):** re-reads the enterprise, product, model and variant, re-checks active status, enterprise ownership and hierarchy, requires purpose `product_image` and image MIME, and returns `purpose`, `product_id`, `model_id`, `variant_id` to the caller so the bind uses exactly the validated target.
+3. **Binding (E.6):** re-checks that the product belongs to the image enterprise, the model belongs to the product, the variant belongs to the model, the asset/version identity and storage key match, and the canonical version is clean/available. It is therefore a third check, not the first.
+
+Target ownership matrix:
+
+| Purpose | product_id | model_id | variant_id | Allowed |
+|---|---|---|---|---|
+| `product_image` | required | optional | requires model_id | yes |
+| any other purpose | — | — | — | rejected by CHECK until a forward migration adds its rules |
+
+**Residual:** the session table stores `asset_id` for version replacement; a replacement session keeps the same product/model/variant target and appends a new version to the owned asset. The independent file-center session (non-product purpose) is not part of phase 1 and remains on the legacy application adapter until a later product decision.
+
+### 11.15 P2 item-by-item mapping
+
+| P2 item | Old problem | Fix (DDL) | PR #6 evidence |
+|---|---|---|---|
+| 1. Trigger/revoke deployment order | E.1 INSERT guard and F revokes would break the live legacy upload path | E.1 and F staged rollout; E.1 trigger created only in stage 3 (§11.13) | `workbench_files.py:319-337` (runtime legacy insert path); `scanner_callbacks.py:21-199` |
+| 2. Enqueue key / callback attachment | `enqueue_scan_job` key still contained `attachment_id`; callback required it | E.4 version-scoped key with `attachment_id = NULL`; E.5 callback contract (optional, must match when present) | `storage/scan_jobs.py:23-51`; `scanner_callbacks.py:21-27` |
+| 3. Legacy projection | Only `pending_validation` rows were updated; `legacy_unverified` drifted | E.5 projection: malicious quarantines all non-deleted; clean/error updates `pending_validation` + `legacy_unverified` | `0003_attachment_metadata.py:119-131` (real statuses) |
+| 4. B.4 NULL digest | B.4 aborted every `not_scanned` legacy row with NULL digest | B.4 digest policy split by job/non-`not_scanned`; §9.6 unified | `0003` legacy rows; `0006` job digest |
+| 5. E.6 nullable MIME | Historical `product_image` rows with NULL version MIME could not re-bind | E.6 `COALESCE(version.detected_mime_type, NEW.mime_type)` legacy fallback | `0021_product_image_asset.py:45-140` (backfill; column nullable) |
+| 6. Duplicate version index | C.3 created a second unique index | C.3 reuses the bootstrap `UNIQUE (file_asset_id, version_no)` | `sql/0003_003_...sql:135` |
+| 7. G.1 coverage | Unknown/conflicting/NULL/no-attachment cases were not all listed | G.1 adds conflicting-pair, NULL-status, live-job/no-job expectation branches | `0013`/`0003` status domains; D.3 mapping |
+| 8. Cross-job event replay | Unique event id could surface as an unhandled 500 | E.5 raises SQLSTATE `23505` for a visible cross-job event; the unique constraint arbitrates concurrency; API maps to 409 | `0006_attachment_scan_jobs.py:101`; `scanner_callbacks.py:74-90,199-202` |
+| R2. Terminal verdict bypass | Runtime column grant could write clean/infected and callback evidence | E.5a guard; runtime may only write dispatch state | `scan_jobs.py:claim/release`; `platform_supplier_applications` not involved |
