@@ -71,31 +71,33 @@
 
 ## 3. P1 — 通用企业文件中心 API
 
-**原因**：已有 file_asset、file_asset_version、file_asset_relation 通用资产底表；申请附件 API 和上传意图只覆盖申请场景。缺的是通用业务 API、授权与安全下载，不是文件资产底表。
+**状态（2026-12-10）**：已新增 `workbench_files.py` 初版，覆盖上传意图、企业文件列表/详情、版本状态、企业/工厂/产品关联、private/restricted 可见性和 clean 内容下载；复用现有文件资产与申请附件扫描链路。
 
-### 建议接口
+### 当前接口
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/workbench/files` | 按企业、对象类型、分类、扫描状态分页 |
-| POST | `/workbench/files/upload-intents` | 创建企业文件上传意图 |
-| POST | `/workbench/files/{file_id}/bindings` | 关联工厂/产品/业务对象 |
-| GET | `/workbench/files/{file_id}` | 文件元数据、授权与版本 |
-| GET | `/workbench/files/{file_id}/versions` | 版本历史 |
-| POST | `/workbench/files/{file_id}/versions` | 上传新版本 |
-| PATCH | `/workbench/files/{file_id}/disclosure` | 调整披露范围 |
-| GET | `/workbench/files/{file_id}/download` | 安全下载 |
+| POST | `/workbench/files/upload-intents` | 基于同企业申请创建上传意图 |
+| GET | `/workbench/files?enterprise_id=...` | 企业文件列表 |
+| GET | `/workbench/files/{asset_id}?enterprise_id=...` | 文件详情、版本与关联 |
+| POST | `/workbench/files/{asset_id}/relations` | 关联企业/工厂/产品 |
+| DELETE | `/workbench/files/{asset_id}/relations/{relation_id}` | 解除关联 |
+| PATCH | `/workbench/files/{asset_id}/visibility` | owner/admin 设置 private/restricted |
+| GET | `/workbench/files/{asset_id}/content` | 受控下载 clean 文件版本 |
 
 ### 规则
-- 复用 file_asset/file_asset_version/file_asset_relation，不重复创建文件资产主表。
-- 现有 relation 只支持 enterprise/factory/product 三类对象；新增对象类型前先评估 schema 与约束。
-- 文件资产与业务对象绑定分离；一个文件可按产品规则允许多对象引用，但不得跨租户引用。
-- 分类、来源、上传人、更新时间、版本、扫描状态、披露范围均可追踪。
-- 默认 private；公开/平台/指定合作伙伴范围必须由企业有权限成员明确授权。
-- 替换版本不覆盖历史版本；下载只允许当前有效且 clean 的版本。
-- 不提供客户端任意路径或任意 URL 作为文件来源。
+- 只处理 enterprise_owned 文件；applicant_owned 不进入企业文件中心。
+- 上传依赖同企业 supplier_application，复用原上传 token 和扫描队列。
+- 关联对象仅限 enterprise_document、factory_document、product_document；目标必须属于当前企业。
+- 新建关联前必须存在 clean/available 版本，并在事务内重新锁定扫描记录。
+- private 允许企业 active 成员读取；restricted 仅 owner/admin 可读取。
+- 不允许 public；暂不开放 shared_with_operator。
+- 不暴露 storage_key 或永久 URL；下载每次校验 clean/available。
+- 删除 relation 只解绑，不删除文件资产、版本、原始附件或物理文件。
 
-### 验收
-租户隔离、授权隔离、版本不可篡改、扫描失败阻断、撤销披露后旧下载链接失效。
+### 当前限制
+- 尚未实现同一 file_asset 的新版本上传/替换；每次申请附件上传目前生成新的 file_asset。
+- 上传依赖 supplier_application；尚未解耦为完全通用的企业上传入口。
+- 生产对象存储、可信扫描器生产凭据/回调、归档恢复与浏览器文件中心仍待完成。
 
 ## 4. P1 — 生产拼单 API
 
