@@ -66,15 +66,15 @@ class ProductImageUpdate(BaseModel):
         return self
 
 
-async def _require_member(
+async def _membership_role(
     session: AsyncSession,
     account_id: str,
     enterprise_id: UUID,
-) -> None:
+) -> str:
     result = await session.execute(
         text(
             """
-            SELECT 1 FROM enterprise_membership
+            SELECT membership_role FROM enterprise_membership
             WHERE user_account_id = CAST(:account_id AS uuid)
               AND enterprise_id = :enterprise_id
               AND membership_status = 'active'
@@ -82,8 +82,18 @@ async def _require_member(
         ),
         {"account_id": account_id, "enterprise_id": enterprise_id},
     )
-    if result.scalar_one_or_none() is None:
+    role = result.scalar_one_or_none()
+    if role is None:
         raise HTTPException(status_code=403, detail="Active enterprise membership required")
+    return role
+
+
+async def _require_member(
+    session: AsyncSession,
+    account_id: str,
+    enterprise_id: UUID,
+) -> None:
+    await _membership_role(session, account_id, enterprise_id)
 
 
 async def _product_row(
@@ -346,7 +356,7 @@ async def list_product_images(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    await _require_member(session, account["id"], enterprise_id)
+    role = await _membership_role(session, account["id"], enterprise_id)
     await _product_row(session, product_id, enterprise_id)
     result = await session.execute(
         text(
@@ -362,6 +372,7 @@ async def list_product_images(
             WHERE pi.product_id = :product_id
               AND fa.ownership_scope = 'enterprise_owned'
               AND fa.archived_at IS NULL
+              AND (:is_manager OR fa.visibility <> 'restricted')
               AND EXISTS (
                   SELECT 1
                   FROM supplier_application_attachment a
@@ -376,7 +387,11 @@ async def list_product_images(
             ORDER BY pi.sort_order, pi.created_at
             """
         ),
-        {"product_id": product_id, "enterprise_id": enterprise_id},
+        {
+            "product_id": product_id,
+            "enterprise_id": enterprise_id,
+            "is_manager": role in {"owner", "admin"},
+        },
     )
     return {"items": [dict(row) for row in result.mappings().all()]}
 
@@ -473,11 +488,11 @@ async def download_product_image(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> StreamingResponse:
-    await _require_member(session, account["id"], enterprise_id)
+    role = await _membership_role(session, account["id"], enterprise_id)
     result = await session.execute(
         text(
             """
-            SELECT pi.storage_key, pi.original_filename, pi.mime_type
+            SELECT pi.storage_key, pi.original_filename, pi.mime_type, fa.visibility
             FROM product_image pi
             JOIN product p ON p.id = pi.product_id AND p.enterprise_id = :enterprise_id
             JOIN file_asset_version fav ON fav.storage_key = pi.storage_key
@@ -507,6 +522,8 @@ async def download_product_image(
     image = result.mappings().one_or_none()
     if image is None:
         raise HTTPException(status_code=404, detail="Product image not found")
+    if image["visibility"] == "restricted" and role not in {"owner", "admin"}:
+        raise HTTPException(status_code=403, detail="Restricted image requires owner/admin access")
     settings = get_settings()
     storage = LocalPrivateStorage(settings.private_storage_root)
     try:
