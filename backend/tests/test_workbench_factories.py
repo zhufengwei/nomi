@@ -201,6 +201,9 @@ def test_factory_profile_equipment_and_declared_capacity(monkeypatch) -> None:
                 )
             if enterprise_ids:
                 connection.execute(
+                    text("SELECT set_config('nomi.allow_owner_removal', 'on', true)")
+                )
+                connection.execute(
                     text("DELETE FROM enterprise_membership WHERE enterprise_id = ANY(CAST(:ids AS uuid[]))"),
                     {"ids": enterprise_ids},
                 )

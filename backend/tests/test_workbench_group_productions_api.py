@@ -319,6 +319,9 @@ def test_group_production_end_to_end_lifecycle(monkeypatch) -> None:
                 )
             if enterprise_ids:
                 connection.execute(
+                    text("SELECT set_config('nomi.allow_owner_removal', 'on', true)")
+                )
+                connection.execute(
                     text("DELETE FROM enterprise_membership WHERE enterprise_id = ANY(CAST(:ids AS uuid[]))"),
                     {"ids": enterprise_ids},
                 )

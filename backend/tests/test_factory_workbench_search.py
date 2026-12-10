@@ -622,6 +622,9 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
                     {"factory_ids": factory_ids},
                 )
                 connection.execute(
+                    text("SELECT set_config('nomi.allow_owner_removal', 'on', true)")
+                )
+                connection.execute(
                     text(
                         """
                         DELETE FROM enterprise_membership

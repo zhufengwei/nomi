@@ -42,6 +42,45 @@ class MemberUpdate(BaseModel):
         return self
 
 
+async def _record_membership_event(
+    session: AsyncSession,
+    *,
+    enterprise_id: UUID,
+    membership_id: str,
+    target_account_id: str,
+    actor_account_id: str,
+    action: str,
+    old_role: str | None = None,
+    new_role: str | None = None,
+    old_status: str | None = None,
+    new_status: str | None = None,
+) -> None:
+    await session.execute(
+        text(
+            """
+            INSERT INTO enterprise_membership_event
+                (enterprise_id, membership_id, target_account_id, actor_account_id,
+                 action, old_role, new_role, old_status, new_status)
+            VALUES
+                (:enterprise_id, CAST(:membership_id AS uuid),
+                 CAST(:target_account_id AS uuid), CAST(:actor_account_id AS uuid),
+                 :action, :old_role, :new_role, :old_status, :new_status)
+            """
+        ),
+        {
+            "enterprise_id": enterprise_id,
+            "membership_id": membership_id,
+            "target_account_id": target_account_id,
+            "actor_account_id": actor_account_id,
+            "action": action,
+            "old_role": old_role,
+            "new_role": new_role,
+            "old_status": old_status,
+            "new_status": new_status,
+        },
+    )
+
+
 async def _membership_role(
     session: AsyncSession,
     account_id: str,
@@ -235,7 +274,18 @@ async def invite_enterprise_member(
                 "invited_by": account["id"],
             },
         )
-        return {**dict(result.mappings().one()), "email": invitee["email"]}
+        invitation = dict(result.mappings().one())
+        await _record_membership_event(
+            session,
+            enterprise_id=payload.enterprise_id,
+            membership_id=invitation["membership_id"],
+            target_account_id=invitation["user_account_id"],
+            actor_account_id=account["id"],
+            action="invited",
+            new_role=invitation["membership_role"],
+            new_status=invitation["membership_status"],
+        )
+        return {**invitation, "email": invitee["email"]}
 
 
 @router.post("/members/invitations/{membership_id}/revoke")
@@ -259,7 +309,7 @@ async def revoke_enterprise_member_invitation(
         invitation_result = await session.execute(
             text(
                 """
-                SELECT id, membership_role, membership_status
+                SELECT id, user_account_id, membership_role, membership_status
                 FROM enterprise_membership
                 WHERE id = :membership_id AND enterprise_id = :enterprise_id
                 FOR UPDATE
@@ -276,14 +326,27 @@ async def revoke_enterprise_member_invitation(
             text(
                 """
                 UPDATE enterprise_membership
-                SET membership_status = 'revoked', ended_at = now()
+                SET membership_status = 'revoked', ended_at = now(), revoked_at = now()
                 WHERE id = :membership_id AND membership_status = 'invited'
                 RETURNING id::text AS membership_id, membership_status, ended_at
                 """
             ),
             {"membership_id": membership_id},
         )
-        return dict(result.mappings().one())
+        revoked = dict(result.mappings().one())
+        await _record_membership_event(
+            session,
+            enterprise_id=enterprise_id,
+            membership_id=revoked["membership_id"],
+            target_account_id=str(invitation["user_account_id"]),
+            actor_account_id=account["id"],
+            action="revoked",
+            old_role=invitation["membership_role"],
+            new_role=invitation["membership_role"],
+            old_status="invited",
+            new_status="revoked",
+        )
+        return revoked
 
 
 @router.get("/member-invitations")
@@ -335,7 +398,20 @@ async def accept_member_invitation(
         row = result.mappings().one_or_none()
         if row is None:
             raise HTTPException(status_code=404, detail="Pending invitation not found")
-        return dict(row)
+        accepted = dict(row)
+        await _record_membership_event(
+            session,
+            enterprise_id=UUID(accepted["enterprise_id"]),
+            membership_id=accepted["membership_id"],
+            target_account_id=account["id"],
+            actor_account_id=account["id"],
+            action="accepted",
+            old_role=accepted["membership_role"],
+            new_role=accepted["membership_role"],
+            old_status="invited",
+            new_status="active",
+        )
+        return accepted
 
 
 @router.post("/member-invitations/{membership_id}/decline")
@@ -350,11 +426,13 @@ async def decline_member_invitation(
             text(
                 """
                 UPDATE enterprise_membership
-                SET membership_status = 'revoked', ended_at = now()
+                SET membership_status = 'revoked', ended_at = now(), revoked_at = now()
                 WHERE id = :membership_id
                   AND user_account_id = CAST(:account_id AS uuid)
                   AND membership_status = 'invited'
-                RETURNING id::text AS membership_id, membership_status, ended_at
+                RETURNING id::text AS membership_id, enterprise_id::text AS enterprise_id,
+                          user_account_id::text AS user_account_id, membership_role,
+                          membership_status, ended_at
                 """
             ),
             {"membership_id": membership_id, "account_id": account["id"]},
@@ -362,7 +440,20 @@ async def decline_member_invitation(
         row = result.mappings().one_or_none()
         if row is None:
             raise HTTPException(status_code=404, detail="Pending invitation not found")
-        return dict(row)
+        declined = dict(row)
+        await _record_membership_event(
+            session,
+            enterprise_id=UUID(declined["enterprise_id"]),
+            membership_id=declined["membership_id"],
+            target_account_id=declined["user_account_id"],
+            actor_account_id=account["id"],
+            action="declined",
+            old_role=declined["membership_role"],
+            new_role=declined["membership_role"],
+            old_status="invited",
+            new_status="revoked",
+        )
+        return declined
 
 
 @router.patch("/members/{membership_id}")
@@ -446,7 +537,19 @@ async def update_enterprise_member(
                     END,
                     ended_at = CASE
                         WHEN CAST(:membership_status AS varchar) = 'active' THEN NULL
-                        ELSE now()
+                        WHEN CAST(:membership_status AS varchar) = 'revoked' THEN COALESCE(ended_at, now())
+                        ELSE ended_at
+                    END,
+                    suspended_at = CASE
+                        WHEN CAST(:membership_status AS varchar) = 'suspended'
+                        THEN COALESCE(suspended_at, now())
+                        WHEN CAST(:membership_status AS varchar) = 'active' THEN NULL
+                        ELSE suspended_at
+                    END,
+                    revoked_at = CASE
+                        WHEN CAST(:membership_status AS varchar) = 'revoked'
+                        THEN COALESCE(revoked_at, now())
+                        ELSE revoked_at
                     END
                 WHERE id = :membership_id
                 RETURNING id::text AS membership_id, user_account_id::text AS user_account_id,
@@ -459,4 +562,31 @@ async def update_enterprise_member(
                 "membership_status": desired_status,
             },
         )
-        return dict(result.mappings().one())
+        updated = dict(result.mappings().one())
+        if desired_role != member["membership_role"]:
+            await _record_membership_event(
+                session,
+                enterprise_id=enterprise_id,
+                membership_id=updated["membership_id"],
+                target_account_id=updated["user_account_id"],
+                actor_account_id=account["id"],
+                action="role_changed",
+                old_role=member["membership_role"],
+                new_role=desired_role,
+                old_status=member["membership_status"],
+                new_status=desired_status,
+            )
+        if desired_status != member["membership_status"]:
+            await _record_membership_event(
+                session,
+                enterprise_id=enterprise_id,
+                membership_id=updated["membership_id"],
+                target_account_id=updated["user_account_id"],
+                actor_account_id=account["id"],
+                action="status_changed",
+                old_role=member["membership_role"],
+                new_role=desired_role,
+                old_status=member["membership_status"],
+                new_status=desired_status,
+            )
+        return updated

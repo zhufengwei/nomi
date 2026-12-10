@@ -435,6 +435,9 @@ def test_clean_application_asset_can_be_bound_and_served_as_product_image(monkey
                     {"id": product_id},
                 )
                 connection.execute(
+                    text("SELECT set_config('nomi.allow_owner_removal', 'on', true)")
+                )
+                connection.execute(
                     text("DELETE FROM enterprise_membership WHERE enterprise_id = :id"),
                     {"id": enterprise_id},
                 )

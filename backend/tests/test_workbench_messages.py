@@ -299,6 +299,9 @@ def test_platform_cooperation_inbox_is_real_and_tenant_scoped(monkeypatch) -> No
                     {"ids": enterprise_ids},
                 )
                 connection.execute(
+                    text("SELECT set_config('nomi.allow_owner_removal', 'on', true)")
+                )
+                connection.execute(
                     text(
                         """
                         DELETE FROM enterprise_membership

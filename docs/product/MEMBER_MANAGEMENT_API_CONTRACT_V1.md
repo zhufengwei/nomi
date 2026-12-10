@@ -51,10 +51,14 @@
 - 企业成员修改/邀请/撤销在事务内先锁定 enterprise 行并重新校验操作者角色，再锁定 membership/user_account 行；避免并发降级造成零 owner 或过期管理员权限继续执行。
 - 角色/状态修改锁定 membership 行；最后 owner 检查在同一事务内执行。
 - 角色、状态和接受/拒绝结果由数据库现有 check constraints 限制。
+- 数据库新增 invited 状态部分唯一索引，阻止同一账号/企业重复 pending 邀请。
+- 数据库新增 `ck_enterprise_membership_status_times`：active 必须有 joined_at 且 ended_at 为空；invited 不得有 joined/ended/suspended/revoked 时间；suspended 必须有 suspended_at；revoked 必须有 revoked_at。`ended_at` 仅用于 revoked 的永久结束语义，suspended 使用 suspended_at。
+- 数据库新增延迟约束触发器：任何 INSERT/UPDATE/DELETE 在事务提交前都必须保证企业至少有一个 active owner；并发降级/删除通过 enterprise 行锁串行化。受控数据清理可通过事务内 `nomi.allow_owner_removal` 绕过，仅限测试/运维脚本。
+- 新增 append-only `enterprise_membership_event`：邀请、接受、拒绝、撤销、暂停、恢复、角色/状态变更均写事件；事件禁止 UPDATE/DELETE，保留 actor、目标账号、旧/新角色和状态。
 
 ## 5. 已知限制与后续
 
 - 尚未实现外部邮件投递、未注册邮箱邀请、邀请过期时间和独立邀请 token。
-- 尚未建立企业成员变更事件表；当前不能宣称有完整成员审计历史。
+- 成员变更事件表已建立；API 已写入邀请、接受、拒绝、撤销和角色/状态变更事件，但恢复/暂停的专用接口尚未拆分。
 - 已新增成员列表、邀请、撤销待处理邀请、站内接受/拒绝邀请，以及角色/状态调整控件；浏览器 E2E 仍待实现。
 - 后续若启用外部邀请，需新增一次性 token hash、expires_at、revoked_at、accepted_at，并对邮件服务做独立配置与安全评审。

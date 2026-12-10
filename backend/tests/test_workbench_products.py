@@ -284,6 +284,9 @@ def test_product_center_creates_models_specs_moq_and_private_price_tiers(monkeyp
                 )
             if enterprise_id:
                 connection.execute(
+                    text("SELECT set_config('nomi.allow_owner_removal', 'on', true)")
+                )
+                connection.execute(
                     text("DELETE FROM enterprise_membership WHERE enterprise_id = :id"),
                     {"id": enterprise_id},
                 )

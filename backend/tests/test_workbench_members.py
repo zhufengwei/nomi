@@ -133,6 +133,19 @@ def test_enterprise_member_invitation_acceptance_and_owner_protection(monkeypatc
             )
             assert accepted.status_code == 200, accepted.text
             assert accepted.json()["membership_status"] == "active"
+            with engine.connect() as connection:
+                actions = connection.execute(
+                    text(
+                        """
+                        SELECT action FROM enterprise_membership_event
+                        WHERE enterprise_id = :enterprise_id
+                        ORDER BY occurred_at, id
+                        """
+                    ),
+                    {"enterprise_id": enterprise_id},
+                ).scalars().all()
+            assert "invited" in actions
+            assert "accepted" in actions
 
             members = client.get(
                 "/api/v1/workbench/members",
@@ -201,6 +214,18 @@ def test_enterprise_member_invitation_acceptance_and_owner_protection(monkeypatc
     finally:
         if enterprise_id is not None:
             with engine.begin() as connection:
+                connection.execute(
+                    text("SELECT set_config('nomi.allow_owner_removal', 'on', true)")
+                )
+                connection.execute(
+                    text("SELECT set_config('nomi.allow_event_removal', 'on', true)")
+                )
+                connection.execute(
+                    text(
+                        "DELETE FROM enterprise_membership_event WHERE enterprise_id = :enterprise_id"
+                    ),
+                    {"enterprise_id": enterprise_id},
+                )
                 connection.execute(
                     text("DELETE FROM enterprise_membership WHERE enterprise_id = :enterprise_id"),
                     {"enterprise_id": enterprise_id},

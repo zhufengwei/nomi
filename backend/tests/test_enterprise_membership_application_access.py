@@ -58,8 +58,10 @@ def test_enterprise_members_can_read_and_edit_supplier_applications(monkeypatch)
                         text(
                             """
                             INSERT INTO enterprise_membership
-                                (user_account_id, enterprise_id, membership_role, membership_status)
-                            VALUES (CAST(:account_id AS uuid), :enterprise_id, :role, 'active')
+                                (user_account_id, enterprise_id, membership_role,
+                                 membership_status, joined_at)
+                            VALUES (CAST(:account_id AS uuid), :enterprise_id,
+                                    :role, 'active', now())
                             """
                         ),
                         {
@@ -72,8 +74,10 @@ def test_enterprise_members_can_read_and_edit_supplier_applications(monkeypatch)
                     text(
                         """
                         INSERT INTO enterprise_membership
-                            (user_account_id, enterprise_id, membership_role, membership_status)
-                        VALUES (CAST(:account_id AS uuid), :enterprise_id, 'editor', 'suspended')
+                            (user_account_id, enterprise_id, membership_role,
+                             membership_status, joined_at, suspended_at)
+                        VALUES (CAST(:account_id AS uuid), :enterprise_id,
+                                'editor', 'suspended', now(), now())
                         """
                     ),
                     {
@@ -158,6 +162,9 @@ def test_enterprise_members_can_read_and_edit_supplier_applications(monkeypatch)
                     text("DELETE FROM supplier_application WHERE id = CAST(:id AS uuid)"),
                     {"id": application_id},
                 )
+            connection.execute(
+                text("SELECT set_config('nomi.allow_owner_removal', 'on', true)")
+            )
             connection.execute(
                 text("DELETE FROM enterprise_membership WHERE enterprise_id = :id"),
                 {"id": enterprise_id},
