@@ -79,11 +79,28 @@ def _database_key(url: str) -> tuple[str | None, int | None, str | None]:
     return (parsed.host, parsed.port, parsed.database)
 
 
-def _assert_app_and_test_database_match(test_url: str) -> None:
-    if _database_key(get_settings().database_url) != _database_key(test_url):
+def _assert_database_match(app_url: str, test_url: str) -> None:
+    if _database_key(app_url) != _database_key(test_url):
         raise RuntimeError(
             "DATABASE_URL and NOMI_TEST_DATABASE_URL must target the same test database"
         )
+
+
+def _assert_app_and_test_database_match(test_url: str) -> None:
+    _assert_database_match(get_settings().database_url, test_url)
+
+
+def _delete_test_accounts(connection, subjects: list[str], provider: str) -> int:
+    return connection.execute(
+        text(
+            """
+            DELETE FROM user_account
+            WHERE subject_id = ANY(CAST(:subjects AS text[]))
+              AND identity_provider = :provider
+            """
+        ),
+        {"subjects": subjects, "provider": provider},
+    ).rowcount
 
 
 def test_test_database_guard_fails_closed() -> None:
@@ -93,10 +110,91 @@ def test_test_database_guard_fails_closed() -> None:
         _require_test_database_url(
             {"NOMI_TEST_DATABASE_URL": "postgresql+psycopg://u:p@localhost/gnb"}
         )
+    with pytest.raises(RuntimeError, match="PostgreSQL"):
+        _require_test_database_url(
+            {"NOMI_TEST_DATABASE_URL": "sqlite:///nomi_backend_test"}
+        )
     accepted = _require_test_database_url(
         {"NOMI_TEST_DATABASE_URL": "postgresql+psycopg://u:p@localhost/nomi_backend_test"}
     )
     assert accepted.endswith("/nomi_backend_test")
+
+
+def test_app_and_test_database_mismatch_fails_closed(monkeypatch) -> None:
+    test_url = "postgresql+psycopg://u:p@localhost/nomi_backend_test"
+    monkeypatch.setattr(get_settings(), "database_url", test_url)
+    _assert_app_and_test_database_match(test_url)
+
+    for mismatched in (
+        "postgresql+psycopg://u:p@otherhost/nomi_backend_test",
+        "postgresql+psycopg://u:p@localhost:5433/nomi_backend_test",
+        "postgresql+psycopg://u:p@localhost/nomi_app",
+    ):
+        monkeypatch.setattr(get_settings(), "database_url", mismatched)
+        with pytest.raises(RuntimeError, match="same test database"):
+            _assert_app_and_test_database_match(test_url)
+
+
+def test_cleanup_deletes_server_created_account_without_recorded_id() -> None:
+    test_url = _require_test_database_url(os.environ)
+    _assert_app_and_test_database_match(test_url)
+    provider = get_settings().oidc_provider_id
+    subject = f"g5-unrecorded-{uuid4()}"
+    engine = create_engine(test_url)
+    before_accounts = None
+
+    try:
+        with engine.begin() as connection:
+            before_accounts = connection.execute(
+                text("SELECT count(*) FROM user_account")
+            ).scalar_one()
+            colliding = connection.execute(
+                text(
+                    """
+                    SELECT count(*) FROM user_account
+                    WHERE identity_provider = :provider AND subject_id = :subject
+                    """
+                ),
+                {"provider": provider, "subject": subject},
+            ).scalar_one()
+            if colliding:
+                raise RuntimeError("Test subject already exists; refusing to delete it")
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO user_account (identity_provider, subject_id)
+                    VALUES (:provider, :subject)
+                    """
+                ),
+                {"provider": provider, "subject": subject},
+            )
+            created = connection.execute(
+                text("SELECT count(*) FROM user_account")
+            ).scalar_one()
+            assert created == before_accounts + 1
+
+        # No account id from the insert above is carried into cleanup.
+        with engine.begin() as connection:
+            deleted = _delete_test_accounts(connection, [subject], provider)
+            assert deleted == 1
+            remaining = connection.execute(
+                text(
+                    """
+                    SELECT count(*) FROM user_account
+                    WHERE identity_provider = :provider AND subject_id = :subject
+                    """
+                ),
+                {"provider": provider, "subject": subject},
+            ).scalar_one()
+            assert remaining == 0
+            after_accounts = connection.execute(
+                text("SELECT count(*) FROM user_account")
+            ).scalar_one()
+            assert after_accounts == before_accounts
+    finally:
+        with engine.begin() as connection:
+            _delete_test_accounts(connection, [subject], provider)
+        engine.dispose()
 
 
 def test_group_production_internal_field_disclosure(monkeypatch) -> None:
@@ -129,7 +227,6 @@ def test_group_production_internal_field_disclosure(monkeypatch) -> None:
     engine = create_engine(test_url)
     enterprise_ids: list[str] = []
     test_subjects = list(subjects.values())
-    account_ids: list[str] = []
     factory_id = None
     product_id = None
     group_id = None
@@ -174,7 +271,6 @@ def test_group_production_internal_field_disclosure(monkeypatch) -> None:
                 response = client.get("/api/v1/auth/me", headers=_headers(token))
                 assert response.status_code == 200, response.text
                 accounts[token] = response.json()
-                account_ids.append(response.json()["id"])
 
             owner_headers = _headers("owner-token")
             owner_viewer_headers = _headers("owner-viewer-token")
@@ -619,20 +715,8 @@ def test_group_production_internal_field_disclosure(monkeypatch) -> None:
                     text("DELETE FROM enterprise WHERE id = ANY(CAST(:ids AS uuid[]))"),
                     {"ids": enterprise_ids},
                 )
-            connection.execute(
-                text(
-                    """
-                    DELETE FROM user_account
-                    WHERE id = ANY(CAST(:ids AS uuid[]))
-                      AND subject_id = ANY(CAST(:subjects AS text[]))
-                      AND identity_provider = :provider
-                    """
-                ),
-                {
-                    "ids": account_ids,
-                    "subjects": test_subjects,
-                    "provider": get_settings().oidc_provider_id,
-                },
+            _delete_test_accounts(
+                connection, test_subjects, get_settings().oidc_provider_id
             )
             if before_accounts is not None:
                 after_accounts = connection.execute(
