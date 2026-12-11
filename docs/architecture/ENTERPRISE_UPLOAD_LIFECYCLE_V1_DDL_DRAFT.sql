@@ -1,9 +1,12 @@
 -- Enterprise Upload Lifecycle V1 — DDL DRAFT
 --
 -- STATUS: DESIGN ONLY. NOT EXECUTED. NOT ALEMBIC-MANAGED. DO NOT RUN.
--- Revision 5 (REV7, 2026-12-11; OWN-029 update same day). Current baseline:
--- PR #8 HEAD 3c0de0f (base PR #6 HEAD f5d6c63); PR #6 base / PR #2 HEAD
--- a58d424; migration chain ends at 0024_file_visibility_shared. Historical
+-- Revision 5 (REV7, 2026-12-11; OWN-029 update same day). Reviewed design
+-- baseline (PR #8 tip before the OWN-034 documentation-only commits):
+-- PR #8 3c0de0f on PR #6 f5d6c63; the tip reviewed for this clarification was
+-- 87614bd, and this documentation-only commit advances it again, so no later
+-- tip is declared as fixed here. PR #6 base / PR #2 HEAD a58d424; migration
+-- chain ends at 0024_file_visibility_shared. Historical
 -- pre-rebase baseline: PR #8 d945733 on PR #6 21554b0, with 44cd17b as the
 -- pre-rebase E.11 head; superseded by the OWN-029 rebase and kept only as
 -- history, not as a current declaration. backend/app, backend/alembic and
