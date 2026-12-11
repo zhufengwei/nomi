@@ -110,6 +110,10 @@ def test_test_database_guard_fails_closed() -> None:
         _require_test_database_url(
             {"NOMI_TEST_DATABASE_URL": "postgresql+psycopg://u:p@localhost/gnb"}
         )
+    with pytest.raises(RuntimeError, match="ending in _test"):
+        _require_test_database_url(
+            {"NOMI_TEST_DATABASE_URL": "postgresql+psycopg://u:p@localhost/"}
+        )
     with pytest.raises(RuntimeError, match="PostgreSQL"):
         _require_test_database_url(
             {"NOMI_TEST_DATABASE_URL": "sqlite:///nomi_backend_test"}
