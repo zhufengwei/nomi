@@ -154,6 +154,11 @@
 --        legacy product-image bind in stages 1-2. The rollout comment and
 --        design §11.13 record the ordered stage matrix and the migration-order
 --        test matrix (all tests DESIGN ONLY / NOT RUN).
+--   R8-4 (DB-ARCH-001 Revision 10 P2) D.1a takes LOCK TABLE ... ACCESS
+--        EXCLUSIVE before the candidate UPDATE, so the UPDATE, the unresolved
+--        preflight, ADD CONSTRAINT and VALIDATE run under one lock. The
+--        §11.13 no-write-window proof now matches the statement order; MO-11
+--        covers the two-session blocking test (DESIGN ONLY / NOT RUN).
 --
 -- Every test implied by this file is NOT RUN. No database was connected.
 
@@ -1138,6 +1143,17 @@ WHERE fa.id = counted.file_asset_id
 -- so each interim asset has exactly one candidate here. A row with zero or
 -- more than one distinct candidate is NOT defaulted: the transaction aborts and
 -- the operator resolves it with nomi_repair_file_asset_owner (E.9b).
+--
+-- Take the write-exclusion lock BEFORE the candidate UPDATE and the preflight
+-- (DB-ARCH-001 Revision 10 P2). LOCK TABLE ... ACCESS EXCLUSIVE is held until
+-- COMMIT, so the UPDATE, the unresolved preflight, ADD CONSTRAINT and
+-- VALIDATE all run under one lock: no writer can insert between the preflight
+-- and the constraint, and the §11.13 no-write-window argument matches the
+-- statement order. Must run inside the migration transaction (Alembic does).
+-- The lock blocks all file_asset readers/writers until COMMIT; see §11.13
+-- "Lock impact and deployment preconditions" for the drain/window rules.
+LOCK TABLE public.file_asset IN ACCESS EXCLUSIVE MODE;
+
 WITH candidates AS (
     SELECT a.file_asset_id, sa.enterprise_id
     FROM supplier_application_attachment a
@@ -1192,11 +1208,14 @@ $$;
 
 -- Stage 3 constraint (same transaction, after D.1a). Applicant-owned rows keep
 -- owner_enterprise_id = NULL at every stage; the predicate only constrains
--- enterprise-owned rows. ADD CONSTRAINT takes ACCESS EXCLUSIVE and holds it
--- through VALIDATE and COMMIT, so a concurrent writer either committed before
--- the D.1a preflight or blocks and is then evaluated against the active CHECK;
--- the only writer that could produce a violating enterprise_owned row is the
--- legacy adapter, which the stage-3 deployment gate has removed.
+-- enterprise-owned rows. The ACCESS EXCLUSIVE lock was taken at the start of
+-- D.1a and is still held here, so ADD CONSTRAINT does not widen the exclusion
+-- window: any writer that committed before the lock is covered by the D.1a
+-- UPDATE/preflight, any writer that arrives during the lock blocks, and every
+-- writer after COMMIT is evaluated against the active CHECK. The only writer
+-- that could produce a violating enterprise_owned row is the legacy adapter,
+-- which the stage-3 deployment gate has removed; if a deploy violates the
+-- gate, VALIDATE fails closed and the migration rolls back.
 ALTER TABLE file_asset
     ADD CONSTRAINT ck_file_asset_owner_required
     CHECK (ownership_scope <> 'enterprise_owned' OR owner_enterprise_id IS NOT NULL)
