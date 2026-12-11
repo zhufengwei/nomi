@@ -35,6 +35,7 @@ jobs:
         working-directory: backend
     env:
       DATABASE_URL: postgresql+psycopg://nomi_test:nomi_test_only@localhost:5432/nomi_backend_test
+      PSQL_URL: postgresql://nomi_test:nomi_test_only@localhost:5432/nomi_backend_test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -50,6 +51,38 @@ jobs:
         run: alembic upgrade head
       - name: Verify Alembic head
         run: alembic current
+      - name: Verify append-only and identity triggers are enabled
+        run: |
+          set -euo pipefail
+          psql "$PSQL_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            expected_count integer;
+            disabled_count integer;
+          BEGIN
+            SELECT count(*) INTO expected_count
+            FROM pg_trigger t
+            WHERE NOT t.tgisinternal
+              AND t.tgname IN (
+                'trg_membership_event_immutable',
+                'trg_guard_enterprise_owner',
+                'trg_supplier_revision_immutable',
+                'trg_claim_revision_immutable',
+                'trg_validate_product_image_asset'
+              )
+              AND t.tgenabled <> 'D';
+            IF expected_count <> 5 THEN
+              RAISE EXCEPTION 'Expected five enabled security triggers, got %', expected_count;
+            END IF;
+
+            SELECT count(*) INTO disabled_count
+            FROM pg_trigger
+            WHERE NOT tgisinternal AND tgenabled = 'D';
+            IF disabled_count <> 0 THEN
+              RAISE EXCEPTION 'Found % disabled triggers', disabled_count;
+            END IF;
+          END $$;
+          SQL
       - name: Run API tests
         run: pytest -q
       - name: Lint

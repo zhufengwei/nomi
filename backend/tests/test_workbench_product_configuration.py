@@ -1,0 +1,380 @@
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+from sqlalchemy import create_engine, text
+
+from app.api.workbench_product_configuration import (
+    ProductCommercialTermsUpdate,
+    ProductPriceTierConfiguration,
+    ProductStructureUpdate,
+)
+from app.core.config import get_settings
+from app.core.identity import VerifiedIdentity
+from app.main import create_app
+
+
+def test_product_configuration_schemas_reject_invalid_terms() -> None:
+    with pytest.raises(ValidationError):
+        ProductPriceTierConfiguration(
+            minimum_quantity=100,
+            maximum_quantity=10,
+            currency_code="USD",
+            price_amount=5,
+            price_unit_code="pcs",
+        )
+
+    with pytest.raises(ValidationError):
+        ProductCommercialTermsUpdate.model_validate(
+            {
+                "enterprise_id": str(uuid4()),
+                "expected_updated_at": "2026-12-10T10:00:00",
+            }
+        )
+
+
+def test_product_structure_rejects_naive_expected_version() -> None:
+    with pytest.raises(ValidationError):
+        ProductStructureUpdate.model_validate(
+            {
+                "enterprise_id": str(uuid4()),
+                "expected_updated_at": "2026-12-10T10:00:00",
+                "factory_relations": [
+                    {"factory_id": str(uuid4()), "production_relation_type": "self_manufactured"}
+                ],
+                "models": [],
+            }
+        )
+
+
+def test_product_configuration_routes_are_registered() -> None:
+    paths = set(create_app().openapi()["paths"])
+    assert "/api/v1/workbench/products/{product_id}/structure" in paths
+    assert "/api/v1/workbench/products/{product_id}/commercial-terms" in paths
+
+
+def test_product_structure_and_commercial_terms_lifecycle(monkeypatch) -> None:
+    suffix = uuid4()
+    token = "product-configuration-owner-token"
+    subject = f"product-configuration-owner-{suffix}"
+
+    def fake_verify(_token, _settings):
+        return VerifiedIdentity(
+            issuer="https://identity.example.test/",
+            subject=subject,
+            email=f"{subject}@example.test",
+            email_verified=True,
+            display_name=subject,
+        )
+
+    monkeypatch.setattr("app.core.auth.verify_identity_token", fake_verify)
+    engine = create_engine(get_settings().database_url.replace("+asyncpg", "+psycopg"))
+    enterprise_id = None
+    factory_id = None
+    product_id = None
+    model_id = None
+    variant_id = None
+
+    try:
+        with TestClient(create_app()) as client:
+            account = client.get(
+                "/api/v1/auth/me",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert account.status_code == 200
+            headers = {"Authorization": f"Bearer {token}"}
+
+            with engine.begin() as connection:
+                enterprise_id = connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise (legal_name, country_code)
+                        VALUES ('Product Configuration Test Enterprise', 'CN')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_membership
+                            (user_account_id, enterprise_id, membership_role,
+                             membership_status, joined_at)
+                        VALUES
+                            (CAST(:account_id AS uuid), :enterprise_id, 'owner', 'active', now())
+                        """
+                    ),
+                    {"account_id": account.json()["id"], "enterprise_id": enterprise_id},
+                )
+                factory_id = connection.execute(
+                    text(
+                        """
+                        INSERT INTO factory_profile (profile_name)
+                        VALUES ('Product Configuration Factory')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_factory_relation
+                            (enterprise_id, factory_profile_id, relation_type)
+                        VALUES (:enterprise_id, :factory_id, 'owner')
+                        """
+                    ),
+                    {"enterprise_id": enterprise_id, "factory_id": factory_id},
+                )
+                product_id = connection.execute(
+                    text(
+                        """
+                        INSERT INTO product (enterprise_id, product_name)
+                        VALUES (:enterprise_id, 'Initial Product')
+                        RETURNING id
+                        """
+                    ),
+                    {"enterprise_id": enterprise_id},
+                ).scalar_one()
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO product_factory_relation
+                            (product_id, factory_profile_id, production_relation_type,
+                             enterprise_id, enterprise_factory_relation_id)
+                        VALUES
+                            (:product_id, :factory_id, 'self_manufactured', :enterprise_id,
+                             (SELECT id FROM enterprise_factory_relation
+                              WHERE enterprise_id = :enterprise_id
+                                AND factory_profile_id = :factory_id
+                              ORDER BY created_at, id LIMIT 1))
+                        """
+                    ),
+                    {
+                        "product_id": product_id,
+                        "factory_id": factory_id,
+                        "enterprise_id": enterprise_id,
+                    },
+                )
+                model_id = connection.execute(
+                    text(
+                        """
+                        INSERT INTO product_model (product_id, model_code, model_name)
+                        VALUES (:product_id, 'M-100', 'Original Model')
+                        RETURNING id
+                        """
+                    ),
+                    {"product_id": product_id},
+                ).scalar_one()
+                variant_id = connection.execute(
+                    text(
+                        """
+                        INSERT INTO product_variant
+                            (product_id, model_id, variant_code, variant_name)
+                        VALUES (:product_id, :model_id, 'V-100', 'Original Variant')
+                        RETURNING id
+                        """
+                    ),
+                    {"product_id": product_id, "model_id": model_id},
+                ).scalar_one()
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO product_variant_specification
+                            (variant_id, attribute_name, attribute_value, unit_code)
+                        VALUES (:variant_id, 'Diameter', '10', 'mm')
+                        """
+                    ),
+                    {"variant_id": variant_id},
+                )
+
+            detail_url = f"/api/v1/workbench/products/{product_id}"
+            params = {"enterprise_id": str(enterprise_id)}
+            initial = client.get(detail_url, params=params, headers=headers)
+            assert initial.status_code == 200, initial.text
+            initial_version = initial.json()["updated_at"]
+
+            structure = client.put(
+                f"{detail_url}/structure",
+                headers=headers,
+                json={
+                    "enterprise_id": str(enterprise_id),
+                    "expected_updated_at": initial_version,
+                    "factory_relations": [
+                        {
+                            "factory_id": str(factory_id),
+                            "production_relation_type": "self_manufactured",
+                        }
+                    ],
+                    "models": [
+                        {
+                            "model_id": str(model_id),
+                            "model_code": "M-100",
+                            "model_name": "Revised Model",
+                            "variants": [
+                                {
+                                    "variant_id": str(variant_id),
+                                    "variant_code": "V-100",
+                                    "variant_name": "Revised Variant",
+                                    "specifications": [
+                                        {
+                                            "attribute_name": "Diameter",
+                                            "attribute_value": "12",
+                                            "unit_code": "mm",
+                                            "sort_order": 0,
+                                        },
+                                        {
+                                            "attribute_name": "Material",
+                                            "attribute_value": "Stainless Steel",
+                                            "unit_code": None,
+                                            "sort_order": 1,
+                                        },
+                                    ],
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+            assert structure.status_code == 200, structure.text
+            assert structure.json()["models"][0]["model_name"] == "Revised Model"
+            structure_version = structure.json()["updated_at"]
+
+            terms = client.put(
+                f"{detail_url}/commercial-terms",
+                headers=headers,
+                json={
+                    "enterprise_id": str(enterprise_id),
+                    "expected_updated_at": structure_version,
+                    "moqs": [
+                        {
+                            "model_id": str(model_id),
+                            "variant_id": str(variant_id),
+                            "minimum_quantity": 100,
+                            "unit_code": "pcs",
+                            "note": "Initial production minimum",
+                        }
+                    ],
+                    "price_tiers": [
+                        {
+                            "model_id": str(model_id),
+                            "variant_id": str(variant_id),
+                            "minimum_quantity": 100,
+                            "maximum_quantity": 499,
+                            "currency_code": "usd",
+                            "price_amount": "2.50",
+                            "price_unit_code": "pcs",
+                            "visibility_scope": "private",
+                        }
+                    ],
+                },
+            )
+            assert terms.status_code == 200, terms.text
+            terms_version = terms.json()["updated_at"]
+
+            updated = client.get(detail_url, params=params, headers=headers)
+            assert updated.status_code == 200
+            assert updated.json()["models"][0]["variants"][0]["specifications"][0][
+                "attribute_value"
+            ] == "12"
+            assert len(updated.json()["moqs"]) == 1
+            assert len(updated.json()["price_tiers"]) == 1
+            assert updated.json()["price_tiers"][0]["currency_code"] == "USD"
+
+            stale = client.put(
+                f"{detail_url}/structure",
+                headers=headers,
+                json={
+                    "enterprise_id": str(enterprise_id),
+                    "expected_updated_at": initial_version,
+                    "factory_relations": [
+                        {
+                            "factory_id": str(factory_id),
+                            "production_relation_type": "self_manufactured",
+                        }
+                    ],
+                    "models": [],
+                },
+            )
+            assert stale.status_code == 409
+
+            protected_delete = client.put(
+                f"{detail_url}/structure",
+                headers=headers,
+                json={
+                    "enterprise_id": str(enterprise_id),
+                    "expected_updated_at": terms_version,
+                    "factory_relations": [
+                        {
+                            "factory_id": str(factory_id),
+                            "production_relation_type": "self_manufactured",
+                        }
+                    ],
+                    "models": [
+                        {
+                            "model_id": str(model_id),
+                            "model_code": "M-100",
+                            "model_name": "Revised Model",
+                            "variants": [],
+                        }
+                    ],
+                },
+            )
+            assert protected_delete.status_code == 409
+    finally:
+        if product_id is not None:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("DELETE FROM product_price_tier WHERE product_id = :product_id"),
+                    {"product_id": product_id},
+                )
+                connection.execute(
+                    text("DELETE FROM product_moq WHERE product_id = :product_id"),
+                    {"product_id": product_id},
+                )
+                connection.execute(
+                    text(
+                        """
+                        DELETE FROM product_variant_specification
+                        WHERE variant_id IN (SELECT id FROM product_variant WHERE product_id = :product_id)
+                        """
+                    ),
+                    {"product_id": product_id},
+                )
+                connection.execute(
+                    text("DELETE FROM product_variant WHERE product_id = :product_id"),
+                    {"product_id": product_id},
+                )
+                connection.execute(
+                    text("DELETE FROM product_model WHERE product_id = :product_id"),
+                    {"product_id": product_id},
+                )
+                connection.execute(
+                    text("DELETE FROM product_factory_relation WHERE product_id = :product_id"),
+                    {"product_id": product_id},
+                )
+                connection.execute(
+                    text("DELETE FROM product WHERE id = :product_id"),
+                    {"product_id": product_id},
+                )
+        if factory_id is not None:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("DELETE FROM enterprise_factory_relation WHERE factory_profile_id = :factory_id"),
+                    {"factory_id": factory_id},
+                )
+                connection.execute(
+                    text("DELETE FROM factory_profile WHERE id = :factory_id"),
+                    {"factory_id": factory_id},
+                )
+        if enterprise_id is not None:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("DELETE FROM enterprise_membership WHERE enterprise_id = :enterprise_id"),
+                    {"enterprise_id": enterprise_id},
+                )
+                connection.execute(
+                    text("DELETE FROM enterprise WHERE id = :enterprise_id"),
+                    {"enterprise_id": enterprise_id},
+                )
+        engine.dispose()

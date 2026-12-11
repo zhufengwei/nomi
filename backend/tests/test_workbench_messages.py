@@ -273,6 +273,15 @@ def test_platform_cooperation_inbox_is_real_and_tenant_scoped(monkeypatch) -> No
                 connection.execute(
                     text(
                         """
+                        DELETE FROM platform_conversation_participant
+                        WHERE conversation_id = CAST(:conversation_id AS uuid)
+                        """
+                    ),
+                    {"conversation_id": conversation_id},
+                )
+                connection.execute(
+                    text(
+                        """
                         DELETE FROM platform_conversation
                         WHERE id = CAST(:conversation_id AS uuid)
                         """

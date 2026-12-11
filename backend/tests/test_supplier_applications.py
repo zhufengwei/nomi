@@ -152,9 +152,25 @@ def test_supplier_application_draft_steps_and_ownership(monkeypatch) -> None:
             assert "factory" in incomplete.json()["detail"]["missing_steps"]
 
             step_payloads = {
-                "factory": {"profile_name": "Huzhou Production Site"},
-                "products": {"products": [{"product_name": "Precision shaft"}]},
-                "equipment_capacity": {"equipment": [{"equipment_name": "CNC lathe"}]},
+                "factory": {
+                    "profile_name": "Huzhou Production Site",
+                    "country_code": "CN",
+                    "city": "Huzhou",
+                    "address_line": "No. 1 Factory Road",
+                },
+                "products": {
+                    "products": [{
+                        "product_name": "Precision shaft",
+                        "production_factory_name": "Huzhou Production Site",
+                    }],
+                },
+                "equipment_capacity": {
+                    "equipment": [{
+                        "equipment_category": "Machining",
+                        "equipment_name": "CNC lathe",
+                        "quantity": 1,
+                    }],
+                },
                 "quality_qualification": {"quality_description": "Incoming and final inspection"},
                 "site_media": {"site_description": "Main workshop and production floor"},
             }

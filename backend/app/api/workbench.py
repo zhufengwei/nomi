@@ -459,13 +459,26 @@ async def list_partner_bookmarks(
             """
             SELECT
                 b.target_enterprise_id::text AS enterprise_id,
-                e.legal_name,
-                e.country_code,
-                e.registered_city,
+                CASE
+                    WHEN d.visibility_scope = 'platform' AND d.searchable_fields ? 'name'
+                    THEN e.legal_name
+                    ELSE NULL
+                END AS legal_name,
+                CASE
+                    WHEN d.visibility_scope = 'platform' AND d.searchable_fields ? 'location'
+                    THEN e.country_code
+                    ELSE NULL
+                END AS country_code,
+                CASE
+                    WHEN d.visibility_scope = 'platform' AND d.searchable_fields ? 'location'
+                    THEN e.registered_city
+                    ELSE NULL
+                END AS registered_city,
                 b.note,
                 b.created_at
             FROM enterprise_partner_bookmark b
             JOIN enterprise e ON e.id = b.target_enterprise_id
+            LEFT JOIN enterprise_directory_profile d ON d.enterprise_id = e.id
             WHERE b.owner_enterprise_id = :enterprise_id
             ORDER BY b.created_at DESC
             """
@@ -506,6 +519,157 @@ async def list_partner_bookmarks(
     }
 
 
+@router.get("/partners/{target_enterprise_id}")
+async def get_partner_detail(
+    target_enterprise_id: UUID,
+    enterprise_id: UUID,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    await _membership_role(session, account["id"], enterprise_id)
+    target_result = await session.execute(
+        text(
+            """
+            SELECT e.id::text AS enterprise_id, e.legal_name, e.country_code,
+                   e.registered_city, e.registered_admin_area_1,
+                   d.visibility_scope, COALESCE(d.searchable_fields, '[]'::jsonb) AS searchable_fields
+            FROM enterprise e
+            LEFT JOIN enterprise_directory_profile d ON d.enterprise_id = e.id
+            WHERE e.id = :target_enterprise_id AND e.record_status = 'active'
+            """
+        ),
+        {"target_enterprise_id": target_enterprise_id},
+    )
+    target = target_result.mappings().one_or_none()
+    if target is None or target_enterprise_id == enterprise_id:
+        raise HTTPException(status_code=404, detail="Partner enterprise not found")
+
+    bookmark_result = await session.execute(
+        text(
+            """
+            SELECT note FROM enterprise_partner_bookmark
+            WHERE owner_enterprise_id = :enterprise_id
+              AND target_enterprise_id = :target_enterprise_id
+            """
+        ),
+        {"enterprise_id": enterprise_id, "target_enterprise_id": target_enterprise_id},
+    )
+    bookmark = bookmark_result.mappings().one_or_none()
+
+    relationship_result = await session.execute(
+        text(
+            """
+            SELECT id::text AS relationship_id, relationship_type, accepted_at,
+                   CASE WHEN initiator_enterprise_id = :enterprise_id
+                        THEN 'initiated' ELSE 'received' END AS direction
+            FROM enterprise_cooperation_relationship
+            WHERE relationship_status = 'active'
+              AND (
+                  (initiator_enterprise_id = :enterprise_id
+                   AND recipient_enterprise_id = :target_enterprise_id)
+                  OR
+                  (recipient_enterprise_id = :enterprise_id
+                   AND initiator_enterprise_id = :target_enterprise_id)
+              )
+            ORDER BY accepted_at DESC
+            LIMIT 1
+            """
+        ),
+        {"enterprise_id": enterprise_id, "target_enterprise_id": target_enterprise_id},
+    )
+    relationship = relationship_result.mappings().one_or_none()
+
+    fields = set(target["searchable_fields"] or [])
+    is_public = target["visibility_scope"] == "platform"
+    if not is_public and bookmark is None and relationship is None:
+        raise HTTPException(status_code=404, detail="Partner enterprise not available")
+
+    name_visible = is_public and "name" in fields
+    location_visible = is_public and "location" in fields
+    business_types_visible = is_public and "business_types" in fields
+    products_visible = is_public and "products" in fields
+
+    business_types: list[str] = []
+    if business_types_visible:
+        business_result = await session.execute(
+            text(
+                """
+                SELECT business_type
+                FROM enterprise_business_type
+                WHERE enterprise_id = :target_enterprise_id
+                ORDER BY business_type
+                """
+            ),
+            {"target_enterprise_id": target_enterprise_id},
+        )
+        business_types = list(business_result.scalars().all())
+
+    products: list[dict[str, str]] = []
+    if products_visible:
+        product_result = await session.execute(
+            text(
+                """
+                SELECT id::text AS product_id, product_name
+                FROM product
+                WHERE enterprise_id = :target_enterprise_id
+                ORDER BY product_name
+                LIMIT 100
+                """
+            ),
+            {"target_enterprise_id": target_enterprise_id},
+        )
+        products = [dict(row) for row in product_result.mappings().all()]
+
+    factories: list[dict[str, Any]] = []
+    if name_visible or location_visible:
+        factory_result = await session.execute(
+            text(
+                """
+                SELECT fp.id::text AS factory_id,
+                       CASE WHEN :name_visible THEN fp.profile_name ELSE NULL END AS factory_name,
+                       CASE WHEN :location_visible THEN COALESCE(loc.city, e.registered_city) ELSE NULL END AS location
+                FROM enterprise_factory_relation efr
+                JOIN factory_profile fp ON fp.id = efr.factory_profile_id
+                JOIN enterprise e ON e.id = efr.enterprise_id
+                LEFT JOIN LATERAL (
+                    SELECT string_agg(DISTINCT f.city, ', ' ORDER BY f.city) AS city
+                    FROM factory_profile_facility fpf
+                    JOIN facility f ON f.id = fpf.facility_id
+                    WHERE fpf.factory_profile_id = fp.id
+                      AND fpf.relation_status = 'active'
+                      AND f.record_status = 'active'
+                ) loc ON TRUE
+                WHERE efr.enterprise_id = :target_enterprise_id
+                  AND efr.relation_status = 'active'
+                  AND fp.profile_status = 'active'
+                ORDER BY fp.profile_name
+                LIMIT 100
+                """
+            ),
+            {
+                "target_enterprise_id": target_enterprise_id,
+                "name_visible": name_visible,
+                "location_visible": location_visible,
+            },
+        )
+        factories = [dict(row) for row in factory_result.mappings().all()]
+
+    return {
+        "enterprise_id": str(target_enterprise_id),
+        "legal_name": target["legal_name"] if name_visible else None,
+        "country_code": target["country_code"] if location_visible else None,
+        "registered_city": target["registered_city"] if location_visible else None,
+        "registered_admin_area_1": target["registered_admin_area_1"] if location_visible else None,
+        "business_types": business_types,
+        "products": products,
+        "factories": factories,
+        "is_bookmarked": bookmark is not None,
+        "note": bookmark["note"] if bookmark is not None else None,
+        "relationship": dict(relationship) if relationship is not None else None,
+        "public_profile_available": name_visible,
+    }
+
+
 @router.post("/partners", status_code=status.HTTP_201_CREATED)
 async def create_partner_bookmark(
     payload: PartnerBookmarkCreate,
@@ -528,7 +692,22 @@ async def create_partner_bookmark(
         {"target_enterprise_id": payload.target_enterprise_id},
     )
     if visible.scalar_one_or_none() is None:
-        raise HTTPException(status_code=404, detail="Platform-visible enterprise not found")
+        existing_bookmark = await session.execute(
+            text(
+                """
+                SELECT 1
+                FROM enterprise_partner_bookmark
+                WHERE owner_enterprise_id = :owner_enterprise_id
+                  AND target_enterprise_id = :target_enterprise_id
+                """
+            ),
+            {
+                "owner_enterprise_id": payload.enterprise_id,
+                "target_enterprise_id": payload.target_enterprise_id,
+            },
+        )
+        if existing_bookmark.scalar_one_or_none() is None:
+            raise HTTPException(status_code=404, detail="Platform-visible enterprise not found")
 
     await session.commit()
     async with session.begin():

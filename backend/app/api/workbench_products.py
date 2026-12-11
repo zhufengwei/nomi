@@ -290,16 +290,23 @@ async def create_product(
     valid_factories = await session.execute(
         text(
             """
-            SELECT factory_profile_id
-            FROM enterprise_factory_relation
-            WHERE enterprise_id = :enterprise_id
-              AND factory_profile_id = ANY(:factory_ids)
-              AND relation_status = 'active'
+            SELECT DISTINCT ON (efr.factory_profile_id)
+                   efr.factory_profile_id,
+                   efr.id AS enterprise_factory_relation_id
+            FROM enterprise_factory_relation efr
+            WHERE efr.enterprise_id = :enterprise_id
+              AND efr.factory_profile_id = ANY(:factory_ids)
+              AND efr.relation_status = 'active'
+            ORDER BY efr.factory_profile_id, efr.created_at, efr.id
             """
         ),
         {"enterprise_id": payload.enterprise_id, "factory_ids": factory_ids},
     )
-    if len(valid_factories.scalars().all()) != len(factory_ids):
+    factory_relations = {
+        row["factory_profile_id"]: row["enterprise_factory_relation_id"]
+        for row in valid_factories.mappings().all()
+    }
+    if len(factory_relations) != len(factory_ids):
         raise HTTPException(status_code=422, detail="Every producing factory must belong to this enterprise")
 
     await session.commit()
@@ -348,15 +355,19 @@ async def create_product(
                 text(
                     """
                     INSERT INTO product_factory_relation
-                        (product_id, factory_profile_id, production_relation_type)
+                        (product_id, factory_profile_id, production_relation_type,
+                         enterprise_id, enterprise_factory_relation_id)
                     VALUES
-                        (CAST(:product_id AS uuid), :factory_id, :relation_type)
+                        (CAST(:product_id AS uuid), :factory_id, :relation_type,
+                         :enterprise_id, :enterprise_factory_relation_id)
                     """
                 ),
                 {
                     "product_id": product_id,
                     "factory_id": relation.factory_id,
                     "relation_type": relation.production_relation_type,
+                    "enterprise_id": payload.enterprise_id,
+                    "enterprise_factory_relation_id": factory_relations[relation.factory_id],
                 },
             )
 
@@ -621,15 +632,37 @@ async def get_product(
     images = await session.execute(
         text(
             """
-            SELECT id::text AS image_id, model_id::text AS model_id,
-                   variant_id::text AS variant_id, original_filename, mime_type,
-                   size_bytes, checksum_sha256, caption, sort_order, is_primary
-            FROM product_image
-            WHERE product_id = :product_id
-            ORDER BY sort_order, created_at
+            SELECT pi.id::text AS image_id, pi.model_id::text AS model_id,
+                   pi.variant_id::text AS variant_id,
+                   pi.file_asset_id::text AS file_asset_id,
+                   pi.file_asset_version_id::text AS file_asset_version_id,
+                   pi.original_filename, pi.mime_type,
+                   pi.size_bytes, pi.checksum_sha256, pi.caption,
+                   pi.sort_order, pi.is_primary
+            FROM product_image pi
+            JOIN file_asset fa ON fa.id = pi.file_asset_id
+            JOIN file_asset_version fav
+              ON fav.id = pi.file_asset_version_id
+             AND fav.file_asset_id = pi.file_asset_id
+            WHERE pi.product_id = :product_id
+              AND pi.enterprise_id = :enterprise_id
+              AND fa.ownership_scope = 'enterprise_owned'
+              AND fa.archived_at IS NULL
+              AND EXISTS (
+                  SELECT 1
+                  FROM supplier_application_attachment a
+                  JOIN supplier_application sa ON sa.id = a.application_id
+                  WHERE a.file_asset_id = fa.id
+                    AND a.file_asset_version_id = fav.id
+                    AND sa.enterprise_id = :enterprise_id
+                    AND a.attachment_status = 'available'
+                    AND a.scan_status = 'clean'
+                    AND a.deleted_at IS NULL
+              )
+            ORDER BY pi.sort_order, pi.created_at
             """
         ),
-        {"product_id": product_id},
+        {"product_id": product_id, "enterprise_id": enterprise_id},
     )
     data["images"] = [dict(row) for row in images.mappings().all()]
     return data

@@ -26,21 +26,98 @@ jobs:
           POSTGRES_PASSWORD: ci_local_password
           CORS_ORIGINS: '["http://localhost:3000"]'
         run: docker compose --env-file .env.example config --quiet
-      - name: Ensure schema is not bootstrapped from legacy design SQL
+      - name: Assert Compose semantics, role separation and Alembic bootstrap
+        env:
+          POSTGRES_PASSWORD: ci_local_password
+          CORS_ORIGINS: '["http://localhost:3000"]'
         run: |
-          if grep -q "docker-entrypoint-initdb.d" docker-compose.yml; then
-            echo "Legacy SQL init mounts must not bypass Alembic."
-            exit 1
-          fi
-          grep -q "alembic upgrade head" docker-compose.yml
-          grep -q "nomi_supplier_postgres_data" docker-compose.yml
+          set -euo pipefail
+          docker compose --env-file .env.example config --format json > /tmp/compose.json
+          python - <<'PY'
+          import json
+
+          with open("/tmp/compose.json", encoding="utf-8") as handle:
+              config = json.load(handle)
+
+          services = config["services"]
+          migrate_command = services["migrate"]["command"]
+          if migrate_command != ["alembic", "upgrade", "head"]:
+              raise SystemExit(f"unexpected migrate command: {migrate_command!r}")
+
+          def env_of(service):
+              return services[service]["environment"]
+
+          api_url = env_of("api")["DATABASE_URL"]
+          migrate_url = env_of("migrate")["DATABASE_URL"]
+          if not api_url.startswith("postgresql+asyncpg://nomi_runtime:"):
+              raise SystemExit(f"API must use the runtime role: {api_url}")
+          if not migrate_url.startswith("postgresql+psycopg://nomi_migration:"):
+              raise SystemExit(f"migrate must use the migration role: {migrate_url}")
+          if "://gnb:" in api_url or "://gnb:" in migrate_url:
+              raise SystemExit("bootstrap superuser must not be a runtime credential")
+
+          if "nomi_supplier_postgres_data" not in config.get("volumes", {}):
+              raise SystemExit("persistent postgres volume is missing")
+
+          for name, service in services.items():
+              for volume in service.get("volumes", []) or []:
+                  source = volume.get("source") if isinstance(volume, dict) else volume
+                  if "docker-entrypoint-initdb.d" in str(source):
+                      raise SystemExit(
+                          f"{name} mounts legacy init SQL and could bypass Alembic"
+                      )
+
+          print("compose semantic assertions passed")
+          PY
       - name: Build API container image
         run: docker build --tag nomi-supplier-api:ci ./backend
       - name: Start fresh PostgreSQL and API stack
         env:
           POSTGRES_PASSWORD: ci_local_password
           CORS_ORIGINS: '["http://localhost:3000"]'
-        run: docker compose --env-file .env.example up --build -d --wait --wait-timeout 120
+        run: |
+          set -euo pipefail
+          set +e
+          docker compose --env-file .env.example up --build -d
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ]; then
+            docker compose --env-file .env.example ps
+            docker compose --env-file .env.example logs postgres db-roles migrate api
+            exit "$status"
+          fi
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://localhost:8000/api/v1/health >/dev/null; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose --env-file .env.example ps
+          docker compose --env-file .env.example logs postgres db-roles migrate api
+          exit 1
+      - name: Verify API and database health
+        run: |
+          curl --fail --silent --show-error http://localhost:8000/api/v1/health
+          curl --fail --silent --show-error http://localhost:8000/api/v1/health/db
+      - name: Verify API runtime role cannot administer the database
+        env:
+          PGPASSWORD: change_me_runtime_local
+        run: |
+          set -euo pipefail
+          docker compose --env-file .env.example exec -T postgres psql \
+            -U nomi_runtime -d gnb -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            role_flags record;
+          BEGIN
+            SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls
+            INTO role_flags FROM pg_roles WHERE rolname = current_user;
+            IF role_flags.rolsuper OR role_flags.rolcreatedb OR role_flags.rolcreaterole
+               OR role_flags.rolreplication OR role_flags.rolbypassrls THEN
+              RAISE EXCEPTION 'runtime role has elevated attributes: %', role_flags;
+            END IF;
+          END $$;
+          SQL
       - name: Verify API and database health
         run: |
           curl --fail --silent --show-error http://localhost:8000/api/v1/health

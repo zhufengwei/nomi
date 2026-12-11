@@ -291,14 +291,19 @@ async def upload_supplier_attachment(
                 intent_result = await session.execute(
                     text(
                         """
-                        SELECT id, application_id, created_by_account_id::text AS created_by_account_id,
-                               step_code, storage_key, original_filename, declared_mime_type,
-                               expected_size_bytes, expected_sha256, expires_at,
-                               consumed_at, consumed_attachment_id, revoked_at
-                        FROM supplier_attachment_upload_intent
-                        WHERE token_sha256 = :token_hash
-                          AND application_id = :application_id
-                        FOR UPDATE
+                        SELECT intent.id, intent.application_id,
+                               intent.created_by_account_id::text AS created_by_account_id,
+                               intent.step_code, intent.storage_key, intent.original_filename,
+                               intent.declared_mime_type, intent.expected_size_bytes,
+                               intent.expected_sha256, intent.expires_at, intent.consumed_at,
+                               intent.consumed_attachment_id, intent.revoked_at,
+                               application.enterprise_id
+                        FROM supplier_attachment_upload_intent intent
+                        JOIN supplier_application application
+                          ON application.id = intent.application_id
+                        WHERE intent.token_sha256 = :token_hash
+                          AND intent.application_id = :application_id
+                        FOR UPDATE OF intent
                         """
                     ),
                     {"token_hash": token_hash, "application_id": application_id},
@@ -402,7 +407,7 @@ async def upload_supplier_attachment(
                              uploaded_by_account_id, ownership_scope, visibility)
                         VALUES
                             (:id, :storage_key, :filename, :mime_type, :size_bytes, :sha256,
-                             CAST(:account_id AS uuid), 'applicant_owned', 'private')
+                             CAST(:account_id AS uuid), :ownership_scope, 'private')
                         """
                     ),
                     {
@@ -413,6 +418,9 @@ async def upload_supplier_attachment(
                         "size_bytes": actual_size,
                         "sha256": digest,
                         "account_id": account["id"],
+                        "ownership_scope": (
+                            "enterprise_owned" if intent["enterprise_id"] is not None else "applicant_owned"
+                        ),
                     },
                 )
                 await session.execute(

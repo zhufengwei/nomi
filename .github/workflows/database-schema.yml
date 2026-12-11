@@ -139,3 +139,44 @@ jobs:
             END IF;
           END $$;
           SQL
+      - name: Provision and verify least-privilege runtime role
+        env:
+          PGPASSWORD: nomi_schema_test_only
+        run: |
+          set -euo pipefail
+          psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE ROLE nomi_runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+            NOREPLICATION NOBYPASSRLS;
+          SQL
+          psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 \
+            -f backend/scripts/grant_runtime_role.sql
+          psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            role_flags record;
+            owner_name text;
+          BEGIN
+            SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls
+            INTO role_flags FROM pg_roles WHERE rolname = 'nomi_runtime';
+            IF role_flags.rolsuper OR role_flags.rolcreatedb OR role_flags.rolcreaterole
+               OR role_flags.rolreplication OR role_flags.rolbypassrls THEN
+              RAISE EXCEPTION 'runtime role must have no elevated attributes: %', role_flags;
+            END IF;
+
+            SELECT tableowner INTO owner_name
+            FROM pg_tables WHERE schemaname = 'public' AND tablename = 'enterprise';
+            IF owner_name = 'nomi_runtime' THEN
+              RAISE EXCEPTION 'runtime role must not own tables';
+            END IF;
+
+            IF NOT has_table_privilege('nomi_runtime', 'enterprise', 'SELECT') THEN
+              RAISE EXCEPTION 'runtime role needs SELECT for business reads';
+            END IF;
+            IF has_table_privilege('nomi_runtime', 'enterprise', 'TRUNCATE') THEN
+              RAISE EXCEPTION 'runtime role must not TRUNCATE';
+            END IF;
+            IF has_schema_privilege('nomi_runtime', 'public', 'CREATE') THEN
+              RAISE EXCEPTION 'runtime role must not create objects in public';
+            END IF;
+          END $$;
+          SQL
