@@ -13,8 +13,12 @@ Design (see the Phase A report):
   never create an engine still run.
 * When the environment is configured, the wrappers reject any engine URL that
   is not the validated disposable test database. The ``postgres`` maintenance
-  database and uniquely named temporary ``nomi_*_<32hex>`` databases are
-  allowed only inside the ``admin_database_url`` fixture (explicit grant).
+  database is allowed only inside the ``admin_database_url`` fixture (explicit
+  grant), and a temporary database is allowed only after
+  :func:`authorize_subprocess_database_url` registers its exact name in the
+  current grant. The grant lives in a ``ContextVar`` bound to the fixture's
+  thread and asyncio task, so other threads, copied contexts and independent
+  tasks do not inherit it.
 * A partially configured or inconsistent environment (missing opt-in, non-PG
   URL, default ``gnb`` database, disposable mismatch, remote host without an
   allowlist, ``DATABASE_URL`` mismatch) is reported by ``pytest_configure`` as
@@ -28,8 +32,10 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from collections.abc import Mapping
-from dataclasses import dataclass
+from contextvars import ContextVar, Token
+from dataclasses import dataclass, field, replace
 
 from sqlalchemy.engine import URL, make_url
 
@@ -62,10 +68,20 @@ class GuardSettings:
     username: str
 
 
+@dataclass(frozen=True)
+class AdminGrant:
+    """A fixture-scoped grant, bound to one thread and one asyncio task."""
+
+    thread_id: int
+    task: object | None
+    admin_database: str = ADMIN_DATABASE
+    registered_databases: frozenset[str] = field(default_factory=frozenset)
+
+
 _settings: GuardSettings | None = None
 _startup_error: DbGuardError | None = None
 _installed = False
-_admin_grant_depth = 0
+_admin_grant: ContextVar[AdminGrant | None] = ContextVar("nomi_db_guard_admin", default=None)
 
 
 def _safe_label(url: URL) -> str:
@@ -145,7 +161,9 @@ def validate_environment(environ: Mapping[str, str]) -> GuardSettings | None:
     )
 
 
-def check_engine_url(url_value: object, settings: GuardSettings | None, *, admin_granted: bool) -> None:
+def check_engine_url(
+    url_value: object, settings: GuardSettings | None, *, grant: AdminGrant | None = None
+) -> None:
     """Fail closed unless an engine URL targets the validated test database."""
     if settings is None:
         raise DbGuardInactive(
@@ -177,13 +195,16 @@ def check_engine_url(url_value: object, settings: GuardSettings | None, *, admin
     database = url.database or ""
     if database == settings.database:
         return
-    if database == ADMIN_DATABASE or TEMP_DATABASE_RE.match(database):
-        if not admin_granted:
-            raise DbGuardError(
-                f"engine URL database {database!r} requires the admin_database_url "
-                "fixture (explicit admin grant)"
-            )
+    same_user = (url.username or "") == settings.username
+    if grant is not None and same_user and database == grant.admin_database:
         return
+    if grant is not None and same_user and database in grant.registered_databases:
+        return
+    if database == ADMIN_DATABASE or TEMP_DATABASE_RE.match(database):
+        raise DbGuardError(
+            f"engine URL database {database!r} requires the admin_database_url "
+            "fixture and an explicitly registered temporary database"
+        )
     raise DbGuardError(
         f"engine URL database {database!r} is not the disposable test database "
         f"{settings.database!r}"
@@ -208,35 +229,80 @@ def admin_database_url() -> URL:
     return _settings.url.set(database=ADMIN_DATABASE)
 
 
-def grant_admin_database() -> int:
-    """Grant admin/temporary-database engine creation for one test."""
-    global _admin_grant_depth
+def _current_asyncio_task() -> object | None:
+    try:
+        import asyncio
+
+        return asyncio.current_task()
+    except RuntimeError:
+        return None
+
+
+def _active_grant() -> AdminGrant | None:
+    grant = _admin_grant.get()
+    if grant is None:
+        return None
+    if grant.thread_id != threading.get_ident():
+        return None
+    if grant.task is not _current_asyncio_task():
+        return None
+    return grant
+
+
+def grant_admin_database() -> Token:
+    """Bind an admin grant to the current thread/task; returns a reset token."""
     if _settings is None:
         raise DbGuardInactive("test database is not configured; admin access is refused")
-    previous = _admin_grant_depth
-    _admin_grant_depth += 1
-    return previous
+    grant = AdminGrant(thread_id=threading.get_ident(), task=_current_asyncio_task())
+    return _admin_grant.set(grant)
 
 
-def restore_admin_database(previous: int) -> None:
-    global _admin_grant_depth
-    _admin_grant_depth = previous
+def restore_admin_database(token: Token) -> None:
+    _admin_grant.reset(token)
 
 
 def authorize_subprocess_database_url(url_value: object) -> None:
-    """Allow a subprocess/Alembic URL only inside an explicit admin grant."""
+    """Register one exact temporary database in the current admin grant."""
     if _settings is None:
         raise DbGuardInactive("test database is not configured; subprocess access is refused")
-    if _admin_grant_depth <= 0:
+    grant = _active_grant()
+    if grant is None:
         raise DbGuardError(
-            "subprocess Alembic URLs require the admin_database_url fixture"
+            "subprocess Alembic URLs require the admin_database_url fixture "
+            "in the current thread and context"
         )
-    check_engine_url(url_value, _settings, admin_granted=True)
+    if isinstance(url_value, URL):
+        url = url_value
+    else:
+        try:
+            url = make_url(str(url_value))
+        except Exception as exc:  # noqa: BLE001
+            raise DbGuardError(
+                f"cannot parse subprocess URL ({type(exc).__name__})"
+            ) from None
+    if url.drivername not in POSTGRES_SCHEMES:
+        raise DbGuardError(f"subprocess URL scheme must be PostgreSQL, got {url.drivername!r}")
+    host = (url.host or "").lower()
+    if (host, _normalised_port(url)) != (_settings.host, _settings.port):
+        raise DbGuardError(
+            f"subprocess URL {host}:{_normalised_port(url)} is not the validated test server"
+        )
+    if (url.username or "") != _settings.username:
+        raise DbGuardError("subprocess URL user must be the validated test database user")
+    database = url.database or ""
+    if not TEMP_DATABASE_RE.match(database):
+        raise DbGuardError(
+            f"subprocess URL database {database!r} must be a uniquely named "
+            "nomi_*_<32hex> temporary database"
+        )
+    _admin_grant.set(
+        replace(grant, registered_databases=grant.registered_databases | {database})
+    )
 
 
 def _wrap_create_engine(real):
     def guarded(url, *args, **kwargs):
-        check_engine_url(url, _settings, admin_granted=_admin_grant_depth > 0)
+        check_engine_url(url, _settings, grant=_active_grant())
         return real(url, *args, **kwargs)
 
     guarded.__name__ = getattr(real, "__name__", "create_engine")
@@ -246,17 +312,26 @@ def _wrap_create_engine(real):
 
 def _patch_engines() -> None:
     import sqlalchemy
-    from sqlalchemy.ext import asyncio as sqlalchemy_asyncio
+    import sqlalchemy.engine as sqlalchemy_engine
+    import sqlalchemy.engine.create as sqlalchemy_engine_create
+    import sqlalchemy.ext.asyncio as sqlalchemy_asyncio
+    import sqlalchemy.ext.asyncio.engine as sqlalchemy_asyncio_engine
 
-    if not getattr(sqlalchemy.create_engine, "_nomi_db_guard", False):
-        wrapped = _wrap_create_engine(sqlalchemy.create_engine)
-        wrapped._nomi_db_guard = True  # type: ignore[attr-defined]
-        sqlalchemy.create_engine = wrapped
+    sync_wrapper = sqlalchemy.create_engine
+    if not getattr(sync_wrapper, "_nomi_db_guard", False):
+        sync_wrapper = _wrap_create_engine(sync_wrapper)
+        sync_wrapper._nomi_db_guard = True  # type: ignore[attr-defined]
+    # The public alias and both defining-module aliases point at the same wrapper.
+    sqlalchemy.create_engine = sync_wrapper
+    sqlalchemy_engine.create_engine = sync_wrapper
+    sqlalchemy_engine_create.create_engine = sync_wrapper
 
-    if not getattr(sqlalchemy_asyncio.create_async_engine, "_nomi_db_guard", False):
-        wrapped_async = _wrap_create_engine(sqlalchemy_asyncio.create_async_engine)
-        wrapped_async._nomi_db_guard = True  # type: ignore[attr-defined]
-        sqlalchemy_asyncio.create_async_engine = wrapped_async
+    async_wrapper = sqlalchemy_asyncio.create_async_engine
+    if not getattr(async_wrapper, "_nomi_db_guard", False):
+        async_wrapper = _wrap_create_engine(async_wrapper)
+        async_wrapper._nomi_db_guard = True  # type: ignore[attr-defined]
+    sqlalchemy_asyncio.create_async_engine = async_wrapper
+    sqlalchemy_asyncio_engine.create_async_engine = async_wrapper
 
     # app.db.session imports the function by name; patch the bound name too when
     # the module happens to be imported before the guard is installed.
@@ -264,9 +339,7 @@ def _patch_engines() -> None:
         import app.db.session as db_session
     except Exception:  # noqa: BLE001 - app import must never break the guard
         return
-    current = getattr(db_session, "create_async_engine", None)
-    if current is not None and not getattr(current, "_nomi_db_guard", False):
-        db_session.create_async_engine = sqlalchemy_asyncio.create_async_engine
+    db_session.create_async_engine = async_wrapper
 
 
 def install() -> GuardSettings | None:
