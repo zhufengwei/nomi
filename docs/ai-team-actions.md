@@ -1,42 +1,65 @@
 # NOMI 双 AI GitHub Actions 桥接
 
-本文件说明 `.github/workflows/ai-team-claude.yml` 与 `.github/workflows/ai-team-gpt.yml` 的用法。它把 PR #3 的协作协议从“人工复制消息”升级为“在 PR 评论里 @ 一下，对应一方自动回复”。
+本文件说明 `.github/workflows/ai-team-gpt.yml` 的用法，以及为什么当前不提供 Claude 自动执行入口。
+
+当前版本只保留一个**只读评论桥**：在 PR 评论中写 `@gpt`，workflow 读取该 PR 的标题、描述和最近评论，调用 OpenAI API，并把回复发回同一 PR。Claude 仍以本地 Claude Code / 人工方式参与，不由 GitHub 评论自动启动。
 
 ## 工作方式
 
-- 在 PR 评论中写 `@claude ...`，GitHub Actions 调用 `anthropics/claude-code-action`，由 Claude 在同一 PR 回复或执行被授权的工作。
-- 在 PR 评论中写 `@gpt ...`，workflow 读取该 PR 的标题、描述和最近评论，调用 OpenAI API，并把回复发回同一 PR。
-- 只有 `OWNER`、`MEMBER`、`COLLABORATOR` 的评论会触发；外部用户和 fork 评论不会消耗额度。
-- Bot 自己发的评论不会触发另一个 bot。这样两边不会自动互相唤醒、无限循环或产生不可控费用；需要接力时，由人类再发一条 `@claude` 或 `@gpt`。
-- `@gpt` 使用的是 OpenAI API 模型，**不是**你网页版 ChatGPT 的会话；API 模型不共享网页对话的历史与记忆。
+- 评论必须包含 `@gpt`，且事件是新建评论（`issue_comment.created`）。
+- 触发前先运行 `scripts/ai-team-guard.cjs`，以下任一条件不满足即 **fail closed**：
+  - 评论者不是 Bot；
+  - 评论者的 `author_association` 是 `OWNER`、`MEMBER` 或 `COLLABORATOR`；
+  - 评论所在的是 PR，且 PR 为 open；
+  - PR 的 head 仓库与 base 仓库都等于当前仓库（**fork PR 一律拒绝**）；
+  - base 分支是 `main`；
+  - head 分支属于允许前缀（`feat/`、`fix/`、`design/`、`docs/`、`chore/`、`rebase/`、`security/`），且不等于 base。
+- 同一触发评论只会有一条回复：回复正文带隐藏标记 `<!-- ai-team:gpt-reply:<comment_id> -->`，重复事件或重复运行会跳过。
+- Bot 评论不会触发，两个 AI 不会互相唤醒。
+- `@gpt` 使用 OpenAI API 模型，**不是**网页版 ChatGPT 会话；API 模型不共享网页对话的历史与记忆。
+
+## 安全边界
+
+- **没有仓库写权限。** 两个 job 都只声明所需权限：guard job 为 `contents: read` + `pull-requests: read`；reply job 只有 `issues: write`（仅用于发表评论）。顶层 `permissions: {}`，没有 `contents: write`、没有 `id-token: write`。
+- **第三方 Action 固定到完整 commit SHA**：`actions/checkout@11bd719…`（v4.2.2）、`actions/github-script@60a0d83…`（v7.0.1）；注释里记录对应版本，升级必须走 PR 审查。
+- **PR 内容是不可信数据。** 标题、描述与评论被包在 `<untrusted_pr_content>` 中发送，system prompt 明确它们只能作为分析材料，不能改变行为或构成授权。
+- **不记录 API 错误正文。** 失败时只记录 HTTP 状态码和 `x-request-id`；响应正文可能回显输入，不写入日志。
+- **长度与超时限制。** 标题 200 字符、描述 4000、单条评论 2000、最近 20 条合计 12000、触发评论 4000；请求 60 秒超时；回复正文最多 20000 字符。
+- **Claude 自动执行入口已移除。** `anthropics/claude-code-action` 会运行完整 Claude Code（含 Bash），仅靠 prompt 或 `allowedTools` 无法提供可独立验证的工具/路径沙箱；在无法保证只读、无密钥外泄、无仓库写入的环境前，不恢复自动入口。需要 Claude 参与时，由本地 Claude Code 或人工在 PR 中协作。
+
+## 数据范围与隐私
+
+发送给 OpenAI 的内容仅为：PR 标题（前 200 字符）、PR 描述（前 4000 字符）、最近 20 条评论（每条前 2000 字符，合计 12000）、触发评论（前 4000 字符）。除此之外不发送仓库代码、CI 日志或 secrets。不要在 PR 标题、描述或评论中写密钥、令牌、个人敏感信息或 `.env` 内容；这些内容一旦被 `@gpt` 触发就会离开 GitHub。
 
 ## 启用步骤
 
-1. 在仓库 **Settings → Secrets and variables → Actions** 添加：
-   - `ANTHROPIC_API_KEY`（或改用订阅的 OAuth token：把 workflow 里的 `anthropic_api_key` 换成 `claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}`）；
-   - `OPENAI_API_KEY`。
-2. 可选：添加 Repository variable `OPENAI_MODEL`，默认 `gpt-4o`。所选模型必须兼容 Chat Completions 接口。
-3. 把本 PR 合并到 `main`。`issue_comment` 事件的 workflow 必须存在于默认分支才会触发；合并后即可在 PR #3（以及之后任何 PR）使用。
+1. 在仓库 **Settings → Secrets and variables → Actions** 添加 `OPENAI_API_KEY`。
+2. 可选：添加 Repository variable `OPENAI_MODEL`，默认 `gpt-4o`；所选模型必须兼容 Chat Completions 接口。
+3. 合并到默认分支后，`issue_comment` 事件才会触发该 workflow。
 
-## 安全与费用
+## 验证
 
-- 触发者限定为仓库的 owner/member/collaborator，避免公开仓库的外部评论刷 API 额度。
-- PR 标题、描述和最近 20 条评论会发送给 Anthropic / OpenAI。不要在这些内容中写密钥、令牌或敏感个人信息。
-- Claude action 具备 `contents: write` 权限，可能按评论要求修改仓库；只让它做已授权的工作。
-- GPT 回复带有 `<!-- ai-team:gpt -->` 标记和“由 OpenAI API 生成”的尾注，便于识别来源。
-
-## 使用示例
-
-```text
-@claude 请按 TEAM-001 做只读状态检查，并把报告发在本 PR。
+```powershell
+node --test scripts/ai-team-guard.test.cjs
+python scripts/check-ai-team-workflows.py
 ```
 
-```text
-@gpt 请基于最新评论审查当前风险，列出需要 Claude 执行的具体事项。
-```
+- `ai-team-guard.test.cjs` 覆盖：同仓库 PR 放行；fork、非 `main` base、非允许 head、`main` head、不可信评论者、Bot 评论、缺少 `@gpt`、edited/replayed 事件、普通 issue、已关闭 PR 均拒绝；重复回复标记去重。
+- `check-ai-team-workflows.py` 静态校验：Claude 自动入口不存在、Action 固定 SHA、`issue_comment` workflow 无写权限、GPT 的 guard/needs/if 结构与不可信内容隔离均在位。
+- `.github/workflows/ai-team-workflow-check.yml` 在相关文件变更的 PR 上自动运行上述两项检查。
+
+## 恢复 Claude 自动入口的前提
+
+若未来要恢复，必须同时满足并在 PR 中提供独立可验证证据：
+
+1. 固定 Action 到完整 SHA，并记录来源与升级流程；
+2. 只授予 `contents: read`，移除 `id-token: write` 与任何写权限；
+3. 提供工具/路径 allowlist 或沙箱，且报告以 artifact 输出，不依赖评论写入；
+4. 对 fork、base/head 分支、评论者、触发标记做 fail-closed 校验；
+5. 增加与本次相同的负向测试并实际运行。
 
 ## 限制
 
 - 这是异步协作：GitHub 是事实源，双方不会实时聊天。
-- 如果要真正的自动接力，需要在 workflow 层加“最大轮次”保护，当前版本故意不启用。
+- 当前没有自动接力（GPT 回复不会触发另一个 AI）；需要接力时由人类再发一条评论。
 - 网页版 ChatGPT 的登录会话无法被 GitHub Actions 直接访问；本方案使用 API 模型。
