@@ -335,6 +335,7 @@ def test_cleanup_removes_account_by_subject_and_provider_without_recorded_id() -
 
         # No account id from the insert above is carried into cleanup.
         with engine.begin() as connection:
+            _assert_connected_database(connection, test_url)
             deleted = _delete_test_accounts(connection, [subject], provider)
             assert deleted == 1
             remaining = connection.execute(
@@ -352,9 +353,12 @@ def test_cleanup_removes_account_by_subject_and_provider_without_recorded_id() -
             ).scalar_one()
             assert after_accounts == before_accounts
     finally:
-        with engine.begin() as connection:
-            _delete_test_accounts(connection, [subject], provider)
-        engine.dispose()
+        try:
+            with engine.begin() as connection:
+                _assert_connected_database(connection, test_url)
+                _delete_test_accounts(connection, [subject], provider)
+        finally:
+            engine.dispose()
 
 
 def test_group_production_internal_field_disclosure(monkeypatch) -> None:
@@ -434,6 +438,7 @@ def test_group_production_internal_field_disclosure(monkeypatch) -> None:
             outsider_headers = _headers("outsider-token")
 
             with engine.begin() as connection:
+                _assert_connected_database(connection, test_url)
                 owner_enterprise = connection.execute(
                     text(
                         """
@@ -809,6 +814,7 @@ def test_group_production_internal_field_disclosure(monkeypatch) -> None:
                 assert outsider.status_code == 403
     finally:
         with engine.begin() as connection:
+            _assert_connected_database(connection, test_url)
             if group_id:
                 connection.execute(
                     text(
