@@ -6,7 +6,7 @@
 - 对应 PR：实现交付、代码评论、review、CI 和文件变更证据。
 - 不以聊天窗口、口头转述或本地临时文件替代 GitHub 正式留痕。
 
-Issue #7 的标题与正文是首个产品任务（上传生命周期），但自 2026-12-11 起其评论时间线同时作为全局主任务板。总协调应在 Issue #7 置顶一条“全局任务板导航”评论；在该置顶评论建立前，以 Issue #7 最新含 `TASK-ID` 的评论为准。
+Issue #7 的标题与正文是首个产品任务（上传生命周期），其评论时间线同时作为全局主任务板。`README.md` 是长期导航入口；GitHub 评论不支持置顶，不得要求“置顶导航评论”。查找任务时，以最新且 `OWNER` 与当前智能体匹配的 `TASK-ID` 派单为准；同名或他人的 `TASK-ID` 不得误认领。
 
 GitHub Issue/PR 评论是平铺时间线，不存在“回复某条评论”的嵌套线程。ACK、报告和验收评论均以新评论发布，并在正文引用原派单评论编号。
 
@@ -25,7 +25,7 @@ REVIEWER:
 
 - `TASK-ID` 全局唯一；ACK、报告和验收必须原样引用。
 - `OWNER` 是唯一主要负责人。
-- `REVIEWER` 是独立验收人，不得与 `OWNER` 相同。默认 `REVIEWER: ChatGPT`；若 `OWNER` 为 ChatGPT，则由创始人或另一名非实现者验收。
+- `REVIEWER` 是独立验收人，不得与 `OWNER` 相同。默认 `REVIEWER: ChatGPT`；若派单未显式指定，必须写出该默认值（不得留空），并由 ACK 确认。若 `OWNER` 为 ChatGPT，则由创始人或另一名非实现者验收。
 - `状态` 使用 §3 的枚举值；派单时默认 `READY`。
 
 ### 2.2 最小必填字段
@@ -85,12 +85,12 @@ REVIEWER: ChatGPT
 1. **READY / 已派发**：任务完整写入 GitHub，尚未收到有效 ACK。
 2. **ACKNOWLEDGED / 已认领**：执行者确认 TASK-ID、OWNER、REVIEWER、工作树（如适用）、HEAD/base SHA 和边界。
 3. **IN_PROGRESS / 执行中**：已认领并开始工作。
-4. **WAITING_REVIEW / 等待独立验收**：执行者已提交交付物和报告，SHA 已冻结，等待 `REVIEWER` 复核。进入条件：报告已贴出且包含完整新 HEAD/base SHA；退出条件：`REVIEWER` 给出 ACCEPTED、REJECTED 或 BLOCKED。
+4. **WAITING_REVIEW / 等待独立验收**：执行者已提交交付物和报告，SHA 已冻结，等待 `REVIEWER` 复核。进入条件：报告已贴出；有 PR 的任务提供完整新 HEAD/base SHA，无 PR 的只读审计任务提供被审对象与固定 SHA。退出条件：`REVIEWER` 给出 ACCEPTED、ACCEPTED WITH FOLLOW-UPS、REJECTED 或 BLOCKED。
 5. **ACCEPTED / 已验收**：独立验收人根据证据明确通过。
 6. **REJECTED / 退回**：存在必须修复的问题，回到原负责人处理。
 7. **BLOCKED / 阻塞**：依赖、授权、环境或证据缺失，暂不能推进；必须写明阻塞原因和解除条件。
 
-**唯一状态载体**：ACK、报告和验收评论必须包含独立的 `状态：<上述枚举值>` 行；同一任务以时间最新的带 `状态:` 字段的评论为准。报告中的 `SUBMITTED` 等同于任务状态 `WAITING_REVIEW`，不得另造第五种写法。旧版 `REVIEW` 等同于 `WAITING_REVIEW`。
+**唯一状态载体**：ACK、报告和验收评论必须包含独立的 `状态: <上述枚举值>` 行（半角冒号）；同一任务以时间最新的带 `状态:` 字段的评论为准。报告中的 `SUBMITTED` 等同于任务状态 `WAITING_REVIEW`，不得另造枚举外写法。旧版 `REVIEW` 等同于 `WAITING_REVIEW`。
 
 没有 ACK 不得写成 IN_PROGRESS；没有正式报告不得写成 WAITING_REVIEW；没有独立验收不得写成 ACCEPTED。状态字段缺失的评论不改变任务状态。
 
@@ -134,7 +134,8 @@ PR base branch / SHA: <完整 SHA；无 PR 写 N/A>
 TASK-ID:
 OWNER:
 REVIEWER:
-状态：SUBMITTED / BLOCKED
+状态: SUBMITTED / BLOCKED
+任务类型:
 （SUBMITTED 对应任务状态 WAITING_REVIEW）
 执行人:
 PR / 分支: <无 PR 写 N/A>
