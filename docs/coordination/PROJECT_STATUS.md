@@ -7,7 +7,7 @@
 - 默认分支：main
 - 本次建档时 main HEAD：57ae9a9ef90917c6cb01f4427f6b19d9c8eea946
 - 协作规范分支：docs/coordination-protocol-v1
-- 规范 PR：[PR #14](https://github.com/zhufengwei/nomi/pull/14)，Open / Draft；HEAD f93b8957db35ed1b5574c3f0cf741fe63fa3f2a2；base main SHA 57ae9a9ef90917c6cb01f4427f6b19d9c8eea946。
+- 规范 PR：[PR #14](https://github.com/zhufengwei/nomi/pull/14)，Open / Draft；HEAD 以 PR #14 实时元数据为准；base main SHA 57ae9a9ef90917c6cb01f4427f6b19d9c8eea946。
 
 ## 2. 当前协作入口
 | 入口 | 用途 | 本次刷新结果 |
@@ -58,6 +58,6 @@
 
 ## 7. 协作规范 PR #14
 - [PR #14](https://github.com/zhufengwei/nomi/pull/14)：新增本目录 7 份协作规范文档。
-- 当前 HEAD：f93b8957db35ed1b5574c3f0cf741fe63fa3f2a2；base：57ae9a9ef90917c6cb01f4427f6b19d9c8eea946。
+- 当前 HEAD：以 PR #14 实时元数据为准；base：57ae9a9ef90917c6cb01f4427f6b19d9c8eea946。
 - PR 状态：Open / Draft；7 个新增文档文件；本次只修改文档，没有业务代码、数据库、CI、secrets 或生产配置变更。
 - 待独立审查：Claude 做开发流程/规则一致性审查；豆包做数据库与安全治理边界审查；WorkBuddy 做任务执行与测试流程可操作性审查。三项审查均须先 ACK，并绑定 PR #14 的固定 SHA。
