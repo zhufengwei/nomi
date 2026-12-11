@@ -1,6 +1,6 @@
 # NOMI 项目协作状态快照
 
-> 快照时间：**2026-12-11T13:04Z**。这是本次刷新读取的 GitHub 状态，不是实时仪表盘。执行任何任务前必须重新读取 GitHub；本文件与实时数据冲突时以 GitHub 为准。
+> 快照时间：**2026-12-11T13:18Z**。这是本次刷新读取的 GitHub 状态，不是实时仪表盘。执行任何任务前必须重新读取 GitHub；本文件与实时数据冲突时以 GitHub 为准。
 
 ## 1. 仓库基线
 
@@ -33,16 +33,16 @@
 
 ### PR #13
 
-- DB-010R 增量验收：ACCEPTED WITH FOLLOW-UP（仅测试隔离与清理增量）。
+- DB-010R 增量验收：ACCEPTED WITH FOLLOW-UPS（仅测试隔离与清理增量）。
 - CLAUDE-DB-010R-FOLLOWUP-001：已交付；清理测试明确为 subject/provider 清理键回归；新增 `NOMI_TEST_DATABASE_DISPOSABLE`（值须等于测试数据库名）与 GitHub Actions 组合信号；目标 5 passed、全量 130 passed。
-- DOUBAO-DB-010R-FOLLOWUP-REVIEW-002：已派发，等待豆包只读增量复核。
+- DOUBAO-DB-010R-FOLLOWUP-REVIEW-002：豆包报告已提交；总协调 13:15Z 独立验收 **ACCEPTED WITH FOLLOW-UPS**，并派发 `CLAUDE-DB-010R-P3-HARDENING-002` 处理 P3。
 - Backend CI：当前 HEAD 两个 backend check 均 pass。
 
 ### PR #14
 
-- 12:56Z 总协调独立验收 **REJECTED — 请求小修**：原 3 项 P1 已实质修复，但仍有 4 项 P2（证据矩阵只读审计矛盾、`状态:` 半角统一、无 PR 审计进入条件、Issue #7 导航不可执行）与若干 P3。
-- CLAUDE-COORD-DOC-003：已派发，Claude 正在 `D:\nomi-coord-doc-14` 整改；新 SHA 待生成。
-- WorkBuddy 与豆包均已对新 SHA 做只读复核；豆包未发现 P0/P1/P2，其 P3 授权措辞已纳入本轮修正。
+- 13:05Z 交付 `64dac982...` 并进入 WAITING_REVIEW；13:15Z 总协调第二轮独立验收 **REJECTED — 请求小修**：状态机枚举遗漏 `ACCEPTED WITH FOLLOW-UPS`，报告模板状态字段与枚举冲突；另需刷新本快照。
+- `CLAUDE-COORD-DOC-004` 已派发，Claude 正在修正状态枚举/模板并更新快照。
+- WorkBuddy 与豆包已对上一 SHA 做只读复核；其结论不外推到新 SHA。
 
 ### Issue #7 / PR #8
 
@@ -60,8 +60,8 @@
 
 ## 5. 下一步协调顺序
 
-1. 完成 CLAUDE-COORD-DOC-003 并提交新 SHA；WorkBuddy 对新 SHA 做 P2/P3 只读增量复核。
-2. 等待豆包对 PR #13 follow-up 新 SHA 的增量安全复核。
+1. 完成 CLAUDE-COORD-DOC-004（状态枚举/模板修正与本快照刷新），提交新 SHA；WorkBuddy 对新 SHA 做 P2/P3 只读增量复核。
+2. 完成 CLAUDE-DB-010R-P3-HARDENING-002；豆包对新 SHA 做增量安全复核。
 3. 等待 WorkBuddy 对 PR #12 新 SHA 的 D-03/D-06 窄范围复测。
 4. 重新核对 PR #8 与 PR #6 的 head/base 双 SHA，确定是否需要 rebase。
 5. 对每项交付冻结 SHA，独立验收后更新 Issue #7/#9 与本状态文件。
@@ -73,6 +73,7 @@
 ## 7. 协作规范 PR #14
 
 - [PR #14](https://github.com/zhufengwei/nomi/pull/14)：新增本目录 7 份协作规范文档；Open / Draft，仅文档变更。
-- 最近交付 SHA：`52c2427f5575ec8b434dbfd6ccd52a090ead9f47`，于 **2026-12-11T12:36Z** 提交并进入 WAITING_REVIEW。
-- 2026-12-11T12:56Z 总协调独立验收 REJECTED（4 项 P2 + P3）；CLAUDE-COORD-DOC-003 整改进行中，新 SHA 待生成。
-- 本文件仅在 §7 记录该 PR 的最近交付 SHA，其他段落不重复维护，避免 SHA 漂移。
+- 历史交付：`52c2427f5575ec8b434dbfd6ccd52a090ead9f47` 于 2026-12-11T12:36Z 交付并进入 WAITING_REVIEW，12:56Z 被 REJECTED。
+- 当前交付 SHA：`64dac982c0706225182d41655e3ce519dd750ee3`，于 **2026-12-11T13:05Z** 提交并进入 WAITING_REVIEW；13:15Z 第二轮验收 REJECTED（状态枚举/模板冲突）。
+- `CLAUDE-COORD-DOC-004` 整改进行中；新 SHA 产生后需重新独立验收。
+- 本文件仅在 §7 记录该 PR 的交付 SHA 时间线，其他段落不重复维护，避免 SHA 漂移。

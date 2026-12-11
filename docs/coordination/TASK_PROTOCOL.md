@@ -86,13 +86,14 @@ REVIEWER: ChatGPT
 2. **ACKNOWLEDGED / 已认领**：执行者确认 TASK-ID、OWNER、REVIEWER、工作树（如适用）、HEAD/base SHA 和边界。
 3. **IN_PROGRESS / 执行中**：已认领并开始工作。
 4. **WAITING_REVIEW / 等待独立验收**：执行者已提交交付物和报告，SHA 已冻结，等待 `REVIEWER` 复核。进入条件：报告已贴出；有 PR 的任务提供完整新 HEAD/base SHA，无 PR 的只读审计任务提供被审对象与固定 SHA。退出条件：`REVIEWER` 给出 ACCEPTED、ACCEPTED WITH FOLLOW-UPS、REJECTED 或 BLOCKED。
-5. **ACCEPTED / 已验收**：独立验收人根据证据明确通过。
-6. **REJECTED / 退回**：存在必须修复的问题，回到原负责人处理。
-7. **BLOCKED / 阻塞**：依赖、授权、环境或证据缺失，暂不能推进；必须写明阻塞原因和解除条件。
+5. **ACCEPTED / 已验收**：独立验收人根据证据明确通过，且无登记后续项。
+6. **ACCEPTED WITH FOLLOW-UPS / 带后续项验收**：核心范围通过，存在明确登记、不阻断当前范围的后续项；后续项必须另行派单或登记。
+7. **REJECTED / 退回**：存在必须修复的问题，回到原负责人处理。
+8. **BLOCKED / 阻塞**：依赖、授权、环境或证据缺失，暂不能推进；必须写明阻塞原因和解除条件。
 
-**唯一状态载体**：ACK、报告和验收评论必须包含独立的 `状态: <上述枚举值>` 行（半角冒号）；同一任务以时间最新的带 `状态:` 字段的评论为准。报告中的 `SUBMITTED` 等同于任务状态 `WAITING_REVIEW`，不得另造枚举外写法。旧版 `REVIEW` 等同于 `WAITING_REVIEW`。
+**唯一状态载体**：ACK、报告和验收评论必须包含独立的 `状态: <上述枚举值>` 行（半角冒号）；同一任务以时间最新的带 `状态:` 字段的评论为准。状态字段只能取上述正式枚举值；`SUBMITTED` 仅可作为报告叙述性标签，不得作为状态字段值。旧版 `REVIEW` 等同于 `WAITING_REVIEW`。
 
-没有 ACK 不得写成 IN_PROGRESS；没有正式报告不得写成 WAITING_REVIEW；没有独立验收不得写成 ACCEPTED。状态字段缺失的评论不改变任务状态。
+没有 ACK 不得写成 IN_PROGRESS；没有正式报告不得写成 WAITING_REVIEW；没有独立验收不得写成 ACCEPTED 或 ACCEPTED WITH FOLLOW-UPS。状态字段缺失的评论不改变任务状态。
 
 ## 4. ACK 格式
 
@@ -134,9 +135,8 @@ PR base branch / SHA: <完整 SHA；无 PR 写 N/A>
 TASK-ID:
 OWNER:
 REVIEWER:
-状态: SUBMITTED / BLOCKED
+状态: WAITING_REVIEW / BLOCKED
 任务类型:
-（SUBMITTED 对应任务状态 WAITING_REVIEW）
 执行人:
 PR / 分支: <无 PR 写 N/A>
 HEAD SHA: <完整 40 位；无 PR 写被审对象与固定 SHA>

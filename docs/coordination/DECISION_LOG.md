@@ -58,7 +58,7 @@
 
 ## COORD-011 — WAITING_REVIEW 与唯一状态载体
 - 日期：2026-12-11
-- 决定：状态机增加 `WAITING_REVIEW / 等待独立验收`；ACK、报告、验收评论必须包含独立 `状态:` 行；报告中的 `SUBMITTED` 等同 `WAITING_REVIEW`，旧 `REVIEW` 同义。
+- 决定：状态机增加 `WAITING_REVIEW / 等待独立验收` 与 `ACCEPTED WITH FOLLOW-UPS`；ACK、报告、验收评论必须包含独立 `状态:` 行，且只能取正式枚举值；`SUBMITTED` 仅可作叙述性标签，旧 `REVIEW` 同义于 `WAITING_REVIEW`。
 - 原因：等待独立验收既不属于执行中，也不属于 BLOCKED；原协议没有可判定的状态载体。
 - 影响：同一任务以最新带 `状态:` 字段的评论为准。
 
