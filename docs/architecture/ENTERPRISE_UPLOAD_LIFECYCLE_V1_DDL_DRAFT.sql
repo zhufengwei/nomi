@@ -1,11 +1,16 @@
 -- Enterprise Upload Lifecycle V1 — DDL DRAFT
 --
 -- STATUS: DESIGN ONLY. NOT EXECUTED. NOT ALEMBIC-MANAGED. DO NOT RUN.
--- Revision 5 (REV7, 2026-12-11). Baseline: PR #8 branch at PR #6 HEAD 93bf5e6
--- (ACL hardening); PR #6 base / PR #2 HEAD a58d424; migration chain ends at
--- 0024_file_visibility_shared. backend/app, backend/alembic and backend/tests
--- are byte-identical between 569ea27 and 93bf5e6, so the line evidence in the
--- companion design document remains valid.
+-- Revision 5 (REV7, 2026-12-11). Baseline: PR #8 branch at PR #6 HEAD 21554b0
+-- (ACL hardening, includes 67a7c51); PR #6 base / PR #2 HEAD a58d424; migration
+-- chain ends at 0024_file_visibility_shared. backend/app, backend/alembic and
+-- backend/tests are byte-identical between 569ea27 and 93bf5e6, so the line
+-- evidence in the companion design document remains valid.
+-- REV7 OWN-019 repair (CLAUDE-PR8-UPLOAD-MEMBERSHIP-REVOCATION-RACE-FIX-001):
+-- E.3a and E.4 now lock the session's enterprise_membership and enterprise rows
+-- FOR SHARE in a documented order, and the consumed-session replay branch runs
+-- behind the same authorization gate (account, revocation, expiry, active
+-- writer membership, active enterprise) instead of returning ids first.
 -- Previous revision-4 head before the first rebase: 23d32a1 (backup ref
 -- backup/pr8-before-rev4-rebase-23d32a1).
 --
@@ -1294,6 +1299,20 @@ CREATE TRIGGER trg_file_asset_version_immutable
 --     for an enterprise-less (new_supplier) application, or an active writer
 --     of the application's enterprise for an existing application; and the
 --     application is still editable (draft / supplement_required).
+--
+-- Lock policy (OWN-019). Creation, completion and replay must linearize with
+-- membership revocation, membership downgrade and enterprise suspension. The
+-- canonical order is:
+--   upload_session row -> enterprise_membership row -> enterprise row ->
+--   supplier_application row -> file_asset row
+-- E.3a takes the membership row (and the enterprise row) FOR SHARE before the
+-- insert commits, so a revocation either waits for this short creation
+-- transaction or is already visible and rejects the insert. E.4 takes the same
+-- locks in the same order. Any other transaction that touches both an
+-- upload_session row and a membership row must use this order too (revoke
+-- session rows first, then the membership row) to avoid lock inversion; a
+-- pure membership revocation only locks the membership row and therefore
+-- cannot deadlock with completion.
 CREATE OR REPLACE FUNCTION nomi_guard_upload_session()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -1301,6 +1320,9 @@ SET search_path = pg_catalog, public
 AS $$
 DECLARE
     v_application supplier_application%ROWTYPE;
+    v_membership_status text;
+    v_membership_role text;
+    v_enterprise_status text;
 BEGIN
     IF TG_OP = 'UPDATE' THEN
         IF current_user <> 'nomi_migration' THEN
@@ -1365,24 +1387,32 @@ BEGIN
         IF NEW.detected_mime_type NOT IN ('image/jpeg', 'image/png') THEN
             RAISE EXCEPTION 'product_image session requires an image MIME type';
         END IF;
-        IF NOT EXISTS (
-            SELECT 1
-            FROM enterprise_membership m
-            WHERE m.id = NEW.created_by_membership_id
-              AND m.user_account_id = NEW.created_by_account_id
-              AND m.enterprise_id = NEW.owner_enterprise_id
-              AND m.membership_status = 'active'
-              AND m.membership_role IN ('owner', 'admin', 'editor')
-        ) THEN
+        -- Lock the exact membership row recorded in the session. A concurrent
+        -- revocation/downgrade UPDATE waits for this share lock and, if it
+        -- already committed, the re-read below sees the new status/role and
+        -- rejects the session. Selecting by the immutable id avoids ambiguity
+        -- with history rows (a membership pair may have revoked rows plus one
+        -- active row; only the session's own row is authoritative).
+        SELECT m.membership_status, m.membership_role
+        INTO v_membership_status, v_membership_role
+        FROM enterprise_membership m
+        WHERE m.id = NEW.created_by_membership_id
+          AND m.user_account_id = NEW.created_by_account_id
+          AND m.enterprise_id = NEW.owner_enterprise_id
+        FOR SHARE;
+        IF NOT FOUND
+           OR v_membership_status <> 'active'
+           OR v_membership_role NOT IN ('owner', 'admin', 'editor')
+        THEN
             RAISE EXCEPTION
                 'upload session requires an active writer membership for the session enterprise';
         END IF;
-        IF NOT EXISTS (
-            SELECT 1
-            FROM enterprise e
-            WHERE e.id = NEW.owner_enterprise_id
-              AND e.record_status = 'active'
-        ) THEN
+        SELECT e.record_status
+        INTO v_enterprise_status
+        FROM enterprise e
+        WHERE e.id = NEW.owner_enterprise_id
+        FOR SHARE;
+        IF NOT FOUND OR v_enterprise_status <> 'active' THEN
             RAISE EXCEPTION 'upload session enterprise must be active';
         END IF;
         IF NEW.product_id IS NULL OR NOT EXISTS (
@@ -1404,6 +1434,11 @@ BEGIN
     IF NEW.detected_mime_type NOT IN ('application/pdf', 'image/jpeg', 'image/png') THEN
         RAISE EXCEPTION 'application attachment session requires pdf/jpeg/png';
     END IF;
+    -- This read is intentionally unlocked: the application status here is an
+    -- early, advisory check only (it tells the caller that a session would be
+    -- pointless). Completion re-reads the application FOR SHARE and is the
+    -- authoritative gate; locking it here would invert the canonical lock
+    -- order listed above.
     SELECT * INTO v_application
     FROM supplier_application sa
     WHERE sa.id = NEW.application_id;
@@ -1428,24 +1463,26 @@ BEGIN
         RAISE EXCEPTION
             'application attachment session must use the application enterprise';
     END IF;
-    IF NOT EXISTS (
-        SELECT 1
-        FROM enterprise_membership m
-        WHERE m.id = NEW.created_by_membership_id
-          AND m.user_account_id = NEW.created_by_account_id
-          AND m.enterprise_id = NEW.owner_enterprise_id
-          AND m.membership_status = 'active'
-          AND m.membership_role IN ('owner', 'admin', 'editor')
-    ) THEN
+    SELECT m.membership_status, m.membership_role
+    INTO v_membership_status, v_membership_role
+    FROM enterprise_membership m
+    WHERE m.id = NEW.created_by_membership_id
+      AND m.user_account_id = NEW.created_by_account_id
+      AND m.enterprise_id = NEW.owner_enterprise_id
+    FOR SHARE;
+    IF NOT FOUND
+       OR v_membership_status <> 'active'
+       OR v_membership_role NOT IN ('owner', 'admin', 'editor')
+    THEN
         RAISE EXCEPTION
             'upload session requires an active writer membership for the application enterprise';
     END IF;
-    IF NOT EXISTS (
-        SELECT 1
-        FROM enterprise e
-        WHERE e.id = NEW.owner_enterprise_id
-          AND e.record_status = 'active'
-    ) THEN
+    SELECT e.record_status
+    INTO v_enterprise_status
+    FROM enterprise e
+    WHERE e.id = NEW.owner_enterprise_id
+    FOR SHARE;
+    IF NOT FOUND OR v_enterprise_status <> 'active' THEN
         RAISE EXCEPTION 'upload session enterprise must be active';
     END IF;
     RETURN NEW;
@@ -1523,7 +1560,22 @@ CREATE TRIGGER trg_scan_job_version_digest
 --     bound to the attachment and version.
 -- Replay: a consumed session returns the same ids when the caller presents the
 -- exact same account, content fingerprint and raw token (matching the legacy
--- intent replay contract); any other post-consumption call is rejected.
+-- intent replay contract); any other post-consumption call is rejected. Replay
+-- is not a capability that survives revocation: the consumed branch is reached
+-- only after the same authorization gate as first completion — the session is
+-- not revoked, has not expired, and (for enterprise sessions) its recorded
+-- membership row is still an active writer and the enterprise is still active.
+-- Revoking a consumed session or the uploader's membership therefore stops
+-- further replays while leaving the already-created asset/version/job intact.
+--
+-- Concurrency (OWN-019): the session row is locked FOR UPDATE, then the
+-- membership row and the enterprise row are locked FOR SHARE (canonical order,
+-- see E.3a). A membership revocation or downgrade committed before completion
+-- is visible to the locked re-read and rejects the call; a revocation that
+-- arrives while completion holds the share lock waits for the completion
+-- transaction to finish. The database therefore defines the linearization
+-- order: share lock first means completion wins, exclusive lock first means
+-- revocation wins — never an unlocked snapshot.
 --
 -- Token capability: the client passes the raw high-entropy token; the function
 -- computes SHA-256 with the core `sha256`/`convert_to` functions and compares
@@ -1566,6 +1618,10 @@ DECLARE
     v_token_hash char(64);
     v_attempt integer := 1;
     v_idempotency_key char(64);
+    v_membership_status text;
+    v_membership_role text;
+    v_enterprise_status text;
+    v_fingerprint_ok boolean;
 BEGIN
     IF p_raw_token IS NULL
        OR p_raw_token !~ '^[A-Za-z0-9_-]{20,200}$'
@@ -1584,23 +1640,21 @@ BEGIN
         RAISE EXCEPTION 'upload session not found';
     END IF;
 
-    IF v_session.consumed_at IS NOT NULL THEN
-        IF p_account_id = v_session.created_by_account_id
-           AND p_object_sha256 = v_session.object_sha256
-           AND p_storage_key = v_session.storage_key
-           AND p_byte_size = v_session.byte_size
-           AND p_detected_mime_type = v_session.detected_mime_type
-           AND p_original_name = v_session.original_name
-        THEN
-            RETURN QUERY SELECT
-                v_session.consumed_asset_id, v_session.consumed_version_id,
-                v_session.consumed_scan_job_id, v_session.consumed_attachment_id,
-                v_session.purpose::text, v_session.product_id,
-                v_session.model_id, v_session.variant_id, v_session.application_id;
-            RETURN;
-        END IF;
-        RAISE EXCEPTION 'upload session already consumed';
+    -- One authorization path for first completion and replay. The uploader is
+    -- the account that created the intent; applicant sessions have no
+    -- membership, enterprise sessions must still be an active writer of the
+    -- owner enterprise.
+    IF p_account_id <> v_session.created_by_account_id THEN
+        RAISE EXCEPTION 'upload session belongs to another account';
     END IF;
+
+    v_fingerprint_ok := p_object_sha256 = v_session.object_sha256
+        AND p_storage_key = v_session.storage_key
+        AND p_byte_size = v_session.byte_size
+        AND p_detected_mime_type = v_session.detected_mime_type
+        AND p_original_name = v_session.original_name;
+
+    -- Revocation and expiry gate both first completion and replay.
     IF v_session.revoked_at IS NOT NULL THEN
         RAISE EXCEPTION 'upload session revoked';
     END IF;
@@ -1608,40 +1662,49 @@ BEGIN
         RAISE EXCEPTION 'upload session expired';
     END IF;
 
-    IF v_session.object_sha256 IS DISTINCT FROM p_object_sha256
-       OR v_session.storage_key IS DISTINCT FROM p_storage_key
-       OR v_session.byte_size IS DISTINCT FROM p_byte_size
-       OR v_session.detected_mime_type IS DISTINCT FROM p_detected_mime_type
-       OR v_session.original_name IS DISTINCT FROM p_original_name
-    THEN
-        RAISE EXCEPTION 'upload does not match the session intent';
-    END IF;
-
-    -- The uploader is the account that created the intent. For enterprise
-    -- sessions that account must still be an active writer of the owner
-    -- enterprise; applicant sessions have no membership.
-    IF p_account_id <> v_session.created_by_account_id THEN
-        RAISE EXCEPTION 'upload session belongs to another account';
-    END IF;
+    -- Lock order: upload_session -> enterprise_membership -> enterprise ->
+    -- supplier_application -> file_asset (see E.3a). The locked re-read is the
+    -- linearization point against membership revocation/downgrade and
+    -- enterprise suspension: a committed exclusive update is visible here and
+    -- rejects the call, while an uncommitted one waits for this transaction.
     IF v_session.owner_kind = 'enterprise' THEN
-        IF NOT EXISTS (
-            SELECT 1
-            FROM enterprise_membership m
-            WHERE m.user_account_id = p_account_id
-              AND m.enterprise_id = v_session.owner_enterprise_id
-              AND m.membership_status = 'active'
-              AND m.membership_role IN ('owner', 'admin', 'editor')
-        ) THEN
+        SELECT m.membership_status, m.membership_role
+        INTO v_membership_status, v_membership_role
+        FROM enterprise_membership m
+        WHERE m.id = v_session.created_by_membership_id
+          AND m.user_account_id = p_account_id
+          AND m.enterprise_id = v_session.owner_enterprise_id
+        FOR SHARE;
+        IF NOT FOUND
+           OR v_membership_status <> 'active'
+           OR v_membership_role NOT IN ('owner', 'admin', 'editor')
+        THEN
             RAISE EXCEPTION 'active writer membership required for the session enterprise';
         END IF;
-        IF NOT EXISTS (
-            SELECT 1
-            FROM enterprise e
-            WHERE e.id = v_session.owner_enterprise_id
-              AND e.record_status = 'active'
-        ) THEN
+        SELECT e.record_status
+        INTO v_enterprise_status
+        FROM enterprise e
+        WHERE e.id = v_session.owner_enterprise_id
+        FOR SHARE;
+        IF NOT FOUND OR v_enterprise_status <> 'active' THEN
             RAISE EXCEPTION 'session enterprise is no longer active';
         END IF;
+    END IF;
+
+    IF v_session.consumed_at IS NOT NULL THEN
+        IF NOT v_fingerprint_ok THEN
+            RAISE EXCEPTION 'upload session already consumed';
+        END IF;
+        RETURN QUERY SELECT
+            v_session.consumed_asset_id, v_session.consumed_version_id,
+            v_session.consumed_scan_job_id, v_session.consumed_attachment_id,
+            v_session.purpose::text, v_session.product_id,
+            v_session.model_id, v_session.variant_id, v_session.application_id;
+        RETURN;
+    END IF;
+
+    IF NOT v_fingerprint_ok THEN
+        RAISE EXCEPTION 'upload does not match the session intent';
     END IF;
 
     IF v_session.purpose = 'product_image' THEN
@@ -4090,4 +4153,19 @@ ORDER BY r.file_asset_id, r.relation_type;
 --     TRUNCATE, table UPDATE or a non-revoked_at column UPDATE, and passes
 --     again after the grant script restores the allowlist (#60);
 --   * F.4b covers column SELECT/INSERT/UPDATE/REFERENCES, PUBLIC table ACLs
---     and PUBLIC column ACLs, not only table-level grants (#36 extended).
+--     and PUBLIC column ACLs, not only table-level grants (#36 extended);
+--   * membership revocation/downgrade and enterprise suspension committed
+--     before completion are visible to the locked re-read and reject the call
+--     with no rows created (#61-#62, #69);
+--   * completion and revocation serialize on the membership row: if
+--     completion holds the share lock, a concurrent revocation UPDATE blocks
+--     until completion commits; if revocation commits first, completion is
+--     rejected (#63-#64); E.3a creation participates in the same policy (#70);
+--   * a consumed session is not a revocation-proof capability: membership
+--     revocation/downgrade after success rejects exact replay, and revoking
+--     the session after success rejects exact replay too (#65-#66);
+--   * session revoked or expired before completion is rejected; replay after
+--     expiry is rejected (#67);
+--   * two concurrent completions of the same session produce at most one row
+--     set and both callers observe the same ids (second waits on FOR UPDATE and
+--     then replays) (#68).
