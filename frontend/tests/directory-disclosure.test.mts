@@ -5,8 +5,12 @@ import test from "node:test";
 import { ApiError } from "../src/lib/api.ts";
 import {
   DIRECTORY_FIELDS_LABEL,
+  DIRECTORY_FIRST_USE_NOTE,
+  DIRECTORY_FORBIDDEN_COPY,
   DIRECTORY_NOTE_COLOR,
   DIRECTORY_PREVIEW_TITLE,
+  DIRECTORY_PROFILE_ERROR,
+  DIRECTORY_UNSAVED_COPY,
   DIRECTORY_VISIBILITY_LABEL,
   applyDirectoryProfile,
   applyDirectorySaveResult,
@@ -16,6 +20,7 @@ import {
   directoryDraftDiffersFromProfile,
   directorySaveApplies,
   initialDirectoryState,
+  isFirstUseDirectoryProfile,
   loadDirectoryState,
   needsDirectoryConfirmation,
   nextDirectoryContextToken,
@@ -136,6 +141,82 @@ test("a 403 on load becomes a forbidden read-only state", async () => {
   assert.equal(state.phase, "forbidden");
   assert.equal(state.canEdit, false);
   assert.equal(state.error, "无权限");
+});
+
+test("first use is detected from a null updated_at, not from the field values", () => {
+  assert.equal(isFirstUseDirectoryProfile(null), false);
+  assert.equal(isFirstUseDirectoryProfile(baseProfile), true);
+  assert.equal(
+    isFirstUseDirectoryProfile({ ...baseProfile, updated_at: "2026-12-11T00:00:00Z" }),
+    false,
+  );
+});
+
+test("viewer first use shows the server default and marks it as never saved", async () => {
+  const api = makeApi();
+  const state = await loadDirectoryState(api, "ent-1", "viewer");
+  assert.equal(state.phase, "ready");
+  assert.equal(state.canEdit, false);
+  assert.equal(state.profile?.updated_at, null);
+  assert.equal(isFirstUseDirectoryProfile(state.profile), true);
+  assert.deepEqual(state.draft, { visibility_scope: "private", searchable_fields: ["name"] });
+
+  const source = readFileSync(
+    new URL("../src/components/directory-disclosure-card.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.equal(DIRECTORY_FIRST_USE_NOTE, "尚未保存过披露设置，以下为服务端当前生效默认值。");
+  assert.match(source, /isFirstUseDirectoryProfile\(state\.profile\)/);
+  assert.match(source, /DIRECTORY_FIRST_USE_NOTE/);
+});
+
+test("missing or non-array searchable_fields fall back to the safe default", () => {
+  const missing = applyDirectoryProfile({
+    enterprise_id: "ent-1",
+    visibility_scope: "private",
+  } as DirectoryProfile);
+  assert.deepEqual(missing.searchable_fields, ["name"]);
+
+  const nonArray = applyDirectoryProfile({
+    enterprise_id: "ent-1",
+    visibility_scope: "platform",
+    searchable_fields: "name",
+  } as unknown as DirectoryProfile);
+  assert.deepEqual(nonArray.searchable_fields, ["name"]);
+  assert.equal(nonArray.visibility_scope, "platform");
+
+  const legalEmpty = applyDirectoryProfile({ ...baseProfile, searchable_fields: [] });
+  assert.deepEqual(legalEmpty.searchable_fields, []);
+  assert.equal(legalEmpty.visibility_scope, "private");
+});
+
+test("a non-contract 200 null profile becomes a localized error, not a raw TypeError", async () => {
+  const api = makeApi({ load: async () => null as unknown as DirectoryProfile });
+  const state = await loadDirectoryState(api, "ent-1", "viewer", (error) =>
+    error instanceof Error ? error.message : "failed",
+  );
+  assert.equal(state.phase, "error");
+  assert.equal(state.error, DIRECTORY_PROFILE_ERROR);
+  assert.doesNotMatch(state.error, /Cannot read|TypeError|properties of null/);
+});
+
+test("a 200 null save response is localized and keeps the edited draft", async () => {
+  const draft: DirectoryDraft = {
+    visibility_scope: "private",
+    searchable_fields: ["name"],
+  };
+  const api = makeApi({ save: async () => null as unknown as DirectoryProfile });
+  const next = await saveDirectoryState(
+    api,
+    "ent-1",
+    readyState("owner", draft),
+    (error) => (error instanceof Error ? error.message : "failed"),
+  );
+  assert.equal(next.saving, false);
+  assert.equal(next.phase, "ready");
+  assert.equal(next.error, DIRECTORY_PROFILE_ERROR);
+  assert.deepEqual(next.draft, draft);
+  assert.equal(next.profile?.visibility_scope, "private");
 });
 
 test("GET failure can be retried successfully", async () => {
@@ -426,7 +507,11 @@ test("card marks unsaved drafts and labels both field groups accessibly", () => 
     "utf8",
   );
   assert.match(source, /confirmedDirectoryDraft\(state\.profile\)/);
-  assert.match(source, /刚才的修改尚未保存，也未生效/);
+  assert.equal(
+    DIRECTORY_UNSAVED_COPY,
+    "刚才的修改尚未保存，也未生效；以下为服务端当前生效的披露设置。",
+  );
+  assert.match(source, /DIRECTORY_UNSAVED_COPY/);
   assert.match(source, /aria-label=\{DIRECTORY_VISIBILITY_LABEL\}/);
   assert.match(source, /aria-describedby="directory-visibility-help"/);
   assert.match(source, /aria-label=\{DIRECTORY_FIELDS_LABEL\}/);
@@ -468,9 +553,11 @@ test("card notes use the AA colour and the 403 copy describes read-only access",
   assert.match(source, /style=\{NOTE_STYLE\} id="directory-fields-help"/);
   assert.match(source, /className="page-note" style=\{NOTE_STYLE\}/);
   assert.equal(source.match(/styles=\{DESCRIPTION_STYLES\}/g)?.length, 2);
-  assert.match(
-    source,
-    /当前账号不能修改企业披露设置，但仍可查看最近一次服务端确认的披露设置。/,
+  assert.equal(
+    DIRECTORY_FORBIDDEN_COPY,
+    "当前账号不能修改企业披露设置，但仍可查看服务端当前生效的披露设置。",
   );
+  assert.match(source, /message=\{DIRECTORY_FORBIDDEN_COPY\}/);
+  assert.doesNotMatch(source, /最近一次服务端确认的披露设置/);
   assert.doesNotMatch(source, /没有查看或修改企业披露的权限/);
 });

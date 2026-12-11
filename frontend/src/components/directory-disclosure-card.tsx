@@ -21,8 +21,11 @@ import {
   DIRECTORY_FIELDS,
   DIRECTORY_FIELDS_LABEL,
   DIRECTORY_FIELD_LABELS,
+  DIRECTORY_FIRST_USE_NOTE,
+  DIRECTORY_FORBIDDEN_COPY,
   DIRECTORY_NOTE_COLOR,
   DIRECTORY_PREVIEW_TITLE,
+  DIRECTORY_UNSAVED_COPY,
   DIRECTORY_VISIBILITY_LABEL,
   type DirectoryApi,
   type DirectoryContextToken,
@@ -37,6 +40,7 @@ import {
   directoryDraftDiffersFromProfile,
   directorySaveApplies,
   initialDirectoryState,
+  isFirstUseDirectoryProfile,
   loadDirectoryState,
   needsDirectoryConfirmation,
   nextDirectoryContextToken,
@@ -142,6 +146,7 @@ export function DirectoryDisclosureCard({
   const validation = validateDirectoryDraft(state.draft);
   const previewRows = previewDirectoryRows(state.draft, { legalName, businessTypes });
   const confirmedDraft = confirmedDirectoryDraft(state.profile);
+  const firstUse = isFirstUseDirectoryProfile(state.profile);
   const hasUnsavedDraft =
     state.profile !== null && directoryDraftDiffersFromProfile(state.profile, state.draft);
 
@@ -150,14 +155,19 @@ export function DirectoryDisclosureCard({
       return <Typography.Text style={NOTE_STYLE}>尚无已保存的披露设置。</Typography.Text>;
     }
     return (
-      <Descriptions column={1} size="small" styles={DESCRIPTION_STYLES}>
-        <Descriptions.Item label={DIRECTORY_VISIBILITY_LABEL}>
-          {confirmedDraft.visibility_scope === "platform" ? "平台企业搜索可见" : "仅本企业可见"}
-        </Descriptions.Item>
-        <Descriptions.Item label={DIRECTORY_FIELDS_LABEL}>
-          {fieldTags(confirmedDraft.searchable_fields)}
-        </Descriptions.Item>
-      </Descriptions>
+      <Flex vertical gap="small" style={{ width: "100%" }}>
+        {firstUse && (
+          <Typography.Text style={NOTE_STYLE}>{DIRECTORY_FIRST_USE_NOTE}</Typography.Text>
+        )}
+        <Descriptions column={1} size="small" styles={DESCRIPTION_STYLES}>
+          <Descriptions.Item label={DIRECTORY_VISIBILITY_LABEL}>
+            {confirmedDraft.visibility_scope === "platform" ? "平台企业搜索可见" : "仅本企业可见"}
+          </Descriptions.Item>
+          <Descriptions.Item label={DIRECTORY_FIELDS_LABEL}>
+            {fieldTags(confirmedDraft.searchable_fields)}
+          </Descriptions.Item>
+        </Descriptions>
+      </Flex>
     );
   }
 
@@ -197,14 +207,14 @@ export function DirectoryDisclosureCard({
         <Alert
           type="warning"
           showIcon
-          message="当前账号不能修改企业披露设置，但仍可查看最近一次服务端确认的披露设置。"
+          message={DIRECTORY_FORBIDDEN_COPY}
           description={state.error || undefined}
         />
         {hasUnsavedDraft && (
           <Alert
             type="info"
             showIcon
-            message="刚才的修改尚未保存，也未生效；以下为最近一次服务端确认的披露设置。"
+            message={DIRECTORY_UNSAVED_COPY}
           />
         )}
         {readOnlySummary()}
@@ -225,7 +235,7 @@ export function DirectoryDisclosureCard({
           <Alert
             type="warning"
             showIcon
-            message="刚才的修改尚未保存，也未生效；以下为最近一次服务端确认的披露设置。"
+            message={DIRECTORY_UNSAVED_COPY}
           />
         )}
         {readOnlySummary()}

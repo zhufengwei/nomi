@@ -67,6 +67,13 @@ export const DIRECTORY_VISIBILITY_LABEL = "可见范围";
 export const DIRECTORY_FIELDS_LABEL = "可披露字段";
 export const DIRECTORY_PREVIEW_TITLE = "将披露以下字段";
 export const DIRECTORY_NOTE_COLOR = "#595959";
+export const DIRECTORY_FIRST_USE_NOTE =
+  "尚未保存过披露设置，以下为服务端当前生效默认值。";
+export const DIRECTORY_FORBIDDEN_COPY =
+  "当前账号不能修改企业披露设置，但仍可查看服务端当前生效的披露设置。";
+export const DIRECTORY_UNSAVED_COPY =
+  "刚才的修改尚未保存，也未生效；以下为服务端当前生效的披露设置。";
+export const DIRECTORY_PROFILE_ERROR = "披露设置响应格式异常，请稍后重试。";
 
 export function canEditDirectoryProfile(role: string | null | undefined): boolean {
   return Boolean(role && WRITER_ROLES.has(role));
@@ -98,8 +105,32 @@ export function initialDirectoryState(role: string | null | undefined): Director
 export function applyDirectoryProfile(profile: DirectoryProfile): DirectoryDraft {
   return {
     visibility_scope: profile.visibility_scope === "platform" ? "platform" : "private",
-    searchable_fields: normalizeDirectoryFields(profile.searchable_fields),
+    searchable_fields: Array.isArray(profile.searchable_fields)
+      ? normalizeDirectoryFields(profile.searchable_fields)
+      : [...DEFAULT_DIRECTORY_DRAFT.searchable_fields],
   };
+}
+
+/**
+ * The backend returns a default object with `updated_at: null` when the
+ * enterprise has never saved a disclosure profile. A saved profile always
+ * carries a timestamp, so `updated_at` distinguishes first use from a saved
+ * private+name profile without inventing client state.
+ */
+export function isFirstUseDirectoryProfile(profile: DirectoryProfile | null): boolean {
+  return Boolean(profile && !profile.updated_at);
+}
+
+/**
+ * Defensive boundary for the non-contract `200 + null` (or non-object) case.
+ * `apiFetch` passes the body through unchanged, so a null would otherwise
+ * surface the engine's raw TypeError text in the UI.
+ */
+export function parseDirectoryProfile(value: unknown): DirectoryProfile {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(DIRECTORY_PROFILE_ERROR);
+  }
+  return value as DirectoryProfile;
 }
 
 export function confirmedDirectoryDraft(profile: DirectoryProfile | null): DirectoryDraft | null {
@@ -242,7 +273,7 @@ export async function loadDirectoryState(
 ): Promise<DirectoryState> {
   const base = { ...initialDirectoryState(role), phase: "loading" as const };
   try {
-    const profile = await api.load(enterpriseId);
+    const profile = parseDirectoryProfile(await api.load(enterpriseId));
     return {
       ...base,
       phase: "ready",
@@ -274,7 +305,7 @@ export async function saveDirectoryState(
   const payload = buildDirectoryPayload(enterpriseId, state.draft);
   const savingState: DirectoryState = { ...state, saving: true, error: "" };
   try {
-    const profile = await api.save(payload);
+    const profile = parseDirectoryProfile(await api.save(payload));
     return {
       ...savingState,
       phase: "ready",
