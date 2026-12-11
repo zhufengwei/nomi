@@ -1,6 +1,7 @@
 # Enterprise Upload Lifecycle — Architecture Proposal v1
 
 > Status: proposed design; not implementation approval.
+> Revision 5 (2026-12-11) — REV7 cross-module repair (task `CLAUDE-PR8-REV6-P1-P2-REPAIR-004`): closes OWN-014 P1-1/P1-2/P2 and OWN-013 INT-3. The relation type set now includes the shipped `product_image`, a database relation-target/owner guard was added, and the upload session was generalized so the generic supplier application attachment path has a controlled completion function (enterprise-owned and applicant-owned). Baseline refreshed to PR #6 HEAD `93bf5e616b611f8b0d806a40eb545a4282ca3737` (ACL hardening); PR #6 base / PR #2 HEAD `a58d424637d867a5e0cc77ff6b8e08c51d610390`. `backend/app`, `backend/alembic` and `backend/tests` are byte-identical between `569ea27` and `93bf5e6`, so the evidence line numbers below remain valid; only the role scripts, CI and deployment docs changed. See §11.24.
 > Revision 4 (2026-12-11) closes the CHATGPT-PR8-REV3-REVIEW-001 P1-A…P1-D / P2-E/F blockers and the DB-REVIEW-002 M2/M4/N3 findings. Section 11 supersedes conflicting statements in §2–§10. The companion DDL draft was rewritten as one ordered, self-consistent document (revision 4). Revision 4 was rebased onto PR #6 HEAD `569ea27a267a26bc0af42a4d52124cdba8fc2c9a`; evidence line numbers below refer to that SHA.
 > Revision 3 rebases this design onto PR #6 HEAD `8fcb02e9f3d392f3f47344421dda32b779ca540e` (base PR #2 `2e40d6261fa408ab2f6070c1145cb94410404a4b`, migrations `0022_group_order_integrity` → `0023_product_config_version` → `0024_file_visibility_shared`) and resolves the PR #6 integration review findings: application-coupled file center, shared historical version access, canonical version metadata, content immutability, and the scanner-worker boundary. Section 10 supersedes conflicting statements in earlier sections.
 > Revision 2 adds the canonical owner, version scan-state ownership, relation uniqueness, caller matrix, migration reconciliation and test plan required by PR #8 review comments #7587910583 and #7587921453.
@@ -12,15 +13,15 @@
 
 Do not relax supplier-application status checks and do not create a second malware-scanning pipeline.
 
-Introduce an **enterprise-scoped upload session** that is independent of `supplier_application`. Make the scanned object version—not a supplier-application attachment—the durable security subject. Preserve the existing supplier-application API and data model as a compatibility adapter during migration.
+Introduce an **owner-scoped upload session** (`upload_session`) that is not itself a supplier-application record. Its owner is either an enterprise (enterprise-owned uploads, product images) or an applicant account (enterprise-less `new_supplier` application evidence). Make the scanned object version—not a supplier-application attachment—the durable security subject. Preserve the existing supplier-application API and data model as a compatibility adapter during migration.
 
-The target flow is:
+The target flows are:
 
-`enterprise member → upload session → private object + file_asset/version → scan job → clean version → product_image binding`
+`enterprise member → upload session (product_image) → private object + file_asset/version → scan job → clean version → product_image binding`
 
-The supplier-application flow remains:
+`applicant or enterprise writer → upload session (supplier_application_attachment) → private object + file_asset/version → canonical pending state → scan job → clean version → legacy attachment projection`
 
-`supplier application → legacy attachment → same version-level scan lifecycle → legacy attachment status projection`
+Both purposes complete through the same controlled function (`nomi_complete_upload_session`); the second also creates the legacy attachment projection atomically, so the generic supplier attachment upload no longer writes `file_asset`, `file_asset_version`, the attachment row or the scan job directly.
 
 The attachment row becomes a legacy business association/projection, not the only way to prove that a file version was scanned.
 
@@ -56,7 +57,7 @@ The following findings were verified against the Alembic revisions and SQL/API c
 7. **Dispatch/retry state is already durable and bounded.** Revisions `0006`–`0008` add idempotency keys, callback evidence, dispatch attempts and expiring leases. The same attempt retains its idempotency key on delivery retry; expired leases can be reclaimed. The new design must reuse these semantics, not introduce a parallel worker.
 8. **File-center reads are also attachment-dependent.** In `workbench_files.py`, clean-version selection, version status projections and content download join `supplier_application_attachment`; the asset ownership query can also infer direct enterprise ownership from an application attachment. Removing the attachment dependency only from product media would leave the file center inconsistent.
 9. **Product-image referential integrity is indirect.** The bootstrap `product_image` table stores a unique `storage_key` and product/model/variant IDs, but no `file_asset_id` or `file_asset_version_id` FK. The API resolves versions by matching storage keys and separately inserts a `file_asset_relation`. The migration must preserve this legacy contract while designing a durable asset/version relation; do not assume the current table already enforces it.
-10. **Asset relations are asset-scoped, not version-scoped.** `file_asset_relation` has a file asset FK and one nullable target among enterprise/factory/product, but no version FK. The relation target's ownership is checked in API code. New product media binding must explicitly preserve target ownership and version identity.
+10. **Asset relations are asset-scoped, not version-scoped.** `file_asset_relation` has a file asset FK and one nullable target among enterprise/factory/product, but no version FK. The relation target's ownership is checked only in API code today; revision 5 adds a database target/owner guard (§11.24). New product media binding must explicitly preserve target ownership and version identity.
 11. **Upload sessions must retain the current content-validation controls.** The existing upload path streams with a configured byte cap, detects PDF/JPEG/PNG from file signatures, checks actual size/MIME/optional SHA-256 against the intent, and supports exact-content replay without duplicating an attachment. A new session path must preserve equivalent controls and storage cleanup behavior.
 12. **Current maintenance does not reconcile orphaned objects.** `storage/maintenance.py` only revokes expired, unused upload intents and explicitly never deletes filesystem objects. The upload handler removes a published object on a caught exception, but a process crash after object publication and before the database transaction commits can leave an unreferenced object. The new lifecycle needs a separately designed, conservative orphan-reconciliation job with a grace period and DB reference checks; do not add eager deletion to intent expiry.
 13. **Asset relation idempotency is not database-enforced.** The current API checks for a duplicate `file_asset_relation` before insert, but the bootstrap table has no matching unique constraint. Concurrent relation creation can race. The additive design should include a unique key for the intended relation identity (or a reviewed equivalent) and concurrency tests; this must not be conflated with physical-object deletion.
@@ -73,22 +74,26 @@ The file-center visibility model must also remain distinct from scan approval. T
 
 ## 3. Target domain model
 
-### 3.1 Enterprise upload session
+### 3.1 Upload session
 
-Add a dedicated upload-session record (final table/column names to follow repository naming conventions) with at least:
+Add a dedicated upload-session record (`upload_session`; final names to follow repository naming conventions) with at least:
 
 - immutable session ID;
-- `enterprise_id`, `created_by_account_id`, `created_by_membership_id`;
-- `purpose` (phase 1: exactly `product_image`; a new purpose needs a forward migration);
-- target context: `product_id` NOT NULL, optional `model_id`/`variant_id`; composite FKs prove product→enterprise, model→product and variant→model ownership/hierarchy;
-- a creation guard (`nomi_guard_upload_session`) that rejects a session whose creator has no active writer membership or whose product is not owned by the session enterprise, makes the intent/target immutable after insert, and enforces one-way revocation (NULL → timestamp once; no clear/rewrite by runtime);
+- `owner_kind` (`enterprise` | `applicant`), `owner_enterprise_id` (enterprise only), `created_by_account_id` (the uploader, which must equal the token presenter), `created_by_membership_id` (enterprise only);
+- `purpose` (`product_image` | `supplier_application_attachment`); a new purpose needs a forward migration and its own guard branch;
+- product-image target context: `product_id` NOT NULL for that purpose, optional `model_id`/`variant_id`; composite FKs prove product→enterprise, model→product and variant→model ownership/hierarchy;
+- application target context for `supplier_application_attachment`: `application_id`, `step_code` and `attachment_category` NOT NULL; no product/model/variant;
+- a creation guard (`nomi_guard_upload_session`) that:
+  - for product images rejects a creator without an active writer membership or a product outside the owner enterprise;
+  - for application attachments requires the applicant account for an enterprise-less application, or an active writer of the application enterprise for an existing application, and requires the application to still be `draft`/`supplement_required`;
+  - makes the owner/purpose/target/intent immutable after insert and enforces one-way revocation (NULL → timestamp once; no clear/rewrite by runtime);
 - storage key generated server-side;
 - token hash only (never persist the raw token);
 - declared filename, MIME, byte size and optional expected SHA-256;
-- expiry, revoked, consumed timestamps and resulting asset/version IDs;
+- expiry, revoked, consumed timestamps and the resulting asset/version/attachment IDs;
 - idempotency evidence sufficient to return the same result for an exact retry without creating a second object.
 
-Consumption re-validates purpose, image MIME, enterprise ownership and model/variant hierarchy and returns the validated target ids, so binding cannot silently use a different target. The session is not itself proof that the file is safe or readable.
+Consumption (`nomi_complete_upload_session`) re-validates the purpose, MIME, owner, enterprise/product/model/variant or application/step, and returns the validated target ids plus `attachment_id`, so binding cannot silently use a different target. Replay of a consumed session with the same account and content returns the original ids; anything else is rejected. The session is not itself proof that the file is safe or readable.
 
 ### 3.2 Version-level scan lifecycle
 
@@ -139,7 +144,7 @@ Produce a source-to-target state matrix and row-count/backfill plan. No producti
 
 ### Phase B — additive schema
 
-Add enterprise upload sessions and a dedicated version-level scan-state record additively. Refactor scan jobs to bind directly to immutable file versions while preserving provider, attempt, lease, idempotency and callback evidence. Keep legacy tables and routes operational. Use explicit constraints and indexes for tenant scope, token hash uniqueness, session expiry/revocation, version identity, one canonical scan state per version/policy, and callback event idempotency. The exact schema must be reviewed against PostgreSQL 16 before implementation.
+Add shared owner-scoped upload sessions (enterprise or applicant) and a dedicated version-level scan-state record additively. Refactor scan jobs to bind directly to immutable file versions while preserving provider, attempt, lease, idempotency and callback evidence. Keep legacy tables and routes operational. Use explicit constraints and indexes for tenant scope, token hash uniqueness, session expiry/revocation, version identity, one canonical scan state per version/policy, and callback event idempotency. The exact schema must be reviewed against PostgreSQL 16 before implementation.
 
 Avoid a polymorphic foreign key that cannot enforce referential integrity. If scan subjects need multiple business associations, model those associations in explicit relation tables while the scan job remains attached to the file version.
 
@@ -153,9 +158,17 @@ Remove `application_id` from the new product image upload contract. Resolve ente
 
 Keep a compatibility window for the old request shape only if clients currently depend on it; do not let the compatibility path bypass the new session and scan checks.
 
+### Phase D2 — supplier application attachment cutover
+
+Switch `POST /supplier-applications/{id}/attachments` (and its intent creation) to the shared session table and `nomi_complete_upload_session` with purpose `supplier_application_attachment`. The function creates the asset (enterprise-owned or applicant-owned), version, canonical `pending` state, attachment projection and scan job in one transaction. The route must compare the URL `application_id` with the returned `application_id` and reject a session presented under another application path. The submit path keeps binding `revision_id`; E.4b makes it one-way and 0019's composite FK keeps it same-application. Readers that still need attachment metadata may join the projection, but scan eligibility comes from the canonical state.
+
+Only after this API release and the callback cutover may the stage-3 migration revoke runtime INSERT on `supplier_application_attachment` and restrict UPDATE to `revision_id` (F.1a). Deploy the two in the same release; there must be no window in which the old upload path is denied and the new completion path does not exist for either owner kind.
+
 ### Phase E — reconcile and retire coupling
 
 Backfill/verify legacy scan state, compare counts and checksums, and prove all existing product images remain readable under the same permissions. Retire attachment-dependent scan lookup only after reconciliation and a rollback window. Do not drop legacy columns/tables in the first rollout.
+
+Reconcile storage objects published without a committed DB row (crash between object publication and completion). The database cannot see storage-only orphans; a conservative job checks unreferenced storage keys after a grace period against `file_asset_version.storage_key`. It must not delete an object referenced by any version, attachment, product image or relation, and must report before deleting.
 
 ## 6. Required tests
 
@@ -282,7 +295,7 @@ Every file-center, product-media, scanner and legacy-attachment caller must be a
 | Caller | Owner decision | Scan / availability decision | Attachment dependency |
 |---|---|---|---|
 | `POST /workbench/files/upload-intents` (current) | writer membership for request enterprise; completion persists `owner_enterprise_id` | none at intent time | current: application required; target: legacy compatibility path only |
-| new enterprise upload-session create/consume | writer membership; creator account; session enterprise is authorization context; purpose `product_image` + product/model/variant target validated at creation and again at completion | upload starts `pending`; no read before clean | none |
+| new upload-session create/consume (both purposes) | enterprise owner: writer membership; applicant owner: applicant account; purpose + product/model/variant or application/step target validated at creation and again at completion | upload starts `pending`; no read before clean | none |
 | `GET /workbench/files` (list) | `owner_enterprise_id = enterprise` OR explicit relation | latest version's canonical scan state; `not_scanned/pending/error/infected` shown as unavailable without content | none required |
 | `GET /workbench/files/{asset_id}` (detail) | same as list | each version joins canonical scan state; no attachment subquery | none required |
 | `GET /workbench/files/{asset_id}/content` | same as list, plus visibility | latest canonical clean/available version only | none required |
@@ -296,6 +309,9 @@ Every file-center, product-media, scanner and legacy-attachment caller must be a
 | scan enqueue | n/a | version subject; attachment optional; key excludes attachment | session jobs have no attachment |
 | scan callback | n/a | job/version/object/lease plus `job = version = callback` digest equality; `attachment_id` optional and must match the job when present; writes canonical state and legacy projection | optional |
 | supplier application attachment list/detail | application enterprise (legacy behavior) | legacy attachment projection for compatibility screens | required by design |
+| supplier attachment upload-intent create (target) | application owner: applicant account when `enterprise_id IS NULL`, otherwise active writer of the application enterprise; application must be editable | none at intent time | none |
+| supplier application attachment upload (target) | same as intent; the token presenter must be the intent creator | `nomi_complete_upload_session` creates canonical `pending` + attachment projection + job atomically | projection required only for legacy metadata |
+| supplier application submit / revision bind | application owner | no state change; revision snapshot reads canonical status | projection metadata only; E.4b bounds `revision_id` |
 
 Owner mutation (visibility, relations, unbind) must never require a clean version unless the operation exposes content; binding and download always do.
 
@@ -552,18 +568,22 @@ Until a worker and provider are deployed and this gate passes, the status is **W
 
 | Caller | Legacy path | Target path | Owner decision | Scan/state source | Compatibility window |
 |---|---|---|---|---|---|
-| Supplier application attachment upload | `POST /supplier-applications/{id}/attachments` via `supplier_attachments.py:173-193` | same route, creates attachment association + version through shared completion service | application enterprise | canonical version state; attachment projection retained | keep until legacy screens retire |
-| Enterprise generic file upload | `POST /workbench/files/upload-intents` (`workbench_files.py:272-288`) | enterprise upload session; `application_id` optional legacy adapter | membership writer + session enterprise; owner persisted at completion | canonical `pending` | old shape accepted only through adapter |
-| Product image upload intent | `POST /workbench/products/{id}/images/upload-intents` | session path, product ownership | product enterprise writer | pending | legacy adapter optional |
-| Product image bind | `POST /workbench/products/{id}/images` | same route, canonical state | product/asset owner equality | canonical clean/available; no attachment | permanent |
+| Supplier attachment upload intent | `POST /supplier-applications/{id}/attachments/upload-intents` (`supplier_attachments.py:173-239`) | insert `upload_session` with purpose `supplier_application_attachment`; owner_kind/applicant vs enterprise selected from the application; no asset/job writes | application owner; applicant account when `enterprise_id IS NULL`, otherwise active writer | none yet; completion starts `pending` | old intent table read-only adapter until screens retire |
+| Supplier application attachment upload | `POST /supplier-applications/{id}/attachments` (`supplier_attachments.py:252-472`) | `nomi_complete_upload_session(purpose=supplier_application_attachment)` creates asset (enterprise_owned or applicant_owned), version, canonical state, attachment projection and scan job in one transaction | same owner decision as the session; the uploader must be the intent creator | canonical version state; attachment projection retained | keep until Phase D2 cutover |
+| Supplier application submit / revision binding | `supplier_applications.py:406-472`, attachment snapshot read at `:406`, `UPDATE ... SET revision_id` at `:465-472` | same runtime column UPDATE(`revision_id`); 0019 composite FK proves same application, E.4b proves one-way binding | application owner | no state change; revision snapshot includes scan status from the canonical state | permanent; the only attachment UPDATE runtime keeps after stage 3 |
+| Enterprise generic file upload | `POST /workbench/files/upload-intents` (`workbench_files.py:272-288`) | shared upload session; `application_id` optional legacy adapter | membership writer + session enterprise; owner persisted at completion | canonical `pending` | old shape accepted only through adapter |
+| Product image upload intent | `POST /workbench/products/{id}/images/upload-intents` (`workbench_product_media.py:205-245`, currently requires a supplier application) | create `upload_session` purpose `product_image` with product/model/variant and enterprise owner; no application required | product enterprise writer | pending | legacy application-bound intent stays until Phase D |
+| Product image content upload | current shape reuses `POST /supplier-applications/{id}/attachments` with the application-derived intent | dedicated product-image upload route presenting the session token → `nomi_complete_upload_session(purpose=product_image)` returns asset/version (no attachment) | session creator + live writer membership | canonical pending | new route; legacy adapter until Phase D |
+| Product image bind | `POST /workbench/products/{id}/images`; relation insert at `workbench_product_media.py:337-358` | same route, canonical state; relation_type stays `product_image` (C.6) and the target/owner guard (E.10) proves product enterprise = asset owner | product/asset owner equality | canonical clean/available; no attachment | permanent |
 | Product image list/detail/content | `GET .../images`, `GET .../images/{id}/content` | same routes, canonical contract | product enterprise | canonical state + version metadata | permanent |
+| Product detail aggregation (images section) | `workbench_products.py:632-667` joins `product_image` → `file_asset`/`file_asset_version` and an `EXISTS` on `supplier_application_attachment` with `scan_status='clean'` | same product aggregate; join `file_asset_version_scan_state` for canonical clean/available; attachment join only for legacy metadata during the compatibility window | product enterprise | canonical state for visibility; no attachment required after cutover | canonical after Phase D; projection fallback in the same release only |
 | File center list | `GET /workbench/files` | same | owner or shared reader | latest/version canonical state | permanent |
 | File center detail | `GET /workbench/files/{asset_id}` | same; historical policy | owner vs partner | canonical state; version metadata filtered by caller | permanent |
 | File center download | `GET /workbench/files/{asset_id}/content` | same; latest-only for partner | owner or shared reader | canonical clean/available; explicit version policy | permanent |
-| File relation create/delete | `POST/DELETE .../relations` | same | owner/writer + target authorization | clean required only when exposing content | permanent |
+| File relation create/delete | `POST/DELETE .../relations` (`workbench_files.py:515-628`) | same; E.10 proves the target enterprise equals the asset owner at the database layer | owner/writer + target authorization | clean required only when exposing content | permanent |
 | File visibility update | `PATCH .../visibility` | same | owner/admin | none | permanent |
 | Shared reader | `SHARED_FILE_READER_SQL` (`workbench_files.py:91-122`) | owner from `fa.owner_enterprise_id` + active factory/cooperation | owner enterprise + reader relation | canonical state for content | permanent |
-| Platform review attachment read | platform application/review endpoints | same; scan verdict via canonical join | platform review scope | canonical state + legacy projection | keep |
+| Platform review attachment read | `platform_supplier_attachments.py:98-148` (list/detail by application and step) | same endpoints; scan verdict via canonical join, attachment projection only for business metadata | platform review scope over the application | canonical state + legacy projection during compatibility | keep; projection cannot become the clean source |
 | Scan enqueue | `enqueue_scan_job` (direct runtime INSERT today) | `nomi_enqueue_scan_job(uuid, uuid, text, integer)`; runtime has EXECUTE only | n/a | version digest + version-scoped idempotency | dual-compatible |
 | Scan claim/lease | `claim_scan_jobs` as runtime UPDATE | `nomi_claim_scan_jobs(integer)` as `nomi_scanner`; returns one-time nonce | n/a | job/lease + dispatch proof | new service identity required |
 | Scan callback | `scanner_callbacks.py` writes as runtime | trusted callback service as `nomi_scanner`; `nomi_apply_scan_verdict(..., nonce)` | n/a | proof nonce + canonical state + projection | dual-compatible until stage 3 |
@@ -575,16 +595,18 @@ Until a worker and provider are deployed and this gate passes, the status is **W
 
 All migrations are additive and forward-only; no existing migration is rewritten. Final numbering is assigned after schema review.
 
-1. `0025_enterprise_upload_session` — session table with token hash, expiry, revocation, consumed fields, idempotency evidence.
+1. `0025_upload_session` — shared session table with `owner_kind` enterprise/applicant, purpose product_image/supplier_application_attachment, token hash, expiry, revocation, consumed asset/version/attachment fields, idempotency evidence; creation guard E.3a.
 2. `0026_file_asset_version_metadata` — immutable `original_name` / `detected_mime_type`; backfill with conflict precheck.
-3. `0027_file_asset_owner_identity` — nullable owner column, deterministic backfill, then CHECK; INSERT/UPDATE owner guards; privilege revokes and SECURITY DEFINER completion function. The revokes ship only after the writer cutover (§11.1); the function and session table land before the API switch.
+3. `0027_file_asset_owner_identity` — nullable owner column, deterministic backfill, then CHECK; INSERT/UPDATE owner guards; privilege revokes and SECURITY DEFINER completion function covering both session purposes. The revokes ship only after the writer cutover (§11.1); the function and session table land before the API switch.
 4. `0028_file_asset_version_scan_state` — table, deterministic backfill per §10.5, conflict precheck, mapping CHECK.
 5. `0029_scan_job_version_binding` — version FK, nullable attachment, partial unique index, digest-equality triggers.
 6. `0030_file_asset_version_immutability` — immutable-field trigger and delete guard.
-7. `0031_file_asset_relation_uniques` — three partial unique indexes after duplicate precheck.
+7. `0031_file_asset_relation_uniques` — C.6 target CHECK (including `product_image`), three partial unique indexes after duplicate precheck, and the E.10 target/owner guard.
 8. `0032_product_image_canonical_access` — replace `nomi_validate_product_image_asset()` with canonical owner/state validation; keep `0021` columns/FKs.
 9. `0033_legacy_trigger_role_cleanup` — remove `current_setting('is_superuser')` bypass from `0018`–`0020` triggers; exact `nomi_maintenance` check.
 10. `0034_file_asset_access_contract` — read-only view/function used by all readers; no data deletion.
+11. `0035_application_attachment_completion` — stage-2 API release: intent creation writes `upload_session`; the upload route calls `nomi_complete_upload_session` for `supplier_application_attachment`; the submit path keeps the `revision_id` UPDATE. No permission revoke in this step.
+12. `0036_attachment_projection_cutover` — stage 3, same release as `0035`: create E.4b revision-binding trigger, revoke runtime INSERT/DELETE on `supplier_application_attachment`, replace UPDATE with column UPDATE(`revision_id`) (F.1a), then F.5.
 
 Per-phase gates: precheck counts, fail-closed conflicts, batch/lock strategy, before/after reconciliation counts, rerun idempotency, and a reviewed forward repair for anomalies. No downgrade; no production execution in this design.
 
@@ -615,6 +637,10 @@ Backfill execution rules (design):
 | P1 — file center application coupling | **DESIGN ADDRESSED** (§10.2/§10.7); implementation not started |
 | Addendum-01 — shared historical versions | **DESIGN ADDRESSED** (§10.8); implementation not started |
 | Legacy supplier attachment compatibility | **DESIGN ADDRESSED** (§10.10); implementation not started |
+| OWN-013 INT-3 — caller matrix gaps (revision bind, product detail aggregation) | **DESIGN ADDRESSED** (§10.10, §11.24); implementation not started |
+| OWN-014 P1-1 — relation type `product_image` incompatible with the shipped API | **DESIGN ADDRESSED** (§11.24: C.6, §11.6); PostgreSQL test NOT RUN |
+| OWN-014 P1-2 — no controlled completion path for generic supplier attachments | **DESIGN ADDRESSED** (§11.24: C.1, E.3a, E.4, F.1a, Phase D2); tests NOT RUN |
+| OWN-014 P2 — relation target/owner consistency enforced only in API code | **DESIGN ADDRESSED** (§11.24: E.10); PostgreSQL test NOT RUN |
 
 ### 10.13 PostgreSQL 16 design test matrix (all NOT RUN)
 
@@ -683,14 +709,14 @@ Design evidence only: no application code, DDL, migration or database was create
 
 **Completion function (DDL E.4).** `nomi_complete_upload_session(...)` now has a real body, not comments:
 
-1. `SELECT ... FROM enterprise_upload_session WHERE token_hash = ... FOR UPDATE` — one session, one consumption.
-2. Reject missing, consumed, revoked and expired sessions.
-3. Compare the caller's `object_sha256`, `storage_key`, `byte_size`, `detected_mime_type` and `original_name` against the session intent; a mismatch aborts.
-4. Require an active `owner`/`admin`/`editor` membership for the session enterprise.
-5. Re-validate the immutable target at consumption: purpose `product_image`, image MIME, product belongs to the session enterprise, model belongs to the product, variant belongs to the model (the session FKs already prove this at insertion; the re-read gives a stable error if a target changed).
-6. Lock an existing asset (`FOR UPDATE`) when appending a version, or insert `file_asset` with the session enterprise as canonical owner.
-7. Insert the immutable `file_asset_version` with the version sequence, `pending/unavailable` canonical state, and one queued job whose idempotency key is version-based.
-8. Mark the session consumed with the produced asset/version ids and return asset, version, job, purpose, `product_id`, `model_id`, `variant_id`, so the caller binds the exact target that was validated.
+1. `SELECT ... FROM upload_session WHERE token_hash = ... FOR UPDATE` — one session, one consumption.
+2. Reject missing, revoked and expired sessions. A consumed session returns the original ids only for the exact same account and content fingerprint (replay); anything else aborts.
+3. Compare the caller's `object_sha256`, `storage_key`, `byte_size`, `detected_mime_type` and `original_name` against the session intent; a mismatch aborts. The presenter must be the intent creator.
+4. For an enterprise owner require an active `owner`/`admin`/`editor` membership and an active enterprise; an applicant owner is proven by account equality (E.3a already checked it at creation).
+5. Re-validate the immutable target at consumption: purpose-specific MIME; product belongs to the owner enterprise, model belongs to the product, variant belongs to the model; or the application still exists, matches the owner and is still editable (the session FKs and E.3a already prove this at insertion; the re-read gives a stable error if a target changed).
+6. Lock an existing asset (`FOR UPDATE`) when appending a version for `product_image`; otherwise insert `file_asset` with the enterprise as canonical owner, or with `owner_enterprise_id = NULL` and `ownership_scope='applicant_owned'`.
+7. Insert the immutable `file_asset_version`, `pending/unavailable` canonical state and one queued job whose idempotency key is version-based. For `supplier_application_attachment`, also insert the attachment projection (revision unbound, `pending_validation/pending`) before the job so the job carries the attachment id.
+8. Mark the session consumed with the produced asset/version/attachment ids and return asset, version, job, attachment, purpose and target ids, so the caller binds the exact target that was validated.
 
 The function runs in the caller's transaction, so a failure rolls back every insert and the session consumption. It is `SECURITY DEFINER`, `SET search_path = pg_catalog, public`, `OWNER TO` the migration role, `REVOKE ALL ... FROM PUBLIC`, `GRANT EXECUTE ... TO nomi_runtime`. Runtime receives no direct `INSERT` on `file_asset`/`file_asset_version`; its `file_asset` update grant is narrowed to `visibility` only (DDL PART F).
 
@@ -800,7 +826,7 @@ The external provider holds no database credential. A separate trusted callback 
 
 ### 11.4 P1-D — the DDL is a single ordered document
 
-The DDL draft was rewritten end-to-end. It has one header, ten parts (A–H plus prechecks/backfills), and exactly one definition of: `enterprise_upload_session`, `owner_enterprise_id`, `ck_file_asset_owner_required`, `file_asset_version_scan_state`, the job alterations and indexes, the relation indexes, each trigger function and each trigger. The old §0–§4 sketches, the duplicate `ADD COLUMN`, the duplicate `CREATE TABLE`, the old `min()` backfill and the old job index are deleted rather than annotated. Copying any fragment cannot hit a duplicate-object error from this file.
+The DDL draft was rewritten end-to-end. It has one header, ten parts (A–H plus prechecks/backfills), and exactly one definition of: `upload_session`, `owner_enterprise_id`, `ck_file_asset_owner_required`, `file_asset_version_scan_state`, the job alterations and indexes, the relation indexes, each trigger function and each trigger. The old §0–§4 sketches, the duplicate `ADD COLUMN`, the duplicate `CREATE TABLE`, the old `min()` backfill and the old job index are deleted rather than annotated. Copying any fragment cannot hit a duplicate-object error from this file.
 
 ### 11.5 P2-E — one scan policy in phase 1
 
@@ -808,9 +834,10 @@ The DDL draft was rewritten end-to-end. It has one header, ten parts (A–H plus
 
 ### 11.6 P2-F — relation identity and target rules
 
-- `CHECK ck_file_asset_relation_exactly_one_target` encodes the business rule per relation type: `enterprise_document` sets only `enterprise_id`; `factory_document` sets only `factory_profile_id`; `product_document` sets only `product_id`. Any other combination — including two targets or a target that does not match the type — is rejected by the database, not only by the API validator.
+- `CHECK ck_file_asset_relation_exactly_one_target` encodes the business rule per relation type: `enterprise_document` sets only `enterprise_id`; `factory_document` sets only `factory_profile_id`; `product_document` sets only `product_id`; `product_image` sets only `product_id`. `product_image` is a first-class type because the shipped bind path (`workbench_product_media.py:337-358`) already writes it; omitting it would make every product-image bind fail after the constraint is added. Any other type or target combination is rejected by the database, not only by the API validator.
 - Unique business key: one row per `(file_asset_id, relation_type, target)`, enforced by three partial unique indexes. The same asset may link to multiple factories or multiple products, and may carry one relation per type per target; duplicates are rejected.
 - Precheck B.5/B.6 lists existing duplicates and invalid targets before the constraints are added; the migration aborts instead of deleting rows.
+- Tenant consistency is a database invariant, not only an API check. E.10 (`nomi_validate_file_asset_relation_target`) rejects an insert/update whose target enterprise differs from `file_asset.owner_enterprise_id`: enterprise relation → `enterprise_id`; factory relation → an active `enterprise_factory_relation` for the owner; product document/image → `product.enterprise_id`. Sharing remains an explicit relation/cooperation path and is never granted by inserting a relation row.
 - API behavior for a duplicate create remains a separate decision (§9.8): `409` is the default; an idempotent `200` requires an explicit idempotency contract.
 
 ### 11.7 M4-1 — reconciliation SQL
@@ -1031,25 +1058,30 @@ Legacy compatibility rules (caller-by-caller matrix: §9.5):
 
 | Column | Rule |
 |---|---|
-| `purpose` | NOT NULL; phase 1 CHECK `purpose = 'product_image'` |
-| `product_id` | NOT NULL; composite FK `(product_id, enterprise_id) → product(id, enterprise_id)` proves enterprise ownership |
-| `model_id` | optional; composite FK `(model_id, product_id) → product_model(id, product_id)` |
+| `owner_kind` | NOT NULL; `enterprise` requires `owner_enterprise_id` and `created_by_membership_id`; `applicant` requires both NULL |
+| `purpose` | NOT NULL; `product_image` or `supplier_application_attachment` |
+| `product_id` | required for `product_image`, NULL otherwise; composite FK `(product_id, owner_enterprise_id) → product(id, enterprise_id)` proves enterprise ownership |
+| `model_id` | optional for `product_image`; composite FK `(model_id, product_id) → product_model(id, product_id)` |
 | `variant_id` | optional; `variant_id` requires `model_id`; composite FK `(variant_id, model_id) → product_variant(id, model_id)` |
+| `application_id` | required for `supplier_application_attachment`, NULL otherwise |
+| `step_code` / `attachment_category` | required for `supplier_application_attachment`; category `evidence` in phase 1; step in the existing application step domain |
 
 Validation points:
 
-1. **Creation (E.3a):** `nomi_guard_upload_session` requires an active enterprise and an active `owner`/`admin`/`editor` membership for the creator and session enterprise; rejects a product that does not belong to that enterprise; the composite FKs reject a foreign model/variant and a broken hierarchy. The trigger also makes purpose/target/token/intent columns immutable after insert, so a session cannot be retargeted between validation and consumption.
-2. **Completion (E.4):** re-reads the enterprise, product, model and variant, re-checks active status, enterprise ownership and hierarchy, requires purpose `product_image` and image MIME, and returns `purpose`, `product_id`, `model_id`, `variant_id` to the caller so the bind uses exactly the validated target.
-3. **Binding (E.6):** re-checks that the product belongs to the image enterprise, the model belongs to the product, the variant belongs to the model, the asset/version identity and storage key match, and the canonical version is clean/available. It is therefore a third check, not the first.
+1. **Creation (E.3a):** `nomi_guard_upload_session` branches by purpose. `product_image` requires an active enterprise and an active `owner`/`admin`/`editor` membership for the creator and session enterprise; rejects a product that does not belong to that enterprise; the composite FKs reject a foreign model/variant and a broken hierarchy. `supplier_application_attachment` requires the application to exist and be `draft`/`supplement_required`; for `enterprise_id IS NULL` it requires `owner_kind='applicant'` and the creator to be `applicant_account_id`; otherwise it requires `owner_kind='enterprise'`, the application enterprise, and an active writer membership. The trigger also makes owner/purpose/target/token/intent columns immutable after insert, so a session cannot be retargeted between validation and consumption.
+2. **Completion (E.4):** re-reads the owner enterprise, product/model/variant or application; re-checks active/editable status, ownership and hierarchy; requires the purpose MIME set; requires the uploader to be the intent creator; and returns `purpose`, `product_id`, `model_id`, `variant_id`, `application_id` and `attachment_id` to the caller so the bind uses exactly the validated target. For application sessions it inserts the asset (enterprise-owned or applicant-owned), version, canonical `pending` state, attachment projection and scan job atomically; consumption and replay are idempotent for the exact same content/account.
+3. **Binding (E.6):** re-checks that the product belongs to the image enterprise, the model belongs to the product, the variant belongs to the model, the asset/version identity and storage key match, and the canonical version is clean/available. It is therefore a third check, not the first. E.10 separately prevents a `product_image` relation from targeting a product outside the asset owner enterprise.
+4. **Revision binding (E.4b):** after submit, `revision_id` moves from NULL to exactly one revision of the same application and can never be cleared or rebound; 0019's composite FK provides the same-application proof.
 
 Target ownership matrix:
 
-| Purpose | product_id | model_id | variant_id | Allowed |
-|---|---|---|---|---|
-| `product_image` | required | optional | requires model_id | yes |
-| any other purpose | — | — | — | rejected by CHECK until a forward migration adds its rules |
+| Purpose | product_id | model_id | variant_id | application_id | step/category | Allowed |
+|---|---|---|---|---|---|---|
+| `product_image` | required | optional | requires model_id | must be NULL | must be NULL | yes (enterprise owner) |
+| `supplier_application_attachment` | must be NULL | must be NULL | must be NULL | required | required | yes (enterprise or applicant owner) |
+| any other purpose | — | — | — | — | — | rejected by CHECK until a forward migration adds its rules |
 
-**Residual:** the session table stores `asset_id` for version replacement; a replacement session keeps the same product/model/variant target and appends a new version to the owned asset. The independent file-center session (non-product purpose) is not part of phase 1 and remains on the legacy application adapter until a later product decision.
+**Residual:** the session table stores `asset_id` for version replacement; a replacement session keeps the same purpose/target and appends a new version to the owned asset. Replacement is only defined for `product_image`; application sessions always create a new asset/attachment (matching the current API) and E.3a rejects `asset_id` for that purpose.
 
 ### 11.15 P2 item-by-item mapping
 
@@ -1098,12 +1130,13 @@ The matrix below is the complete surface for the objects this design adds or tou
 
 | Object | `nomi_runtime` | `nomi_scanner` | `nomi_maintenance` | `nomi_operator` | Owner |
 |---|---|---|---|---|---|
-| `enterprise_upload_session` | SELECT, INSERT; UPDATE(`revoked_at`) | none | none | none | `nomi_migration` |
+| `upload_session` | SELECT, INSERT; UPDATE(`revoked_at`) | none | none | none | `nomi_migration` |
 | `file_asset` | UPDATE(`visibility`) | none | SELECT only | none | `nomi_migration` |
 | `file_asset_version` | SELECT only (no write) | none | SELECT only | none | `nomi_migration` |
 | `file_asset_version_scan_state` | SELECT | none | SELECT only | none | `nomi_migration` |
 | `supplier_attachment_scan_job` | **SELECT only** | none | none | none | `nomi_migration` |
-| `supplier_application_attachment` | existing legacy grants only | none | SELECT (inspection) | none | `nomi_migration` |
+| `supplier_application_attachment` | SELECT; column UPDATE(`revision_id`) only after stage 3; INSERT and scan/status columns only via definer functions | none | SELECT (inspection) | none | `nomi_migration` |
+| `file_asset_relation` | SELECT/INSERT/UPDATE/DELETE (business table); every write is filtered by E.10 target/owner guard | none | SELECT (inspection) | none | `nomi_migration` |
 | `scan_job_dispatch_proof` | **none** | **none** (read/write only inside definer functions) | none | none | `nomi_migration` |
 | `maintenance_authorization` | none | none | none | none (administrator writes it) | `nomi_migration` |
 | `maintenance_exception_approval` | none | none | none | none (administrator writes it) | `nomi_migration` |
@@ -1118,14 +1151,14 @@ The matrix below is the complete surface for the objects this design adds or tou
 | `nomi_repair_scan_state` | none | none | EXECUTE | none (via SET ROLE) | same |
 | `nomi_write_maintenance_audit` | none | none | **none** | none | same |
 | `nomi_require_maintenance_authorization` | none | none | **none** | none | same |
-| trigger functions E.1/E.2/E.3/E.3a/E.5a/E.5b/E.6 | none (trigger execution needs no EXECUTE) | none | none | none | `nomi_migration` |
+| trigger functions E.1/E.2/E.3/E.3a/E.4b/E.5a/E.5b/E.6/E.10 | none (trigger execution needs no EXECUTE) | none | none | none | `nomi_migration` |
 
 Ownership and bypass notes:
 
 - Every guarded table is owned by `nomi_migration`; F.4 aborts if any is owned by runtime/scanner/maintenance/operator. A table owner can `ALTER TABLE ... DISABLE TRIGGER` or `session_replication_role=replica`; no application role is an owner and none is superuser (PART A), so trigger bypass requires the migration/DBA identity and is therefore itself an auditable administrative act, not an API path.
 - Every SECURITY DEFINER function is owned by `nomi_migration` and fixes `search_path=pg_catalog, public`; F.4 aborts otherwise. The migration executor is `nomi_migration` (LOGIN, NOCREATEROLE, no ADMIN OPTION, no superuser); it owns tables and functions but the migration does not grant itself extra capabilities.
 - `nomi_operator` owns nothing. Its only power is the time-bound `nomi_maintenance` membership plus the authorization window; it cannot read proof, jobs, authorization rows or audit directly. E.9a also verifies the membership still exists (`pg_has_role(session_user,'nomi_maintenance','SET')`), so a stale session or a leftover window fails.
-- Default privileges are not relied on. F.3b removes runtime table DML/TRUNCATE from `nomi_migration`'s default ACL and leaves SELECT only; every new table must be granted explicitly. The legacy `grant_runtime_role.sql` (blanket DML on ALL TABLES) must be replaced with an object allowlist in the implementation. F.4 proves the effective privileges at migration time; F.5 re-runs the critical checks after migration and after any grant/role script, and blocks deployment on regression.
+- Default privileges are not relied on. PR #6 `93bf5e6` already changed the init script to a SELECT-only default ACL and replaced `grant_runtime_role.sql` with an object allowlist; F.3b re-asserts SELECT-only DML-free defaults at the database level, and every new table is still granted explicitly. F.4 proves the effective privileges at migration time; F.5 re-runs the critical checks after migration and after any grant/role script, and blocks deployment on regression.
 
 ### 11.18 Scanner claim/verdict trust boundary
 
@@ -1192,6 +1225,21 @@ The scanner service must persist `(job_id → nonce)` in its own durable store *
 | 35 | exception approval with two identical subjects / requester equals an approver / requested_by_role is another operator | CHECK or repair 42501; no change |
 | 36 | F.4b with a deliberately added REFERENCES/TRIGGER/column UPDATE or function EXECUTE for any app role | migration aborts naming the role/table/privilege tuple |
 | 37 | grant membership then window insert fails (simulated), and window close then revoke fails | fallback leaves no usable state; E.9a denies repair in both partial states |
+| 38 | product-image bind inserts `file_asset_relation(relation_type='product_image', product_id=own product)` | succeeds under C.6 + E.10 |
+| 39 | relation insert to another enterprise's enterprise/factory/product target (all three types) | E.10 raises; no relation row |
+| 40 | relation insert with an unknown/omitted relation_type or two targets | C.6 CHECK raises; no row |
+| 41 | product_image session created by a non-writer, or with product outside the owner enterprise | E.3a raises; no session |
+| 42 | new_supplier (enterprise_id NULL) attachment session by the applicant: create + complete | applicant-owned asset/version, canonical pending, attachment `pending_validation/pending`, queued job with attachment id; session consumed |
+| 43 | existing enterprise application attachment session by an active writer | enterprise-owned asset/version, same projection/job, session consumed |
+| 44 | application attachment session by an unrelated account or a viewer membership | E.3a raises (applicant must match; enterprise requires writer); no session |
+| 45 | application submits between session creation and completion | E.4 raises `application is no longer editable`; no asset/version/state/projection/job; session remains unconsumed and can be revoked |
+| 46 | exact replay of a consumed session (same account, digest, size, MIME, name) | returns the original asset/version/attachment ids; counts unchanged |
+| 47 | replay with different account or content fingerprint | raises `already consumed`; no new rows |
+| 48 | stage 3: runtime INSERT attachment / UPDATE `scan_status` / DELETE attachment | 42501 |
+| 49 | stage 3: submit path sets `revision_id` NULL→same-application revision | succeeds; clear or rebind and another-application revision raise (E.4b/0019) |
+| 50 | completion forced to fail after the asset insert (invalid step or duplicate job) | transaction rolls back; no asset/version/state/projection/job; session unconsumed |
+| 51 | product detail read for a canonical clean/available version with no attachment row after cutover | image is visible; legacy join no longer gates visibility |
+| 52 | `upload_session` CHECK/E.3a matrix (owner_kind, purpose, product/application target combinations) | only the two documented purpose shapes are accepted |
 
 **Status:** all rows NOT RUN. No database was connected; no DDL, Alembic revision or scanner service exists.
 
@@ -1251,3 +1299,42 @@ Tests #29–#32 and #35 cover the binding, self-approval, reuse, mismatch and su
 F.4b turns the §11.17 matrix into an executable check: for every protected table × `{runtime, scanner, maintenance, operator}` × `{SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER}`, and for every column-level UPDATE grant, the observed privilege must equal the allowlist. It also checks EXECUTE on every `nomi_*` function per role and asserts PUBLIC has none. This closes the "partial spot-check" gap: a future grant that is not in the allowlist aborts the migration with the exact role/table/privilege tuple, rather than being missed by a hand-written list.
 
 **Status:** design check only; PG16 execution is NOT RUN.
+
+### 11.24 Revision 5 (REV7) — cross-module attachment and relation contract
+
+**Task:** `CLAUDE-PR8-REV6-P1-P2-REPAIR-004`; reviews OWN-013 INT-3 (caller matrix gaps) and OWN-014 P1-1/P1-2/P2.
+**Baseline:** PR #8 branch rebased onto PR #6 HEAD `93bf5e616b611f8b0d806a40eb545a4282ca3737`; PR #6 base / PR #2 HEAD `a58d424637d867a5e0cc77ff6b8e08c51d610390`; migration chain still ends at `0024_file_visibility_shared`.
+
+**Evidence refresh.** OWN-013 noted that the revision-4 text cited PR #6 `569ea27` while the actual base had moved. `git diff --name-only 569ea27..93bf5e6` returns only `.github/workflows/{compose-ci,database-schema}.yml`, `backend/scripts/{grant_runtime_role.sql,postgres-init-roles.sh}`, `docker-compose.yml`, `docs/deployment/DATABASE_ROLES_V1.md` and `docs/product/PAGE_API_DATA_MATRIX_V1.md`. No file under `backend/app`, `backend/alembic` or `backend/tests` changed, so every API/migration line reference in this document still resolves. The role-script and default-ACL statements were updated to the hardened `93bf5e6` behavior (§11.17, DDL F.3b).
+
+**R7-1 — relation type `product_image` (OWN-014 P1-1).** PR #2's `workbench_product_media.py:337-358` inserts `file_asset_relation(file_asset_id, relation_type='product_image', product_id)`. The revision-4 C.6 CHECK accepted only `enterprise_document`, `factory_document` and `product_document`, so adding it would have broken every product-image bind. Revision 5 adds `product_image` as a first-class target type with `product_id` only. The API, its read/delete paths and the historical rows keep the existing value; no data mapping is needed.
+
+**R7-2 — relation target/owner guard (OWN-014 P2).** C.6 constrains the shape but not the tenant. E.10 (`nomi_validate_file_asset_relation_target`) derives the target enterprise — relation enterprise; active `enterprise_factory_relation` for a factory; `product.enterprise_id` for product document/image — and requires it to equal `file_asset.owner_enterprise_id` on every insert/update. API prechecks remain, but the tenant invariant now survives a compromised or buggy runtime. It never widens sharing: shared access stays an explicit cooperation/factory reader path.
+
+**R7-3 — generic supplier application attachment completion (OWN-014 P1-2).** Stage 3 previously revoked runtime direct writes to `file_asset`/`file_asset_version`/scan job while the only completion function accepted `purpose='product_image'`; the generic `supplier_attachments.py` upload path would have had no controlled write path for PDF/JPEG/PNG evidence, including applicant-owned `new_supplier` uploads. Revision 5:
+
+| Change | Detail |
+|---|---|
+| `upload_session` | shared table with `owner_kind` enterprise/applicant; purpose product_image or supplier_application_attachment; application/step/category target for the latter; owner enterprise is NULL for applicant-owned sessions |
+| E.3a | purpose branch validates writer membership for enterprise sessions, applicant-account equality for enterprise-less applications, editable application status, MIME set and immutable intent |
+| E.4 | one completion function for both purposes; inserts asset (`enterprise_owned` or `applicant_owned`), version, canonical `pending`, attachment projection, version-bound scan job and session consumption in the caller transaction; re-validates the application at consumption; exact replay returns the same ids |
+| E.4b | `revision_id` may only move NULL → one same-application revision; never cleared or rebound |
+| F.1a | stage-3 revoke of runtime INSERT/DELETE and all UPDATE except `revision_id` on the attachment projection |
+| Phase D2 / `0035`–`0036` | API and callback cut over in the same release as the permission revoke; no window where the old path is denied and no new path exists |
+
+Uploader identity: the completion function requires the token presenter to equal `created_by_account_id`, matching the shipped upload endpoint (`supplier_attachments.py:305-307`). Enterprise sessions additionally require a live writer membership; applicant sessions require the application's `applicant_account_id`. The database still cannot prove that the account is a real person; that remains the authentication system's property.
+
+**R7-4 — caller matrix and projection drift (OWN-013 INT-3).** §10.10 now has explicit rows for: attachment intent creation, attachment upload completion, supplier submit/revision binding (`supplier_applications.py:406`, `:465-472`), product-image bind relation insert, product detail aggregation (`workbench_products.py:632-667`), platform review attachment reads (`platform_supplier_attachments.py:98-148`) and relation create/delete (`workbench_files.py:515-628`). Product detail aggregation currently gates visibility on a legacy attachment `scan_status='clean'`; the target join uses `file_asset_version_scan_state` and keeps the attachment join only for metadata during the compatibility window. That drift is now classified, not silently inherited.
+
+**Ordering constraints.**
+
+1. C.6 and E.10 depend on the deterministic owner backfill D.1; any asset with multiple candidate owners still blocks the migration rather than being assigned one silently.
+2. E.10 ships with the relation migration (`0031`), before any runtime can insert a relation.
+3. E.4b and F.1a ship in the stage-3 release, after the API uses the completion function and the callback uses the scanner function. The submission path needs only the `revision_id` column grant.
+4. The product-image bind keeps working across all stages: readiness comes from canonical state, and the relation target stays `product_image`.
+
+**Test status.** New PostgreSQL/API tests #38–#52 are design-only and **NOT RUN**. No database was connected, no DDL or Alembic revision was executed, and no API/E2E test was run for this revision. What must be proven by the reviewer's PG16 run: C.6 accepts `product_image` and rejects every other shape; E.10 rejects cross-tenant targets for all three target types; both completion purposes create the expected rows atomically; replay is idempotent; stage-3 grants reject direct attachment writes but allow the submit binding; the product detail read works with no attachment row after cutover.
+
+**Residual boundaries.** (a) The scanner worker/provider is still not implemented (§10.9); (b) storage objects published before a failed DB transaction are reconciled by the conservative storage scan described in Phase E, not by the database; (c) DB-level applicant identity is an account UUID, not proof of a person; (d) the product detail reader SQL change is an implementation step (`0034`/Phase D), not included in this design PR.
+
+**Status:** design addressed; PR #8 remains Open / Draft / BLOCKED. All tests NOT RUN.

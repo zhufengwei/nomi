@@ -1,9 +1,12 @@
 -- Enterprise Upload Lifecycle V1 — DDL DRAFT
 --
 -- STATUS: DESIGN ONLY. NOT EXECUTED. NOT ALEMBIC-MANAGED. DO NOT RUN.
--- Revision 4 (2026-12-11). Baseline: PR #8 branch at PR #6 HEAD 569ea27;
--- PR #6 base / PR #2 HEAD 2e40d626; migration chain ends at 0024_file_visibility_shared.
--- Previous revision-4 head before this rebase: 23d32a1 (backup ref
+-- Revision 5 (REV7, 2026-12-11). Baseline: PR #8 branch at PR #6 HEAD 93bf5e6
+-- (ACL hardening); PR #6 base / PR #2 HEAD a58d424; migration chain ends at
+-- 0024_file_visibility_shared. backend/app, backend/alembic and backend/tests
+-- are byte-identical between 569ea27 and 93bf5e6, so the line evidence in the
+-- companion design document remains valid.
+-- Previous revision-4 head before the first rebase: 23d32a1 (backup ref
 -- backup/pr8-before-rev4-rebase-23d32a1).
 --
 -- This file is a single, ordered, self-consistent candidate DDL. It replaces
@@ -94,6 +97,29 @@
 --        remains the external approval system's proof, not the DB's.
 --   R6-8 §11.12 defines same-transaction grant+window and close+revoke, with a
 --        fail-closed fallback if role administration cannot share a transaction.
+--
+-- Revision 5 repair (CLAUDE-PR8-REV6-P1-P2-REPAIR-004 / OWN-014, 2026-12-11):
+--   R7-1 C.6 accepts the existing 'product_image' relation type (target
+--        product_id). The shipped workbench bind path already writes that value,
+--        so a three-type CHECK would make every product-image bind fail after
+--        the migration. A relation target guard (E.10) additionally proves the
+--        target enterprise equals file_asset.owner_enterprise_id, closing the
+--        API-only tenant check at the database layer.
+--   R7-2 the session table is generalized to upload_session (formerly the
+--        design working name enterprise_upload_session): owner_kind
+--        enterprise|applicant, purpose product_image|supplier_application_attachment.
+--        nomi_complete_upload_session completes both purposes atomically
+--        (asset, version, canonical state, attachment projection, scan job,
+--        session consumption), so the generic supplier application upload path
+--        no longer needs runtime INSERT on file_asset / file_asset_version /
+--        supplier_application_attachment / supplier_attachment_scan_job.
+--   R7-3 attachment revision binding is one-way and same-application (E.4b);
+--        after stage 3 runtime keeps only column UPDATE(revision_id) on the
+--        attachment projection, while creation and scan columns are written by
+--        the controlled functions.
+--   R7-4 caller matrix covers the supplier revision bind, product detail image
+--        aggregation and platform review reads; each is classified as canonical
+--        or legacy-projection with its cutover stage.
 --
 -- Every test implied by this file is NOT RUN. No database was connected.
 
@@ -447,6 +473,8 @@ END;
 $$;
 
 -- B.6 relation rows must satisfy exactly-one-target before the CHECK is added.
+-- product_image is accepted because the shipped product-media bind path already
+-- writes it (revision 5); every other type is rejected.
 DO $$
 DECLARE
     bad integer;
@@ -465,6 +493,10 @@ BEGIN
                 AND factory_profile_id IS NOT NULL
                 AND product_id IS NULL)
             OR (relation_type = 'product_document'
+                AND enterprise_id IS NULL
+                AND factory_profile_id IS NULL
+                AND product_id IS NOT NULL)
+            OR (relation_type = 'product_image'
                 AND enterprise_id IS NULL
                 AND factory_profile_id IS NULL
                 AND product_id IS NOT NULL)
@@ -628,18 +660,26 @@ $$;
 -- PART C — Schema changes (ordered; each step is its own Alembic revision)
 -- ===========================================================================
 
--- C.1 enterprise upload session (independent of supplier_application).
-CREATE TABLE enterprise_upload_session (
+-- C.1 shared upload session (product images and supplier application evidence).
+-- One table serves both purposes; purpose, owner and target are immutable.
+-- Enterprise uploads carry owner_enterprise_id and the creator's writer
+-- membership. Applicant-owned uploads (new_supplier applications without an
+-- enterprise) carry no enterprise and no membership; the applicant account is
+-- the owner. created_by_account_id is the uploader and must equal the account
+-- that presents the token at completion. The composite product FK proves
+-- product ownership; model/variant FKs prove the hierarchy. For application
+-- attachments the target is the application + step, validated by E.3a.
+CREATE TABLE upload_session (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    enterprise_id UUID NOT NULL REFERENCES enterprise(id) ON DELETE RESTRICT,
-    -- Purpose and target are part of the immutable intent. Phase 1 supports
-    -- product images only; a future purpose requires a forward migration and
-    -- its own ownership rules. The composite FK proves the product belongs to
-    -- the session enterprise; the model/variant FKs prove the hierarchy.
-    purpose VARCHAR(40) NOT NULL,
-    product_id UUID NOT NULL,
+    owner_kind VARCHAR(16) NOT NULL,
+    owner_enterprise_id UUID REFERENCES enterprise(id) ON DELETE RESTRICT,
+    purpose VARCHAR(48) NOT NULL,
+    product_id UUID,
     model_id UUID,
     variant_id UUID,
+    application_id UUID REFERENCES supplier_application(id) ON DELETE RESTRICT,
+    step_code VARCHAR(32),
+    attachment_category VARCHAR(32),
     token_hash CHAR(64) NOT NULL UNIQUE,
     provider_id VARCHAR(120) NOT NULL,
     asset_id UUID REFERENCES file_asset(id) ON DELETE RESTRICT,
@@ -649,32 +689,75 @@ CREATE TABLE enterprise_upload_session (
     detected_mime_type VARCHAR(160) NOT NULL,
     original_name VARCHAR(255) NOT NULL,
     created_by_account_id UUID NOT NULL,
-    created_by_membership_id UUID NOT NULL REFERENCES enterprise_membership(id) ON DELETE RESTRICT,
+    created_by_membership_id UUID REFERENCES enterprise_membership(id) ON DELETE RESTRICT,
     expires_at TIMESTAMPTZ NOT NULL,
     revoked_at TIMESTAMPTZ,
     consumed_at TIMESTAMPTZ,
     consumed_asset_id UUID REFERENCES file_asset(id) ON DELETE RESTRICT,
     consumed_version_id UUID REFERENCES file_asset_version(id) ON DELETE RESTRICT,
+    consumed_attachment_id UUID REFERENCES supplier_application_attachment(id) ON DELETE RESTRICT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT ck_upload_session_token_hash CHECK (token_hash ~ '^[0-9a-f]{64}$'),
     CONSTRAINT ck_upload_session_digest CHECK (object_sha256 ~ '^[0-9a-f]{64}$'),
     CONSTRAINT ck_upload_session_size CHECK (byte_size > 0),
     CONSTRAINT ck_upload_session_mime CHECK (detected_mime_type IN ('application/pdf', 'image/jpeg', 'image/png')),
-    CONSTRAINT ck_upload_session_purpose CHECK (purpose = 'product_image'),
+    CONSTRAINT ck_upload_session_owner CHECK (
+        (owner_kind = 'enterprise'
+         AND owner_enterprise_id IS NOT NULL
+         AND created_by_membership_id IS NOT NULL)
+        OR (owner_kind = 'applicant'
+            AND owner_enterprise_id IS NULL
+            AND created_by_membership_id IS NULL)
+    ),
+    CONSTRAINT ck_upload_session_purpose CHECK (
+        purpose IN ('product_image', 'supplier_application_attachment')
+    ),
+    CONSTRAINT ck_upload_session_target CHECK (
+        (purpose = 'product_image'
+         AND owner_kind = 'enterprise'
+         AND product_id IS NOT NULL
+         AND application_id IS NULL
+         AND step_code IS NULL
+         AND attachment_category IS NULL)
+        OR (purpose = 'supplier_application_attachment'
+            AND product_id IS NULL
+            AND model_id IS NULL
+            AND variant_id IS NULL
+            AND application_id IS NOT NULL
+            AND step_code IS NOT NULL
+            AND attachment_category IS NOT NULL)
+    ),
     CONSTRAINT ck_upload_session_image_mime CHECK (
         purpose <> 'product_image'
         OR detected_mime_type IN ('image/jpeg', 'image/png')
+    ),
+    CONSTRAINT ck_upload_session_attachment_mime CHECK (
+        purpose <> 'supplier_application_attachment'
+        OR detected_mime_type IN ('application/pdf', 'image/jpeg', 'image/png')
+    ),
+    CONSTRAINT ck_upload_session_step_code CHECK (
+        step_code IS NULL
+        OR step_code IN ('enterprise', 'factory', 'products',
+                         'equipment_capacity', 'quality_qualification', 'site_media')
+    ),
+    CONSTRAINT ck_upload_session_attachment_category CHECK (
+        attachment_category IS NULL OR attachment_category = 'evidence'
     ),
     CONSTRAINT ck_upload_session_target_hierarchy CHECK (
         variant_id IS NULL OR model_id IS NOT NULL
     ),
     CONSTRAINT ck_upload_session_expiry CHECK (expires_at > created_at),
     CONSTRAINT ck_upload_session_consumed CHECK (
-        (consumed_at IS NULL AND consumed_asset_id IS NULL AND consumed_version_id IS NULL)
-        OR (consumed_at IS NOT NULL AND consumed_asset_id IS NOT NULL AND consumed_version_id IS NOT NULL)
+        (consumed_at IS NULL AND consumed_asset_id IS NULL
+         AND consumed_version_id IS NULL AND consumed_attachment_id IS NULL)
+        OR (consumed_at IS NOT NULL AND consumed_asset_id IS NOT NULL
+            AND consumed_version_id IS NOT NULL
+            AND ((purpose = 'product_image' AND consumed_attachment_id IS NULL)
+                 OR (purpose = 'supplier_application_attachment'
+                     AND consumed_attachment_id IS NOT NULL)))
     ),
     CONSTRAINT fk_upload_session_product_enterprise
-        FOREIGN KEY (product_id, enterprise_id)
+        FOREIGN KEY (product_id, owner_enterprise_id)
         REFERENCES product(id, enterprise_id)
         ON DELETE RESTRICT,
     CONSTRAINT fk_upload_session_model_product
@@ -688,7 +771,11 @@ CREATE TABLE enterprise_upload_session (
 );
 
 CREATE INDEX ix_upload_session_enterprise
-    ON enterprise_upload_session (enterprise_id, created_at DESC);
+    ON upload_session (owner_enterprise_id, created_at DESC);
+
+CREATE INDEX ix_upload_session_application
+    ON upload_session (application_id, created_at DESC)
+    WHERE application_id IS NOT NULL;
 
 -- C.2 canonical asset owner.
 ALTER TABLE file_asset
@@ -908,7 +995,10 @@ ALTER TABLE platform_audit_event
         REFERENCES maintenance_exception_approval(id) ON DELETE RESTRICT,
     ADD COLUMN ticket_ref VARCHAR(120);
 
--- C.6 relation target and uniqueness.
+-- C.6 relation target and uniqueness. The relation type set is aligned with
+-- the shipped callers: workbench_product_media.py already inserts
+-- relation_type='product_image' with product_id, so it must be a first-class
+-- target type. Any other type is rejected by the absence of a matching branch.
 ALTER TABLE file_asset_relation
     ADD CONSTRAINT ck_file_asset_relation_exactly_one_target CHECK (
         (relation_type = 'enterprise_document'
@@ -920,6 +1010,10 @@ ALTER TABLE file_asset_relation
             AND factory_profile_id IS NOT NULL
             AND product_id IS NULL)
         OR (relation_type = 'product_document'
+            AND enterprise_id IS NULL
+            AND factory_profile_id IS NULL
+            AND product_id IS NOT NULL)
+        OR (relation_type = 'product_image'
             AND enterprise_id IS NULL
             AND factory_profile_id IS NULL
             AND product_id IS NOT NULL)
@@ -1180,24 +1274,35 @@ CREATE TRIGGER trg_file_asset_version_immutable
     EXECUTE FUNCTION nomi_reject_file_asset_version_mutation();
 
 -- E.3a upload-session intent guard. Creation and retargeting are separate
--- concerns: the session row is the authoritative purpose/target binding, so an
--- API bug or a compromised runtime cannot create a session for another
--- enterprise or product, nor retarget an existing session after validation.
--- The composite FKs re-check product/model/variant ownership and hierarchy;
--- this trigger additionally proves the creator's active writer membership.
+-- concerns: the session row is the authoritative owner/purpose/target binding,
+-- so an API bug or a compromised runtime cannot create a session for another
+-- enterprise, product or application, nor retarget an existing session after
+-- validation. The composite FKs re-check product/model/variant ownership and
+-- hierarchy; this trigger additionally proves:
+--   * product_image: active writer membership for the session enterprise;
+--   * supplier_application_attachment: the creator is the applicant account
+--     for an enterprise-less (new_supplier) application, or an active writer
+--     of the application's enterprise for an existing application; and the
+--     application is still editable (draft / supplement_required).
 CREATE OR REPLACE FUNCTION nomi_guard_upload_session()
 RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public
 AS $$
+DECLARE
+    v_application supplier_application%ROWTYPE;
 BEGIN
     IF TG_OP = 'UPDATE' THEN
         IF current_user <> 'nomi_migration' THEN
-            IF NEW.enterprise_id IS DISTINCT FROM OLD.enterprise_id
+            IF NEW.owner_kind IS DISTINCT FROM OLD.owner_kind
+               OR NEW.owner_enterprise_id IS DISTINCT FROM OLD.owner_enterprise_id
                OR NEW.purpose IS DISTINCT FROM OLD.purpose
                OR NEW.product_id IS DISTINCT FROM OLD.product_id
                OR NEW.model_id IS DISTINCT FROM OLD.model_id
                OR NEW.variant_id IS DISTINCT FROM OLD.variant_id
+               OR NEW.application_id IS DISTINCT FROM OLD.application_id
+               OR NEW.step_code IS DISTINCT FROM OLD.step_code
+               OR NEW.attachment_category IS DISTINCT FROM OLD.attachment_category
                OR NEW.token_hash IS DISTINCT FROM OLD.token_hash
                OR NEW.provider_id IS DISTINCT FROM OLD.provider_id
                OR NEW.asset_id IS DISTINCT FROM OLD.asset_id
@@ -1212,6 +1317,7 @@ BEGIN
                OR NEW.consumed_at IS DISTINCT FROM OLD.consumed_at
                OR NEW.consumed_asset_id IS DISTINCT FROM OLD.consumed_asset_id
                OR NEW.consumed_version_id IS DISTINCT FROM OLD.consumed_version_id
+               OR NEW.consumed_attachment_id IS DISTINCT FROM OLD.consumed_attachment_id
             THEN
                 RAISE EXCEPTION 'upload session intent is immutable after creation';
             END IF;
@@ -1227,47 +1333,116 @@ BEGIN
         RETURN NEW;
     END IF;
 
-    IF NEW.purpose <> 'product_image' THEN
+    IF NEW.purpose NOT IN ('product_image', 'supplier_application_attachment') THEN
         RAISE EXCEPTION 'unsupported upload session purpose: %', NEW.purpose;
     END IF;
-    IF NEW.detected_mime_type NOT IN ('image/jpeg', 'image/png') THEN
-        RAISE EXCEPTION 'product_image session requires an image MIME type';
+
+    IF NEW.purpose = 'product_image' THEN
+        IF NEW.owner_kind <> 'enterprise' OR NEW.owner_enterprise_id IS NULL THEN
+            RAISE EXCEPTION 'product_image session requires an enterprise owner';
+        END IF;
+        IF NEW.asset_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1
+            FROM file_asset fa
+            WHERE fa.id = NEW.asset_id
+              AND fa.owner_enterprise_id = NEW.owner_enterprise_id
+              AND fa.ownership_scope = 'enterprise_owned'
+              AND fa.archived_at IS NULL
+        ) THEN
+            RAISE EXCEPTION 'replacement session asset must belong to the session enterprise';
+        END IF;
+        IF NEW.detected_mime_type NOT IN ('image/jpeg', 'image/png') THEN
+            RAISE EXCEPTION 'product_image session requires an image MIME type';
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1
+            FROM enterprise_membership m
+            WHERE m.id = NEW.created_by_membership_id
+              AND m.user_account_id = NEW.created_by_account_id
+              AND m.enterprise_id = NEW.owner_enterprise_id
+              AND m.membership_status = 'active'
+              AND m.membership_role IN ('owner', 'admin', 'editor')
+        ) THEN
+            RAISE EXCEPTION
+                'upload session requires an active writer membership for the session enterprise';
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1
+            FROM enterprise e
+            WHERE e.id = NEW.owner_enterprise_id
+              AND e.record_status = 'active'
+        ) THEN
+            RAISE EXCEPTION 'upload session enterprise must be active';
+        END IF;
+        IF NEW.product_id IS NULL OR NOT EXISTS (
+            SELECT 1
+            FROM product p
+            WHERE p.id = NEW.product_id
+              AND p.enterprise_id = NEW.owner_enterprise_id
+        ) THEN
+            RAISE EXCEPTION
+                'upload session product must belong to the session enterprise';
+        END IF;
+        RETURN NEW;
+    END IF;
+
+    -- supplier_application_attachment
+    IF NEW.asset_id IS NOT NULL THEN
+        RAISE EXCEPTION 'application attachment sessions never replace an existing asset';
+    END IF;
+    IF NEW.detected_mime_type NOT IN ('application/pdf', 'image/jpeg', 'image/png') THEN
+        RAISE EXCEPTION 'application attachment session requires pdf/jpeg/png';
+    END IF;
+    SELECT * INTO v_application
+    FROM supplier_application sa
+    WHERE sa.id = NEW.application_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'upload session application does not exist';
+    END IF;
+    IF v_application.status NOT IN ('draft', 'supplement_required') THEN
+        RAISE EXCEPTION 'attachments may only be added to an editable application';
+    END IF;
+    IF v_application.enterprise_id IS NULL THEN
+        IF NEW.owner_kind <> 'applicant'
+           OR NEW.created_by_account_id <> v_application.applicant_account_id
+        THEN
+            RAISE EXCEPTION
+                'enterprise-less application requires the applicant account as owner';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF NEW.owner_kind <> 'enterprise'
+       OR NEW.owner_enterprise_id <> v_application.enterprise_id
+    THEN
+        RAISE EXCEPTION
+            'application attachment session must use the application enterprise';
     END IF;
     IF NOT EXISTS (
         SELECT 1
         FROM enterprise_membership m
         WHERE m.id = NEW.created_by_membership_id
           AND m.user_account_id = NEW.created_by_account_id
-          AND m.enterprise_id = NEW.enterprise_id
+          AND m.enterprise_id = NEW.owner_enterprise_id
           AND m.membership_status = 'active'
           AND m.membership_role IN ('owner', 'admin', 'editor')
     ) THEN
         RAISE EXCEPTION
-            'upload session requires an active writer membership for the session enterprise';
+            'upload session requires an active writer membership for the application enterprise';
     END IF;
     IF NOT EXISTS (
         SELECT 1
         FROM enterprise e
-        WHERE e.id = NEW.enterprise_id
+        WHERE e.id = NEW.owner_enterprise_id
           AND e.record_status = 'active'
     ) THEN
         RAISE EXCEPTION 'upload session enterprise must be active';
-    END IF;
-    IF NEW.product_id IS NULL OR NOT EXISTS (
-        SELECT 1
-        FROM product p
-        WHERE p.id = NEW.product_id
-          AND p.enterprise_id = NEW.enterprise_id
-    ) THEN
-        RAISE EXCEPTION
-            'upload session product must belong to the session enterprise';
     END IF;
     RETURN NEW;
 END;
 $$;
 
 CREATE TRIGGER trg_guard_upload_session
-    BEFORE INSERT OR UPDATE ON enterprise_upload_session
+    BEFORE INSERT OR UPDATE ON upload_session
     FOR EACH ROW
     EXECUTE FUNCTION nomi_guard_upload_session();
 
@@ -1324,9 +1499,20 @@ CREATE TRIGGER trg_scan_job_version_digest
     BEFORE INSERT OR UPDATE ON supplier_attachment_scan_job
     FOR EACH ROW EXECUTE FUNCTION nomi_require_scan_job_version_digest();
 
--- E.4 controlled upload completion. This is the only path that inserts an
--- enterprise-owned file_asset or a file_asset_version. It runs in the caller's
--- transaction: any failure rolls back every insert and the session consumption.
+-- E.4 controlled upload completion. This is the only path that inserts a
+-- file_asset or a file_asset_version, and (for supplier application evidence)
+-- the only path that inserts a supplier_application_attachment row. It runs in
+-- the caller's transaction: any failure rolls back every insert and the
+-- session consumption. It serves both session purposes:
+--   * product_image: enterprise-owned asset/version + canonical pending state
+--     + scan job with attachment_id NULL; binding happens later (E.6);
+--   * supplier_application_attachment: enterprise-owned or applicant-owned
+--     asset/version + canonical pending state + attachment projection
+--     (attachment_status pending_validation, scan_status pending) + scan job
+--     bound to the attachment and version.
+-- Replay: a consumed session returns the same ids when the caller presents the
+-- exact same account and content fingerprint (matching the legacy intent
+-- replay contract); any other post-consumption call is rejected.
 CREATE OR REPLACE FUNCTION nomi_complete_upload_session(
     p_token_hash text,
     p_account_id uuid,
@@ -1339,20 +1525,24 @@ CREATE OR REPLACE FUNCTION nomi_complete_upload_session(
     asset_id uuid,
     version_id uuid,
     scan_job_id uuid,
+    attachment_id uuid,
     purpose text,
     product_id uuid,
     model_id uuid,
-    variant_id uuid
+    variant_id uuid,
+    application_id uuid
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = pg_catalog, public
 AS $$
 DECLARE
-    v_session enterprise_upload_session%ROWTYPE;
+    v_session upload_session%ROWTYPE;
+    v_application supplier_application%ROWTYPE;
     v_asset_id uuid;
     v_version_id uuid;
     v_job_id uuid;
+    v_attachment_id uuid;
     v_attempt integer := 1;
     v_idempotency_key char(64);
 BEGIN
@@ -1361,14 +1551,29 @@ BEGIN
     END IF;
 
     SELECT * INTO v_session
-    FROM enterprise_upload_session s
+    FROM upload_session s
     WHERE s.token_hash = p_token_hash
     FOR UPDATE;
 
     IF NOT FOUND THEN
         RAISE EXCEPTION 'upload session not found';
     END IF;
+
     IF v_session.consumed_at IS NOT NULL THEN
+        IF p_account_id = v_session.created_by_account_id
+           AND p_object_sha256 = v_session.object_sha256
+           AND p_storage_key = v_session.storage_key
+           AND p_byte_size = v_session.byte_size
+           AND p_detected_mime_type = v_session.detected_mime_type
+           AND p_original_name = v_session.original_name
+        THEN
+            RETURN QUERY SELECT
+                v_session.consumed_asset_id, v_session.consumed_version_id,
+                NULL::uuid, v_session.consumed_attachment_id,
+                v_session.purpose::text, v_session.product_id,
+                v_session.model_id, v_session.variant_id, v_session.application_id;
+            RETURN;
+        END IF;
         RAISE EXCEPTION 'upload session already consumed';
     END IF;
     IF v_session.revoked_at IS NOT NULL THEN
@@ -1387,83 +1592,122 @@ BEGIN
         RAISE EXCEPTION 'upload does not match the session intent';
     END IF;
 
-    IF NOT EXISTS (
-        SELECT 1
-        FROM enterprise_membership m
-        WHERE m.user_account_id = p_account_id
-          AND m.enterprise_id = v_session.enterprise_id
-          AND m.membership_status = 'active'
-          AND m.membership_role IN ('owner', 'admin', 'editor')
-    ) THEN
-        RAISE EXCEPTION 'active writer membership required for the session enterprise';
+    -- The uploader is the account that created the intent. For enterprise
+    -- sessions that account must still be an active writer of the owner
+    -- enterprise; applicant sessions have no membership.
+    IF p_account_id <> v_session.created_by_account_id THEN
+        RAISE EXCEPTION 'upload session belongs to another account';
+    END IF;
+    IF v_session.owner_kind = 'enterprise' THEN
+        IF NOT EXISTS (
+            SELECT 1
+            FROM enterprise_membership m
+            WHERE m.user_account_id = p_account_id
+              AND m.enterprise_id = v_session.owner_enterprise_id
+              AND m.membership_status = 'active'
+              AND m.membership_role IN ('owner', 'admin', 'editor')
+        ) THEN
+            RAISE EXCEPTION 'active writer membership required for the session enterprise';
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1
+            FROM enterprise e
+            WHERE e.id = v_session.owner_enterprise_id
+              AND e.record_status = 'active'
+        ) THEN
+            RAISE EXCEPTION 'session enterprise is no longer active';
+        END IF;
     END IF;
 
-    IF NOT EXISTS (
-        SELECT 1
-        FROM enterprise e
-        WHERE e.id = v_session.enterprise_id
-          AND e.record_status = 'active'
-    ) THEN
-        RAISE EXCEPTION 'session enterprise is no longer active';
-    END IF;
+    IF v_session.purpose = 'product_image' THEN
+        -- Re-validate the immutable target at consumption time. The session FKs
+        -- already prove ownership and hierarchy at creation; this re-read closes a
+        -- later product/model/variant change and gives a stable error instead of a
+        -- foreign-key failure in the caller transaction.
+        IF p_detected_mime_type NOT IN ('image/jpeg', 'image/png') THEN
+            RAISE EXCEPTION 'product_image completion requires an image MIME type';
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1
+            FROM product p
+            WHERE p.id = v_session.product_id
+              AND p.enterprise_id = v_session.owner_enterprise_id
+        ) THEN
+            RAISE EXCEPTION
+                'session product no longer belongs to the session enterprise';
+        END IF;
+        IF v_session.model_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1
+            FROM product_model pm
+            WHERE pm.id = v_session.model_id
+              AND pm.product_id = v_session.product_id
+        ) THEN
+            RAISE EXCEPTION
+                'session model no longer belongs to the session product';
+        END IF;
+        IF v_session.variant_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1
+            FROM product_variant pv
+            WHERE pv.id = v_session.variant_id
+              AND pv.model_id = v_session.model_id
+        ) THEN
+            RAISE EXCEPTION
+                'session variant no longer belongs to the session model';
+        END IF;
 
-    -- Re-validate the immutable target at consumption time. The session FKs
-    -- already prove ownership and hierarchy at creation; this re-read closes a
-    -- later product/model/variant change and gives a stable error instead of a
-    -- foreign-key failure in the caller transaction.
-    IF v_session.purpose <> 'product_image' THEN
-        RAISE EXCEPTION 'unsupported upload session purpose: %', v_session.purpose;
-    END IF;
-    IF p_detected_mime_type NOT IN ('image/jpeg', 'image/png') THEN
-        RAISE EXCEPTION 'product_image completion requires an image MIME type';
-    END IF;
-    IF NOT EXISTS (
-        SELECT 1
-        FROM product p
-        WHERE p.id = v_session.product_id
-          AND p.enterprise_id = v_session.enterprise_id
-    ) THEN
-        RAISE EXCEPTION
-            'session product no longer belongs to the session enterprise';
-    END IF;
-    IF v_session.model_id IS NOT NULL AND NOT EXISTS (
-        SELECT 1
-        FROM product_model pm
-        WHERE pm.id = v_session.model_id
-          AND pm.product_id = v_session.product_id
-    ) THEN
-        RAISE EXCEPTION
-            'session model no longer belongs to the session product';
-    END IF;
-    IF v_session.variant_id IS NOT NULL AND NOT EXISTS (
-        SELECT 1
-        FROM product_variant pv
-        WHERE pv.id = v_session.variant_id
-          AND pv.model_id = v_session.model_id
-    ) THEN
-        RAISE EXCEPTION
-            'session variant no longer belongs to the session model';
-    END IF;
-
-    IF v_session.asset_id IS NOT NULL THEN
-        SELECT fa.id INTO v_asset_id
-        FROM file_asset fa
-        WHERE fa.id = v_session.asset_id
-          AND fa.owner_enterprise_id = v_session.enterprise_id
-          AND fa.ownership_scope = 'enterprise_owned'
-          AND fa.archived_at IS NULL
-        FOR UPDATE;
-        IF v_asset_id IS NULL THEN
-            RAISE EXCEPTION 'session asset is not owned by the session enterprise';
+        IF v_session.asset_id IS NOT NULL THEN
+            SELECT fa.id INTO v_asset_id
+            FROM file_asset fa
+            WHERE fa.id = v_session.asset_id
+              AND fa.owner_enterprise_id = v_session.owner_enterprise_id
+              AND fa.ownership_scope = 'enterprise_owned'
+              AND fa.archived_at IS NULL
+            FOR UPDATE;
+            IF v_asset_id IS NULL THEN
+                RAISE EXCEPTION 'session asset is not owned by the session enterprise';
+            END IF;
         END IF;
     ELSE
+        -- supplier_application_attachment: re-read the application and prove it
+        -- is still editable and bound to the same owner.
+        IF p_detected_mime_type NOT IN ('application/pdf', 'image/jpeg', 'image/png') THEN
+            RAISE EXCEPTION 'application attachment requires pdf/jpeg/png';
+        END IF;
+        SELECT * INTO v_application
+        FROM supplier_application sa
+        WHERE sa.id = v_session.application_id
+        FOR SHARE;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'upload session application no longer exists';
+        END IF;
+        IF v_application.status NOT IN ('draft', 'supplement_required') THEN
+            RAISE EXCEPTION 'application is no longer editable';
+        END IF;
+        IF v_application.enterprise_id IS NULL THEN
+            IF v_session.owner_kind <> 'applicant'
+               OR v_session.created_by_account_id <> v_application.applicant_account_id
+            THEN
+                RAISE EXCEPTION 'application owner no longer matches the session';
+            END IF;
+        ELSE
+            IF v_session.owner_kind <> 'enterprise'
+               OR v_session.owner_enterprise_id <> v_application.enterprise_id
+            THEN
+                RAISE EXCEPTION 'application enterprise no longer matches the session';
+            END IF;
+        END IF;
+    END IF;
+
+    IF v_asset_id IS NULL THEN
         INSERT INTO file_asset
             (owner_enterprise_id, ownership_scope, visibility, original_name,
              mime_type, byte_size, sha256, storage_key, uploaded_by_account_id)
         VALUES
-            (v_session.enterprise_id, 'enterprise_owned', 'private', p_original_name,
-             p_detected_mime_type, p_byte_size, p_object_sha256, p_storage_key,
-             p_account_id)
+            (v_session.owner_enterprise_id,
+             CASE WHEN v_session.owner_kind = 'enterprise'
+                  THEN 'enterprise_owned' ELSE 'applicant_owned' END,
+             'private', p_original_name, p_detected_mime_type, p_byte_size,
+             p_object_sha256, p_storage_key, p_account_id)
         RETURNING id INTO v_asset_id;
     END IF;
 
@@ -1482,10 +1726,28 @@ BEGIN
         (file_asset_version_id, scan_status, availability_status, policy_code)
     VALUES (v_version_id, 'pending', 'unavailable', 'default_v1');
 
+    -- The legacy attachment projection is created here, in the same
+    -- transaction. revision_id stays NULL until the submit path binds the
+    -- immutable revision; E.4b makes that binding one-way.
+    IF v_session.purpose = 'supplier_application_attachment' THEN
+        INSERT INTO supplier_application_attachment
+            (id, application_id, revision_id, step_code, storage_key, file_name,
+             mime_type, file_size_bytes, uploaded_by_account_id,
+             file_asset_id, file_asset_version_id, attachment_category,
+             attachment_status, declared_mime_type, detected_mime_type,
+             sha256, scan_status)
+        VALUES
+            (gen_random_uuid(), v_session.application_id, NULL, v_session.step_code,
+             p_storage_key, p_original_name, p_detected_mime_type, p_byte_size,
+             p_account_id, v_asset_id, v_version_id, v_session.attachment_category,
+             'pending_validation', v_session.detected_mime_type,
+             p_detected_mime_type, p_object_sha256, 'pending')
+        RETURNING id INTO v_attachment_id;
+    END IF;
+
     -- Identity is version-scoped: provider:version:policy:attempt. attachment_id
-    -- is NOT part of the key and is NULL for session jobs. The legacy application
-    -- helper keeps its historical key for existing rows only; new enqueues from
-    -- both the session path and the legacy adapter must converge on this key.
+    -- is not part of the key; it is populated only for application sessions so
+    -- the scan verdict can update the legacy projection in the same transaction.
     v_idempotency_key := encode(
         sha256(convert_to(
             v_session.provider_id || ':' || v_version_id::text || ':default_v1:' ||
@@ -1496,29 +1758,82 @@ BEGIN
         (id, attachment_id, file_asset_version_id, object_sha256, provider_id,
          status, attempt_number, idempotency_key)
     VALUES
-        (gen_random_uuid(), NULL, v_version_id, p_object_sha256,
+        (gen_random_uuid(), v_attachment_id, v_version_id, p_object_sha256,
          v_session.provider_id, 'queued', v_attempt, v_idempotency_key)
     RETURNING id INTO v_job_id;
 
-    UPDATE enterprise_upload_session
+    UPDATE upload_session
     SET consumed_at = now(),
         consumed_asset_id = v_asset_id,
-        consumed_version_id = v_version_id
+        consumed_version_id = v_version_id,
+        consumed_attachment_id = v_attachment_id
     WHERE id = v_session.id;
 
     RETURN QUERY SELECT
-        v_asset_id, v_version_id, v_job_id,
+        v_asset_id, v_version_id, v_job_id, v_attachment_id,
         v_session.purpose::text, v_session.product_id,
-        v_session.model_id, v_session.variant_id;
+        v_session.model_id, v_session.variant_id, v_session.application_id;
 END;
 $$;
 
 ALTER FUNCTION nomi_complete_upload_session(text, uuid, text, text, bigint, text, text)
     OWNER TO nomi_migration;
+-- The revision-4 draft returned seven columns; revision 5 adds attachment_id
+-- and application_id. No draft has been executed. If a disposable dev database
+-- ever applied the earlier shape, DROP the function before applying this one,
+-- because CREATE OR REPLACE cannot change the OUT column list.
 REVOKE ALL ON FUNCTION nomi_complete_upload_session(text, uuid, text, text, bigint, text, text)
     FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION nomi_complete_upload_session(text, uuid, text, text, bigint, text, text)
     TO nomi_runtime;
+
+-- E.4b attachment revision binding is one-way and same-application. 0019
+-- already enforces same-application through the composite FK
+-- (revision_id, application_id) -> supplier_application_revision(id, application_id).
+-- This trigger adds the missing lifecycle invariant: revision_id moves from
+-- NULL to one immutable revision and can never be cleared or rebound. The
+-- insert check also means the controlled completion path must create the
+-- projection unbound; only the submit transaction may bind it. After stage 3
+-- runtime keeps only column UPDATE(revision_id) on this table, so the trigger
+-- is the invariant, not the authorization check.
+CREATE OR REPLACE FUNCTION nomi_guard_attachment_revision_binding()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.revision_id IS NOT NULL THEN
+            RAISE EXCEPTION
+                'attachment revision must be bound by the submit path, not at insert';
+        END IF;
+        RETURN NEW;
+    END IF;
+
+    IF NEW.revision_id IS DISTINCT FROM OLD.revision_id THEN
+        IF current_user = 'nomi_migration' THEN
+            RETURN NEW;
+        END IF;
+        IF OLD.revision_id IS NOT NULL OR NEW.revision_id IS NULL THEN
+            RAISE EXCEPTION 'attachment revision binding is one-way';
+        END IF;
+        IF NOT EXISTS (
+            SELECT 1
+            FROM supplier_application_revision r
+            WHERE r.id = NEW.revision_id
+              AND r.application_id = NEW.application_id
+        ) THEN
+            RAISE EXCEPTION 'attachment revision must belong to the same application';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_guard_attachment_revision_binding
+    BEFORE INSERT OR UPDATE ON supplier_application_attachment
+    FOR EACH ROW
+    EXECUTE FUNCTION nomi_guard_attachment_revision_binding();
 
 -- E.5 canonical scan verdict writer. Exactly one writer updates
 -- file_asset_version_scan_state and the legacy attachment projection: this
@@ -2787,15 +3102,92 @@ REVOKE ALL ON FUNCTION nomi_repair_scan_state(uuid, text, text, text, text, uuid
 GRANT EXECUTE ON FUNCTION nomi_repair_scan_state(uuid, text, text, text, text, uuid, text, text)
     TO nomi_maintenance;
 
+-- E.10 relation target guard. file_asset_relation is a shared-access path; an
+-- insert must not silently hand an asset to a tenant that is not its owner.
+-- The target enterprise is derived from the target row and compared with
+-- file_asset.owner_enterprise_id:
+--   * enterprise_document -> the relation enterprise;
+--   * factory_document   -> the enterprise with an active
+--                           enterprise_factory_relation to that factory;
+--   * product_document / product_image -> the product enterprise.
+-- App-level checks (workbench_files.py, workbench_product_media.py) already
+-- enforce the same relation; this trigger makes it a database invariant.
+CREATE OR REPLACE FUNCTION nomi_validate_file_asset_relation_target()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+    v_owner uuid;
+    v_target uuid;
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RETURN OLD;
+    END IF;
+
+    SELECT fa.owner_enterprise_id INTO v_owner
+    FROM file_asset fa
+    WHERE fa.id = NEW.file_asset_id;
+    IF NOT FOUND OR v_owner IS NULL THEN
+        RAISE EXCEPTION
+            'file_asset_relation requires a file_asset with a canonical owner';
+    END IF;
+
+    IF NEW.relation_type = 'enterprise_document' THEN
+        v_target := NEW.enterprise_id;
+    ELSIF NEW.relation_type = 'factory_document' THEN
+        SELECT efr.enterprise_id INTO v_target
+        FROM enterprise_factory_relation efr
+        WHERE efr.enterprise_id = v_owner
+          AND efr.factory_profile_id = NEW.factory_profile_id
+          AND efr.relation_status = 'active'
+        LIMIT 1;
+    ELSIF NEW.relation_type IN ('product_document', 'product_image') THEN
+        SELECT p.enterprise_id INTO v_target
+        FROM product p
+        WHERE p.id = NEW.product_id;
+    ELSE
+        RAISE EXCEPTION 'unsupported relation_type: %', NEW.relation_type;
+    END IF;
+
+    IF v_target IS DISTINCT FROM v_owner THEN
+        RAISE EXCEPTION
+            'file_asset_relation target does not belong to the asset owner enterprise';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_validate_file_asset_relation_target
+    BEFORE INSERT OR UPDATE ON file_asset_relation
+    FOR EACH ROW
+    EXECUTE FUNCTION nomi_validate_file_asset_relation_target();
+
 -- ===========================================================================
 -- PART F — Privileges and rollout ordering
 -- ===========================================================================
--- Default privileges grant nomi_runtime ALL on newly created tables, so every
--- new object is revoked explicitly and then granted the minimum set.
+-- Every new object is revoked explicitly and then granted the minimum set. The
+-- bootstrap's default ACL is SELECT-only after PR #6 93bf5e6; F.3b re-asserts
+-- that at the database level instead of relying on the deployment script.
 
-REVOKE ALL ON enterprise_upload_session FROM nomi_runtime;
-GRANT SELECT, INSERT ON enterprise_upload_session TO nomi_runtime;
-GRANT UPDATE (revoked_at) ON enterprise_upload_session TO nomi_runtime;
+REVOKE ALL ON upload_session FROM nomi_runtime;
+GRANT SELECT, INSERT ON upload_session TO nomi_runtime;
+GRANT UPDATE (revoked_at) ON upload_session TO nomi_runtime;
+
+-- F.1a Legacy attachment projection. Attachment creation now happens inside
+-- nomi_complete_upload_session (E.4) and scan columns inside
+-- nomi_apply_scan_verdict (E.5). After the stage-3 cutover runtime may only
+-- bind the immutable revision; INSERT/DELETE and every other UPDATE are
+-- revoked. Until the API and callback cutover, the legacy grants stay in place
+-- (stage 1), which is why this block belongs to the stage-3 migration. The 0019
+-- composite FK and E.4b keep the revision binding same-application, one-way and
+-- impossible to forge by rebinding. Any API path that still needs to change
+-- attachment_status/deleted_at must be moved into a controlled function before
+-- this block ships.
+REVOKE INSERT, DELETE ON supplier_application_attachment FROM nomi_runtime;
+REVOKE UPDATE ON supplier_application_attachment FROM nomi_runtime;
+GRANT SELECT ON supplier_application_attachment TO nomi_runtime;
+GRANT UPDATE (revision_id) ON supplier_application_attachment TO nomi_runtime;
 
 REVOKE INSERT, UPDATE, DELETE ON file_asset FROM nomi_runtime;
 GRANT UPDATE (visibility) ON file_asset TO nomi_runtime;
@@ -2837,12 +3229,13 @@ GRANT SELECT ON file_asset, file_asset_version, file_asset_version_scan_state
     TO nomi_maintenance;
 REVOKE INSERT, UPDATE, DELETE ON supplier_application_attachment
     FROM nomi_maintenance;
+GRANT SELECT ON supplier_application_attachment TO nomi_maintenance;
 
 -- F.3 Scanner has no table privileges of any kind. It may execute exactly
 -- three functions: claim, verdict and dispatch failure. The claim/verdict
 -- functions also require session_user = nomi_scanner, so an accidental grant
 -- to another role still fails closed.
-REVOKE ALL ON enterprise_upload_session, file_asset, file_asset_version,
+REVOKE ALL ON upload_session, file_asset, file_asset_version,
     file_asset_version_scan_state, supplier_attachment_scan_job,
     supplier_application_attachment, platform_audit_event
     FROM nomi_scanner;
@@ -2892,15 +3285,15 @@ GRANT EXECUTE ON FUNCTION nomi_delete_file_asset_version(uuid, uuid, text, text,
 GRANT EXECUTE ON FUNCTION nomi_repair_scan_state(uuid, text, text, text, text, uuid, text, text)
     TO nomi_maintenance;
 
--- F.3b Stop the default-privilege flow-back (REV6 P2-1). The PR #6 bootstrap
--- grants runtime SELECT, INSERT, UPDATE, DELETE on every future table created
--- by nomi_migration, and grant_runtime_role.sql repeats a blanket DML grant.
--- Either would silently restore runtime writes on tables created after this
--- migration and defeat F.1/F.2. This block removes table DML/TRUNCATE from the
--- default and leaves SELECT only; every future table must be granted
--- explicitly per object. The implementation must also replace
--- grant_runtime_role.sql with an object allowlist (out of scope for this
--- design-only PR); F.5 is the post-deploy re-check.
+-- F.3b Stop the default-privilege flow-back (REV6 P2-1). At the 569ea27 base
+-- the bootstrap granted runtime SELECT, INSERT, UPDATE, DELETE on every future
+-- table created by nomi_migration, and grant_runtime_role.sql repeated a blanket
+-- DML grant. PR #6 93bf5e6 (CLAUDE-PR6-RUNTIME-ACL-HARDENING-001) already
+-- changed the init default ACL to SELECT only and replaced the grant script
+-- with an object allowlist. F.3b remains as an idempotent database-side
+-- backstop: it removes table DML/TRUNCATE from the default and leaves SELECT
+-- only, so even an older or misapplied bootstrap cannot restore runtime writes
+-- on tables created after this migration. F.5 is the post-deploy re-check.
 ALTER DEFAULT PRIVILEGES FOR ROLE nomi_migration IN SCHEMA public
     REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLES FROM nomi_runtime;
 ALTER DEFAULT PRIVILEGES FOR ROLE nomi_migration IN SCHEMA public
@@ -3158,8 +3551,9 @@ DECLARE
         'file_asset_version',
         'file_asset_version_scan_state',
         'supplier_attachment_scan_job',
+        'supplier_application_attachment',
         'platform_audit_event',
-        'enterprise_upload_session',
+        'upload_session',
         'scan_job_dispatch_proof',
         'maintenance_authorization',
         'maintenance_exception_approval'
@@ -3177,17 +3571,19 @@ BEGIN
                          'file_asset', 'file_asset_version',
                          'file_asset_version_scan_state',
                          'supplier_attachment_scan_job',
+                         'supplier_application_attachment',
                          'platform_audit_event',
-                         'enterprise_upload_session'))
+                         'upload_session'))
                     OR (role_name = 'nomi_runtime'
                         AND privilege_name = 'INSERT'
                         AND protected_table IN (
-                            'platform_audit_event', 'enterprise_upload_session'))
+                            'platform_audit_event', 'upload_session'))
                     OR (role_name = 'nomi_maintenance'
                         AND privilege_name = 'SELECT'
                         AND protected_table IN (
                             'file_asset', 'file_asset_version',
-                            'file_asset_version_scan_state'));
+                            'file_asset_version_scan_state',
+                            'supplier_application_attachment'));
 
                 IF has_table_privilege(
                        role_name, 'public.' || protected_table, privilege_name
@@ -3210,8 +3606,11 @@ BEGIN
                      AND protected_table = 'file_asset'
                      AND column_name = 'visibility')
                     OR (role_name = 'nomi_runtime'
-                        AND protected_table = 'enterprise_upload_session'
-                        AND column_name = 'revoked_at');
+                        AND protected_table = 'upload_session'
+                        AND column_name = 'revoked_at')
+                    OR (role_name = 'nomi_runtime'
+                        AND protected_table = 'supplier_application_attachment'
+                        AND column_name = 'revision_id');
                 IF has_column_privilege(
                        role_name, 'public.' || protected_table,
                        column_name, 'UPDATE'
@@ -3295,6 +3694,25 @@ BEGIN
     THEN
         RAISE EXCEPTION 'F.5: runtime regained asset/version/scan-state write privileges';
     END IF;
+    IF has_table_privilege('nomi_runtime', 'supplier_application_attachment', 'INSERT')
+       OR has_table_privilege('nomi_runtime', 'supplier_application_attachment', 'UPDATE')
+       OR has_table_privilege('nomi_runtime', 'supplier_application_attachment', 'DELETE')
+       OR has_table_privilege('nomi_runtime', 'supplier_application_attachment', 'TRUNCATE')
+    THEN
+        RAISE EXCEPTION 'F.5: runtime regained direct attachment creation/update privileges';
+    END IF;
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.columns c
+        WHERE c.table_schema = 'public'
+          AND c.table_name = 'supplier_application_attachment'
+          AND c.column_name <> 'revision_id'
+          AND has_column_privilege(
+                  'nomi_runtime', 'supplier_application_attachment',
+                  c.column_name, 'UPDATE')
+    ) THEN
+        RAISE EXCEPTION 'F.5: runtime regained an attachment UPDATE column beyond revision_id';
+    END IF;
     IF has_table_privilege('nomi_maintenance', 'file_asset', 'UPDATE')
        OR has_any_column_privilege('nomi_maintenance', 'file_asset', 'UPDATE')
        OR has_table_privilege('nomi_maintenance', 'file_asset_version', 'DELETE')
@@ -3323,22 +3741,32 @@ $$;
 
 -- Rollout ordering (hard gate; see §11.13). A single migration cannot both add
 -- the guard/revokes and keep the legacy runtime path alive:
---   stage 1 (this file's schema/functions except E.1/E.2/E.5a/E.5b/F):
---     create the session table, canonical state, dispatch proof, authorization
---     table, completion/enqueue/claim/verdict/repair functions and grants;
---     legacy upload and callback paths continue to run.
+--   stage 1 (this file's schema/functions except E.1/E.2/E.4b/E.5a/E.5b/E.10/F):
+--     create the upload session table, canonical state, dispatch proof,
+--     authorization table, completion/enqueue/claim/verdict/repair functions and
+--     grants; legacy upload and callback paths continue to run.
 --   stage 2 (application/services release):
---     API creates sessions and calls nomi_complete_upload_session or
---     nomi_enqueue_scan_job; the trusted scanner service uses its own
---     nomi_scanner credential to claim and apply verdicts; product image binds
---     the returned target.
+--     the supplier attachment upload calls nomi_complete_upload_session with
+--     purpose supplier_application_attachment; product media creates sessions
+--     and binds the returned target; the trusted scanner service uses its own
+--     nomi_scanner credential to claim and apply verdicts. Product/library
+--     readers move to the canonical join (E.7); the submit path keeps binding
+--     revision_id directly, now guarded by E.4b.
 --   stage 3 (forward migration):
---     create trg_guard_file_asset_owner, trg_guard_scan_job_terminal_state and
---     trg_guard_scan_job_insert_delete, then apply the revokes, the default-ACL
+--     create trg_guard_file_asset_owner, trg_guard_scan_job_terminal_state,
+--     trg_guard_scan_job_insert_delete, trg_guard_attachment_revision_binding
+--     and trg_validate_file_asset_relation_target, then apply the attachment
+--     projection revokes (F.1a), the remaining revokes, the default-ACL
 --     tightening (F.3b) and the F.4 assertions, in the same release as the
 --     cutover. F.5 is re-run after migration and after any grant/role script.
--- Enabling E.1/E.5a/E.5b before the code cutover makes the legacy path fail
--- closed with 500/42501; revoking before the cutover makes it fail with 42501.
+-- Enabling E.1/E.4b/E.5a/E.5b/E.10 before the code cutover makes the legacy
+-- path fail closed with 500/42501; revoking before the cutover makes it fail
+-- with 42501. Every existing writer must have a controlled entry point before
+-- stage 3: asset/version INSERT and scan-job INSERT/DELETE exist only in
+-- nomi_complete_upload_session / nomi_enqueue_scan_job; attachment INSERT only
+-- in the completion function; attachment UPDATE only revision_id outside the
+-- verdict function. There is no "old API disabled, new path only handles
+-- product images" gap: both purposes share the same completion function.
 -- nomi_runtime never receives INSERT/UPDATE/DELETE on the job table, INSERT on
 -- file_asset/version, or UPDATE on the canonical state. Its only job write path
 -- is EXECUTE on nomi_enqueue_scan_job; its only verdict path is none — the
@@ -3444,6 +3872,43 @@ WHERE (j.status = 'submitted' AND p.id IS NULL)
              AND pc.consumed_at IS NOT NULL))
 ORDER BY j.created_at;
 
+-- G.5 relation targets that do not belong to the asset owner. Run before E.10
+-- is created (and as a periodic consistency check). Existing rows are not
+-- rewritten by the migration; each mismatch needs a reviewed decision. Product
+-- fields are shown for product_document/product_image; the factory column
+-- carries the active enterprise_factory_relation target.
+SELECT r.id AS relation_id, r.file_asset_id, r.relation_type,
+       r.enterprise_id, r.factory_profile_id, r.product_id,
+       fa.owner_enterprise_id,
+       CASE
+           WHEN r.relation_type = 'enterprise_document' THEN r.enterprise_id
+           WHEN r.relation_type = 'factory_document' THEN (
+               SELECT efr.enterprise_id
+               FROM enterprise_factory_relation efr
+               WHERE efr.factory_profile_id = r.factory_profile_id
+                 AND efr.enterprise_id = fa.owner_enterprise_id
+                 AND efr.relation_status = 'active'
+               LIMIT 1)
+           WHEN r.relation_type IN ('product_document', 'product_image') THEN (
+               SELECT p.enterprise_id FROM product p WHERE p.id = r.product_id)
+       END AS target_enterprise_id
+FROM file_asset_relation r
+JOIN file_asset fa ON fa.id = r.file_asset_id
+WHERE fa.owner_enterprise_id IS NULL
+   OR CASE
+          WHEN r.relation_type = 'enterprise_document' THEN r.enterprise_id
+          WHEN r.relation_type = 'factory_document' THEN (
+              SELECT efr.enterprise_id
+              FROM enterprise_factory_relation efr
+              WHERE efr.factory_profile_id = r.factory_profile_id
+                AND efr.enterprise_id = fa.owner_enterprise_id
+                AND efr.relation_status = 'active'
+              LIMIT 1)
+          WHEN r.relation_type IN ('product_document', 'product_image') THEN (
+              SELECT p.enterprise_id FROM product p WHERE p.id = r.product_id)
+      END IS DISTINCT FROM fa.owner_enterprise_id
+ORDER BY r.file_asset_id, r.relation_type;
+
 -- ===========================================================================
 -- PART H — Forward-only policy and test mapping
 -- ===========================================================================
@@ -3483,3 +3948,20 @@ ORDER BY j.created_at;
 --     audit insert fails;
 --   * owner transfer without a business relation requires a valid two-person
 --     exception approval; relation transfers reject an exception id.
+--   * C.6 accepts product_image with product_id and rejects every other type
+--     shape; E.10 rejects a relation whose target enterprise differs from the
+--     asset owner for enterprise/factory/product targets (test #38-#40);
+--   * upload_session CHECK/E.3a accept exactly the two documented purpose
+--     shapes; applicant-owned application sessions require the applicant
+--     account, enterprise sessions require a live writer membership (#41-#44,
+--     #52);
+--   * E.4 completes both purposes atomically (asset, version, canonical
+--     pending, attachment projection, job, consumption); an application
+--     submitted between create and consume fails closed with no rows (#42-#45,
+--     #50); exact replay returns the same ids (#46-#47);
+--   * E.4b/0019 allow only NULL -> same-application revision and reject clear,
+--     rebind and cross-application binding (#49); stage-3 grants deny runtime
+--     attachment INSERT/DELETE and every UPDATE column except revision_id
+--     (#48);
+--   * after cutover the product detail image exists without any attachment row
+--     (#51).
