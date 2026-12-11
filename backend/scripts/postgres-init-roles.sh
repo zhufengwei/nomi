@@ -53,7 +53,7 @@ fi
 if [ "$RUNTIME_USER" != "nomi_runtime" ] \
    || [ "$MIGRATION_USER" != "nomi_migration" ]; then
     if [ "${NOMI_ROLE_BOOTSTRAP_ONLY:-}" != "1" ]; then
-        echo "custom runtime/migration role names are only supported for isolated bootstrap tests;" >&2
+        echo "custom runtime/migration role names require NOMI_ROLE_BOOTSTRAP_ONLY=1 (isolated bootstrap tests only);" >&2
         echo "grant_runtime_role.sql is fixed to nomi_runtime and nomi_migration." >&2
         exit 1
     fi

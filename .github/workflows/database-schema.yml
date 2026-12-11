@@ -234,7 +234,11 @@ jobs:
               echo "bootstrap accepted an invalid role-name configuration" >&2
               exit 1
             fi
-            printf '%s' "$output" | grep -q "$reason"
+            if ! printf '%s' "$output" | grep -q "$reason"; then
+              echo "bootstrap failed for an unexpected reason (wanted: $reason)" >&2
+              printf '%s\n' "$output" >&2
+              exit 1
+            fi
           }
           # 0) Principal-name collisions and non-default names without the
           # explicit bootstrap-test opt-in must fail before SQL runs, otherwise
