@@ -300,6 +300,8 @@ jobs:
             -c 'REVOKE DELETE ON upload_session FROM nomi_runtime'
 
       - name: Verify enterprise_membership ACL gate requires all four writers
+        env:
+          PGPASSWORD: nomi_schema_test_only
         run: |
           set -euo pipefail
           psql_cli() {
