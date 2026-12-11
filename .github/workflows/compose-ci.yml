@@ -392,6 +392,9 @@ jobs:
           psql_cli -c 'DROP FUNCTION IF EXISTS public.nomi_membership_writers_complete()'
 
       - name: Converge pre-existing hostile roles through db-roles
+        env:
+          POSTGRES_PASSWORD: ci_local_password
+          CORS_ORIGINS: '["http://localhost:3000"]'
         run: |
           set -euo pipefail
           compose() { docker compose --env-file .env.example "$@"; }
