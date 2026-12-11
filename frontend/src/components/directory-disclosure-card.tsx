@@ -19,7 +19,10 @@ import { useEffect, useRef, useState } from "react";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
 import {
   DIRECTORY_FIELDS,
+  DIRECTORY_FIELDS_LABEL,
   DIRECTORY_FIELD_LABELS,
+  DIRECTORY_PREVIEW_TITLE,
+  DIRECTORY_VISIBILITY_LABEL,
   type DirectoryApi,
   type DirectoryContextToken,
   type DirectoryField,
@@ -29,6 +32,8 @@ import {
   type DirectoryVisibility,
   applyDirectorySaveResult,
   canEditDirectoryProfile,
+  confirmedDirectoryDraft,
+  directoryDraftDiffersFromProfile,
   directorySaveApplies,
   initialDirectoryState,
   loadDirectoryState,
@@ -132,6 +137,25 @@ export function DirectoryDisclosureCard({
   const phase = stale ? "loading" : state.phase;
   const validation = validateDirectoryDraft(state.draft);
   const previewRows = previewDirectoryRows(state.draft, { legalName, businessTypes });
+  const confirmedDraft = confirmedDirectoryDraft(state.profile);
+  const hasUnsavedDraft =
+    state.profile !== null && directoryDraftDiffersFromProfile(state.profile, state.draft);
+
+  function readOnlySummary() {
+    if (!confirmedDraft) {
+      return <Typography.Text type="secondary">尚无已保存的披露设置。</Typography.Text>;
+    }
+    return (
+      <Descriptions column={1} size="small">
+        <Descriptions.Item label={DIRECTORY_VISIBILITY_LABEL}>
+          {confirmedDraft.visibility_scope === "platform" ? "平台企业搜索可见" : "仅本企业可见"}
+        </Descriptions.Item>
+        <Descriptions.Item label={DIRECTORY_FIELDS_LABEL}>
+          {fieldTags(confirmedDraft.searchable_fields)}
+        </Descriptions.Item>
+      </Descriptions>
+    );
+  }
 
   async function persist() {
     if (!enterpriseId) return;
@@ -165,12 +189,22 @@ export function DirectoryDisclosureCard({
     );
   } else if (phase === "forbidden") {
     body = (
-      <Alert
-        type="warning"
-        showIcon
-        message="当前账号没有查看或修改企业披露的权限。"
-        description={state.error || undefined}
-      />
+      <Flex vertical gap="middle" style={{ width: "100%" }}>
+        <Alert
+          type="warning"
+          showIcon
+          message="当前账号没有查看或修改企业披露的权限。"
+          description={state.error || undefined}
+        />
+        {hasUnsavedDraft && (
+          <Alert
+            type="info"
+            showIcon
+            message="刚才的修改尚未保存，也未生效；以下为最近一次服务端确认的披露设置。"
+          />
+        )}
+        {readOnlySummary()}
+      </Flex>
     );
   } else if (phase === "error") {
     body = (
@@ -183,20 +217,26 @@ export function DirectoryDisclosureCard({
     body = (
       <Flex vertical gap="middle" style={{ width: "100%" }}>
         <Alert type="info" showIcon message="当前角色为查看者，只能查看披露设置。" />
-        <Descriptions column={1} size="small">
-          <Descriptions.Item label="可见范围">
-            {state.draft.visibility_scope === "platform" ? "平台企业搜索可见" : "仅本企业可见"}
-          </Descriptions.Item>
-          <Descriptions.Item label="可披露字段">{fieldTags(state.draft.searchable_fields)}</Descriptions.Item>
-        </Descriptions>
+        {hasUnsavedDraft && (
+          <Alert
+            type="warning"
+            showIcon
+            message="刚才的修改尚未保存，也未生效；以下为最近一次服务端确认的披露设置。"
+          />
+        )}
+        {readOnlySummary()}
       </Flex>
     );
   } else {
     body = (
       <Flex vertical gap="middle" style={{ width: "100%" }}>
         <div className="invite-field">
-          <Typography.Text strong>可见范围</Typography.Text>
+          <Typography.Text strong id="directory-visibility-label">
+            {DIRECTORY_VISIBILITY_LABEL}
+          </Typography.Text>
           <Radio.Group
+            aria-label={DIRECTORY_VISIBILITY_LABEL}
+            aria-describedby="directory-visibility-help"
             value={state.draft.visibility_scope}
             disabled={state.saving}
             onChange={(event) =>
@@ -209,7 +249,7 @@ export function DirectoryDisclosureCard({
               { value: "platform", label: "平台企业搜索可见" },
             ]}
           />
-          <Typography.Text type="secondary">
+          <Typography.Text type="secondary" id="directory-visibility-help">
             {state.draft.visibility_scope === "platform"
               ? "平台内其他企业可在企业搜索中找到本企业，并且只能看到下方勾选的字段。"
               : "私有状态下，平台搜索不会展示本企业；下方勾选的字段也不会对外披露。"}
@@ -217,8 +257,12 @@ export function DirectoryDisclosureCard({
         </div>
 
         <div className="invite-field">
-          <Typography.Text strong>可披露字段</Typography.Text>
+          <Typography.Text strong id="directory-fields-label">
+            {DIRECTORY_FIELDS_LABEL}
+          </Typography.Text>
           <Checkbox.Group
+            aria-label={DIRECTORY_FIELDS_LABEL}
+            aria-describedby="directory-fields-help"
             value={state.draft.searchable_fields}
             disabled={state.saving}
             onChange={(values) =>
@@ -231,7 +275,7 @@ export function DirectoryDisclosureCard({
               label: DIRECTORY_FIELD_LABELS[field],
             }))}
           />
-          <Typography.Text type="secondary">
+          <Typography.Text type="secondary" id="directory-fields-help">
             平台可见时必须包含企业名称；所在地区、业务类型、产品目录由用户逐项选择，默认不新增勾选。
           </Typography.Text>
         </div>
@@ -257,7 +301,7 @@ export function DirectoryDisclosureCard({
 
         <div className="content-panel" style={{ padding: 16 }}>
           <Flex vertical gap="small" style={{ width: "100%" }}>
-            <Typography.Text strong>平台内其他企业会看到</Typography.Text>
+            <Typography.Text strong>{DIRECTORY_PREVIEW_TITLE}</Typography.Text>
             {state.draft.visibility_scope === "private" ? (
               <Typography.Text type="secondary">
                 当前为私有，平台企业搜索不会展示本企业。
@@ -276,7 +320,7 @@ export function DirectoryDisclosureCard({
               <Typography.Text type="secondary">尚未选择任何可披露字段。</Typography.Text>
             )}
             <Typography.Text className="page-note">
-              不会披露：成员、文件、联系方式、内部备注，以及未勾选的字段。
+              具体内容以平台企业记录为准；不会披露成员、文件、联系方式、内部备注，以及未勾选的字段。
             </Typography.Text>
           </Flex>
         </div>

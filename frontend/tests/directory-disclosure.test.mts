@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { ApiError } from "../src/lib/api.ts";
 import {
+  DIRECTORY_FIELDS_LABEL,
+  DIRECTORY_PREVIEW_TITLE,
+  DIRECTORY_VISIBILITY_LABEL,
   applyDirectoryProfile,
   applyDirectorySaveResult,
   buildDirectoryPayload,
   canEditDirectoryProfile,
+  confirmedDirectoryDraft,
+  directoryDraftDiffersFromProfile,
   directorySaveApplies,
   initialDirectoryState,
   loadDirectoryState,
@@ -359,4 +365,73 @@ test("edits are ignored while a save is in flight", () => {
   assert.deepEqual(setDirectoryVisibility(saving, "platform"), saving);
   assert.deepEqual(setDirectoryFields(saving, ["name", "location"]), saving);
   assert.deepEqual(toggleDirectoryField(saving, "location"), saving);
+});
+
+test("confirmedDirectoryDraft exposes only the server-confirmed profile", () => {
+  assert.equal(confirmedDirectoryDraft(null), null);
+  assert.deepEqual(confirmedDirectoryDraft(baseProfile), {
+    visibility_scope: "private",
+    searchable_fields: ["name"],
+  });
+  const platformProfile: DirectoryProfile = {
+    ...baseProfile,
+    visibility_scope: "platform",
+    searchable_fields: ["name", "location"],
+  };
+  assert.deepEqual(confirmedDirectoryDraft(platformProfile), {
+    visibility_scope: "platform",
+    searchable_fields: ["name", "location"],
+  });
+});
+
+test("a draft can be detected as unsaved against the confirmed profile", () => {
+  assert.equal(directoryDraftDiffersFromProfile(null, applyDirectoryProfile(baseProfile)), true);
+  assert.equal(
+    directoryDraftDiffersFromProfile(baseProfile, applyDirectoryProfile(baseProfile)),
+    false,
+  );
+  assert.equal(
+    directoryDraftDiffersFromProfile(baseProfile, {
+      visibility_scope: "platform",
+      searchable_fields: ["name"],
+    }),
+    true,
+  );
+  assert.equal(
+    directoryDraftDiffersFromProfile(baseProfile, {
+      visibility_scope: "private",
+      searchable_fields: ["name", "products"],
+    }),
+    true,
+  );
+  assert.equal(
+    directoryDraftDiffersFromProfile(baseProfile, {
+      visibility_scope: "private",
+      searchable_fields: ["name", "name"] as DirectoryField[],
+    }),
+    false,
+  );
+});
+
+test("disclosure copy states the authorised field scope, not guaranteed values", () => {
+  assert.equal(DIRECTORY_VISIBILITY_LABEL, "可见范围");
+  assert.equal(DIRECTORY_FIELDS_LABEL, "可披露字段");
+  assert.equal(DIRECTORY_PREVIEW_TITLE, "将披露以下字段");
+});
+
+test("card marks unsaved drafts and labels both field groups accessibly", () => {
+  const source = readFileSync(
+    new URL("../src/components/directory-disclosure-card.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(source, /confirmedDirectoryDraft\(state\.profile\)/);
+  assert.match(source, /刚才的修改尚未保存，也未生效/);
+  assert.match(source, /aria-label=\{DIRECTORY_VISIBILITY_LABEL\}/);
+  assert.match(source, /aria-describedby="directory-visibility-help"/);
+  assert.match(source, /aria-label=\{DIRECTORY_FIELDS_LABEL\}/);
+  assert.match(source, /aria-describedby="directory-fields-help"/);
+  assert.match(source, /DIRECTORY_PREVIEW_TITLE/);
+  assert.match(source, /具体内容以平台企业记录为准/);
+  assert.doesNotMatch(source, /平台内其他企业会看到/);
+  assert.doesNotMatch(source, /state\.draft\.visibility_scope === "platform" \? "平台企业搜索可见"/);
 });

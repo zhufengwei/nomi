@@ -63,6 +63,10 @@ export const DEFAULT_DIRECTORY_DRAFT: DirectoryDraft = {
   searchable_fields: ["name"],
 };
 
+export const DIRECTORY_VISIBILITY_LABEL = "可见范围";
+export const DIRECTORY_FIELDS_LABEL = "可披露字段";
+export const DIRECTORY_PREVIEW_TITLE = "将披露以下字段";
+
 export function canEditDirectoryProfile(role: string | null | undefined): boolean {
   return Boolean(role && WRITER_ROLES.has(role));
 }
@@ -95,6 +99,23 @@ export function applyDirectoryProfile(profile: DirectoryProfile): DirectoryDraft
     visibility_scope: profile.visibility_scope === "platform" ? "platform" : "private",
     searchable_fields: normalizeDirectoryFields(profile.searchable_fields),
   };
+}
+
+export function confirmedDirectoryDraft(profile: DirectoryProfile | null): DirectoryDraft | null {
+  return profile ? applyDirectoryProfile(profile) : null;
+}
+
+export function directoryDraftDiffersFromProfile(
+  profile: DirectoryProfile | null,
+  draft: DirectoryDraft,
+): boolean {
+  if (!profile) return true;
+  const confirmed = applyDirectoryProfile(profile);
+  return (
+    confirmed.visibility_scope !== draft.visibility_scope ||
+    confirmed.searchable_fields.join(",") !==
+      normalizeDirectoryFields(draft.searchable_fields).join(",")
+  );
 }
 
 export function validateDirectoryDraft(draft: DirectoryDraft): string | null {
