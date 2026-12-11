@@ -2,12 +2,13 @@
 
 > **Status: DESIGN-LEVEL ACCEPTANCE SPECIFICATION — NOT IMPLEMENTED, NOT TESTED, NOT MIGRATED.**
 >
-> **Revision 5** — re-anchored to PR #8 head `381d3da` (OWN-045 schema CREATE gates) on PR #6
-> `71a1342` (OWN-044). Supersedes revision 4 (`c24b927`, pinned to `dfcb8e2`) and revision 3
-> (`1ceae75`). This revision folds in revision 4's schema-CREATE AC (as AC-12, extended to tests 92–97),
-> Rule 5, the narrowed AC-06 status and the CI-evidence correction, and adds AC-13
-> (migration/backfill recovery and idempotent rerun) plus explicit legacy-attachment / owner /
-> cross-tenant test numbers.
+> **Revision 6** — same baselines as revision 5: PR #8 head `381d3da` (OWN-045 schema CREATE gates)
+> on PR #6 `71a1342` (OWN-044). Supersedes revision 5 (`f5ae09e`), revision 4 (`c24b927`, pinned to
+> `dfcb8e2`) and revision 3 (`1ceae75`). Revision 6 fixes the contradictory F.4b/F.5b drift numbers
+> (code anchors L4115→L4137 = **+22**, L4449→L4487 = **+38**), and adds the missing negative/positive
+> matrices: legacy `pending`/`error` mapping and download denial (tests **115–116**), the shared-read
+> positive control plus per-condition revocation (tests **117–120**), and the authorized/unauthorized
+> `nomi_maintenance` owner-change controls (tests **121–122**).
 >
 > This document does **not** restate or replace the design. It converts the security requirements
 > already described in `ENTERPRISE_UPLOAD_LIFECYCLE_V1.md` (Revision 5 + OWN-029 addendum) and
@@ -72,8 +73,8 @@
 | 1 | Upload-token storage & trust boundary | §4.3, §11.18, §11.25 (L1351) | AC-01 | DESIGN ADDRESSED; tests NOT RUN |
 | 2 | Member permission & concurrent de-authorization at completion | §4.1, §11.26 (L1392), §11.27 (L1437) | AC-02 | DESIGN ADDRESSED; tests 61–70 NOT RUN |
 | 3 | Consumed-session replay, revocation, idempotency | §4.3, §4.8, §11.25, §11.26.3 | AC-03 | DESIGN ADDRESSED; tests NOT RUN |
-| 4 | File-asset enterprise ownership & cross-tenant isolation | §9.1, §10.3; DDL L701 | AC-04 | DESIGN ADDRESSED; tests 109–114 NOT RUN |
-| 5 | Scan state, download authorization, legacy attachment compatibility | §9.2, §9.5, §10.5–10.8; DDL L835 | AC-05 | DESIGN ADDRESSED; tests 105–108 NOT RUN |
+| 4 | File-asset enterprise ownership & cross-tenant isolation | §9.1, §10.3; DDL L701 | AC-04 | DESIGN ADDRESSED; tests 109–114, 117–122 NOT RUN |
+| 5 | Scan state, download authorization, legacy attachment compatibility | §9.2, §9.5, §10.5–10.8; DDL L835 | AC-05 | DESIGN ADDRESSED; tests 105–108, 115–116 NOT RUN |
 | 6 | Least privilege: runtime / scanner / maintenance | §11.12, §11.16–11.23; DDL L3683 | AC-06 | **PARTIAL** — role attributes / membership / table ACL `IMPLEMENTED (branch 71a1342)` + green CI; **schema CREATE is OPEN** until AC-12 runs |
 | 7 | PG16 negative & concurrency tests, post-deploy re-check | §6, §10.13, §11.19, §11.23, §11.27 | AC-07 | TEST DEFINED — NOT RUN |
 | — | **Schema CREATE effective privilege** | **OWN-045**; DDL L3847/L3854/L3859, L4382/L4389/L4394 | **AC-12** | DESIGN ADDRESSED; PR #6 side `CODE SUBMITTED — NOT ACCEPTED`; tests 92–97 NOT RUN |
@@ -96,6 +97,10 @@ corrected to "0 `pull_request` checks, 3 `push` runs".
 Revision-5 change: the base follows PR #8 `381d3da` / PR #6 `71a1342`, every DDL and PR #6 anchor is
 re-grepped there, AC-12 is extended to tests 92–97, and AC-13 plus numbered legacy/owner/cross-tenant
 tests close the remaining acceptance gaps. No design semantics changed.
+Revision-6 change: fixes the §3 drift-number contradiction and completes the matrices that revision 5
+left descriptive — legacy `pending`/`error` mapping and denial (115–116), shared positive control with
+three-condition revocation (117–120), and authorized/unauthorized maintenance owner change (121–122).
+No design semantics changed; no test was run.
 
 ---
 
@@ -209,12 +214,27 @@ would have no owner and shared reads could not resolve the owner side.
   direct `UPDATE file_asset SET owner_enterprise_id`, or runtime write must fail (42501 / trigger).
 - **AC-04.7** Cross-tenant binding of a `product` / `model` / `variant` / relation target to a foreign
   asset is rejected with **no rows written**, even when the caller supplies the target ids.
+- **AC-04.8 — shared positive control and the three-condition matrix.** A foreign enterprise **may**
+  read only when all three hold: `visibility='shared'`; both sides' factory relation is active; an
+  active enterprise cooperation exists. A positive-control test must prove that exact combination is
+  allowed, and each condition must be withdrawn individually to prove denial. The cooperating
+  enterprise's admin is never exempt while the asset is `restricted`. (§4.11, §10.8)
+- **AC-04.9 — controlled owner-change authorization.** The `nomi_maintenance` owner-change path must
+  succeed **only** with a valid maintenance authorization row and the approver identity required by
+  §11.16/§11.22; an unauthorized request, a missing/expired authorization, or an approver mismatch must
+  fail, leave `owner_enterprise_id` unchanged, and write **no** success audit event.
 
 **Required tests (NOT RUN).** #109 owner change via runtime → denied; #110 owner change via `SET ROLE` /
 GUC → denied; #111 `restricted` asset read as cooperating enterprise owner/admin → denied; #112
 cross-tenant product/model/variant/relation bind → rejected, zero rows; #113 member revocation does not
 change owner (asset still owned, still readable by its enterprise); #114 backfill 0 or >1 owner
-candidate → blocker, no silent pick.
+candidate → blocker, no silent pick; **#117** shared + both factory relations active + active
+cooperation → foreign-enterprise read allowed (positive control); **#118** asset set to `restricted`
+(cooperation still active) → denied, including the cooperating enterprise admin; **#119** one side's
+factory relation deactivated → denied; **#120** cooperation inactive/absent → denied; **#121**
+authorized `nomi_maintenance` owner change with a valid authorization row and approver → owner updated,
+audit event written; **#122** maintenance request with no/expired authorization or approver mismatch →
+denied, owner unchanged, no success audit event.
 
 **Status:** `DESIGN ADDRESSED — TEST DEFINED / NOT RUN`.
 
@@ -238,14 +258,20 @@ a clean file must not become public.
   (asset + version + attachment projection, no upload_session) remains readable and downloadable through
   the canonical reader after the scan-state backfill; its `scan_status` projection and canonical
   `file_asset_version_scan_state` agree, and a legacy row with no scan-state candidate is backfilled
-  deterministically (never promoted to clean by default).
+  deterministically (never promoted to clean by default). Legacy **pending** and **error** rows map to
+  canonical `pending` / `error` respectively — never to clean/available — the projection and canonical
+  state agree after migration, and both states are denied for read/download by the canonical reader
+  (AC-05.3's generic rule does not replace this legacy mapping test).
 
 **Required tests (NOT RUN).** #105 legacy attachment upload/read/download through the canonical reader
 before and after migration → identical bytes/metadata; #106 legacy clean projection after backfill →
 `file_asset_version_scan_state` clean and readable, no false available; #107 legacy row with missing
 scan-state candidate → deterministic backfill rule (no default clean); #108 legacy product-media
-control case (existing #84 cross-check) → replay still returns the same ids; blocked/legacy regression
-matrix in §10.13 must pass.
+control case (existing #84 cross-check) → replay still returns the same ids; **#115** legacy
+`pending` and `error` projections after backfill → canonical state exactly matching the source status
+(pending→pending, error→error), legacy projection identical, never clean/available, deterministic on
+rerun; **#116** legacy pending/error read/download → denied with a stable error and zero bytes, while
+the #105–#106 clean control still passes; blocked/legacy regression matrix in §10.13 must pass.
 
 **Status:** `DESIGN ADDRESSED — TEST DEFINED / NOT RUN`.
 
@@ -535,8 +561,9 @@ has never been executed.
 | AC-13 | L308 B.1, L560 B.8 prechecks; L1067 D.1, L1111 D.2, L1131 D.3 backfill |
 
 Design-document anchors: §11.24 L1311, §11.25 L1351, §11.26 L1392, §11.27 L1437 — unchanged at
-`381d3da`. All DDL anchors were re-grepped at `381d3da`; the OWN-045 schema gate shifted F.4b by +27
-lines and F.5b by +52, and anchors above L3683 did not move.
+`381d3da`. All DDL anchors were re-grepped at `381d3da`. The OWN-045 schema gate shifts the
+**code anchors** F.4b L4115 → **L4137** (+22) and F.5b L4449 → **L4487** (+38); the corresponding
+comment lines move L4110 → L4132 and L4435 → L4473. No other DDL anchor at or before L3683 moved.
 
 ---
 
@@ -572,8 +599,8 @@ lines and F.5b by +52, and anchors above L3683 did not move.
 | AC-01 | 53–60 | §11.25 | PG16 + API run id |
 | AC-02 | role matrix, 61–70, 79 | §4.1, §11.26, §11.27 | two-session PG16 + API run id |
 | AC-03 | 56, 58, 65–68 | §11.25, §11.26 | API + concurrency run id |
-| AC-04 | owner / cross-tenant / backfill: **109–114** | §9.1, §10.3, §9.6 | PG16 + migration run id |
-| AC-05 | scan / download / legacy regression: **105–108** | §6, §10.13 | PG16 + API run id |
+| AC-04 | owner / cross-tenant / backfill / shared control: **109–114, 117–122** | §9.1, §10.3, §9.6, §4.11, §11.16 | PG16 + migration run id |
+| AC-05 | scan / download / legacy regression (clean and pending/error): **105–108, 115–116** | §6, §10.13 | PG16 + API run id |
 | AC-06 | ACL matrix (+ AC-06.7 schema CREATE observation) | §11.19, §11.23 | PG16 role-matrix run id |
 | AC-07 | full matrix + post-grant re-check | §10.13, §11.19, §11.23, §11.26, §11.27 | CI run id per commit |
 | AC-09 | 81–84 | §11.27 P2-A | two-session PG16 run id |
@@ -614,12 +641,13 @@ taken from the design text:
 
 | Evidence | What it executes | What it does **not** cover |
 |---|---|---|
-| PR #6 CI @ `71a1342` | PR #6 branch code: role bootstrap convergence, OWN-033 catalog precheck, **OWN-044 schema CREATE precheck and hostile-ACL convergence**, upload_session/membership ACL gates, fixture drift gate | The PR #8 design DDL; tests 71–114 |
+| PR #6 CI @ `71a1342` | PR #6 branch code: role bootstrap convergence, OWN-033 catalog precheck, **OWN-044 schema CREATE precheck and hostile-ACL convergence**, upload_session/membership ACL gates, fixture drift gate | The PR #8 design DDL; tests 71–122 |
 | PR #8 CI @ `8dcc548` (rebase push): Backend `48702651025`, database-schema `48702651018`, Compose `48702651027` — all `success` | The same PR #6 workflows, then at base `9de9b20` without OWN-044 | The design DDL is still never executed; a green run says nothing about §11.25–§11.27 behaviour |
 | PR #8 @ `381d3da` (OWN-045, docs-only design gate) | **0 workflow runs** (checked via API) | Everything; the new F.4/F.5 schema gate has never executed |
 | **PR #10 @ `1ceae75`** (revision 3, before this re-anchor) | **0 `pull_request`-event checks; 3 `push`-event workflow runs, all `success`** — Backend `48704101169`, database-schema `48704101204`, Compose `48704101318` | They ran PR #6 branch code; **not** the design DDL. The push compare (`9583dfd...1ceae75`) spanned a rebase and included `backend/scripts/*` and `.github/workflows/*`, which matched the `paths:` filters |
-| PR #10 @ `c24b927` (revision 4, superseded by this revision) | **0 workflow runs** (checked via API) | Everything |
-| PR #10 @ the commit carrying this revision | **0 `pull_request` checks expected** — every workflow is `paths:`-filtered (`backend/**`, `frontend/**`, `prototype/**`, `docker-compose.yml`, …) and this PR touches only `docs/architecture/*.md`; the actual count is measured after the push and reported | Not a failure and **not** a pass |
+| PR #10 @ `c24b927` (revision 4, superseded) | **0 workflow runs** (checked via API) | Everything |
+| PR #10 @ `f5ae09e` (revision 5, superseded by this revision) | **0 workflow runs** (checked via API) | Everything |
+| PR #10 @ the commit carrying revision 6 | **0 `pull_request` checks expected** — every workflow is `paths:`-filtered (`backend/**`, `frontend/**`, `prototype/**`, `docker-compose.yml`, …) and this PR touches only `docs/architecture/*.md`; the actual count is measured after the push and reported | Not a failure and **not** a pass |
 
 **Historical snapshot (kept only as history, not current):** at `f5d6c63` the API reported 7 check runs,
 all `success`; at `9de9b201` it reported 6 (Backend `48701980586`, database-schema `48701980597` and
@@ -627,7 +655,7 @@ all `success`; at `9de9b201` it reported 6 (Backend `48701980586`, database-sche
 own SHAs and are not evidence for `71a1342`.
 
 What none of this proves: that the E.11 functions exist in any application database, that the API was
-switched to call them, that F.4/F.5 ever ran, or that any of tests 71–114 ran. PR #6 remains an unmerged
+switched to call them, that F.4/F.5 ever ran, or that any of tests 71–122 ran. PR #6 remains an unmerged
 branch.
 
 ---
@@ -642,7 +670,7 @@ branch.
 | `87614bd` | 195,607 B | 218,455 B | Docs-only baseline alignment; DDL +3 lines. Revision 2 was verified here. |
 | `8dcc548` | 196,516 B | 218,762 B | Rebase onto PR #6 `9de9b20`; comment-only baseline rewrite. Interim reading only (was never pushed as a spec revision). |
 | `dfcb8e2` | 196,417 B | 218,891 B | Docs-only "attribute CI evidence to the PR #6 workflow gates"; **comment-only** in the DDL (two comment blocks), but +4 lines total, so every anchor above was re-grepped. No §11.24–§11.27 technical change. |
-| **`381d3da`** | **196,623 B** | **221,991 B** | OWN-045: F.4/F.5 gain the schema CREATE effective-privilege gate (DDL +59 lines, 4,850 → 4,909: +22 before F.4b, +38 by F.5b, remainder in PART H); design doc gains §11.27 CI-attribution correction (OWN-041). No change to F.4b/F.5b logic or E.11. Revision 5 is verified here; PR #10 base moves from `dfcb8e2` to `381d3da`. |
+| **`381d3da`** | **196,623 B** | **221,991 B** | OWN-045: F.4/F.5 gain the schema CREATE effective-privilege gate (DDL +59 lines, 4,850 → 4,909: +22 before F.4b, +38 by F.5b, remainder in PART H); design doc gains §11.27 CI-attribution correction (OWN-041). No change to F.4b/F.5b logic or E.11. Revision 6 is verified here; PR #10 base moves from `dfcb8e2` to `381d3da`. |
 
 Verification of the `dfcb8e2` claim: `diff` of the DDL between `87614bd` and `dfcb8e2` touches only two
 comment blocks (header lines 4–14 and the closing status note), and contains **zero** matches for
@@ -684,8 +712,8 @@ L4110→L4132 and L4435→L4473). The design-doc change is
 
 1. Every AC test executed on PG16 with linked run ids, including §11.26 items 61–70, §11.27 items
    71–91, schema CREATE items 92–97, migration/backfill items 98–104, legacy/scan items 105–108 and
-   owner/cross-tenant items 109–114, each in two real connections with `lock_timeout` where concurrency
-   is claimed.
+   115–116, and owner/cross-tenant/shared/maintenance items 109–114 and 117–122, each in two real
+   connections with `lock_timeout` where concurrency is claimed.
 2. The §11.26 and §11.27 submitter reports either reproduced independently or replaced by repo-committed
    run artifacts (closes R-10).
 3. Post-deploy privilege re-verification attached (AC-07.3), including the membership tables and the
@@ -728,6 +756,14 @@ What was actually verified against `381d3da` (not copied from prose):
 8. Revision 4's AC-12 wording, Rule 5, AC-06 narrowing and CI correction were read from `c24b927`
    directly before being folded in; its comment-line drift figures (L4110→L4132, L4435→L4473) were
    reconciled with this revision's code anchors (L4115→L4137, L4449→L4487; +22 and +38 lines).
+9. The four SHAs were re-read immediately before revision 6 was edited: PR #2 `4610327`, PR #6
+   `71a1342`, PR #8 `381d3da`, PR #10 `f5ae09e`; the PR #10 tip had not moved. After the fix, every
+   drift figure in this document derives from the same two code anchors (+22 / +38), and tests
+   115–122 each carry an explicit scenario and expected result instead of relying on AC-05.3/AC-04.5
+   prose.
+10. The revision-6 additions were checked to stay inside the spec's scope: they define tests and
+   acceptance conditions only, do not change the PR #8 design semantics, and are marked
+   `TEST DEFINED — NOT RUN`.
 
 What this revision does **not** claim: that the four E.11 functions work, that the API calls them, that
 the schema CREATE gates have executed, that the migration exists, that any test passed, or that the
