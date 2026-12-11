@@ -20,7 +20,7 @@ def test_file_visibility_migration_fails_closed_without_legacy_constraint(
     database_name = f"nomi_visibility_precheck_{uuid4().hex}"
     temporary_url = url.set(database=database_name)
     backend_root = Path(__file__).resolve().parents[1]
-    db_guard.authorize_subprocess_database_url(temporary_url)
+    temporary_engine_url = db_guard.authorize_subprocess_database_url(temporary_url)
 
     try:
         with admin_engine.connect() as connection:
@@ -46,7 +46,7 @@ def test_file_visibility_migration_fails_closed_without_legacy_constraint(
         )
         assert baseline.returncode == 0, baseline.stderr
 
-        temporary_engine = create_engine(temporary_url)
+        temporary_engine = create_engine(temporary_engine_url)
         with temporary_engine.begin() as connection:
             connection.execute(
                 text("ALTER TABLE file_asset DROP CONSTRAINT file_asset_visibility_check")

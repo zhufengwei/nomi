@@ -25,12 +25,10 @@ def env(**overrides: str) -> dict[str, str]:
     return base
 
 
-def grant_for(*registered: str) -> db_guard.AdminGrant:
-    return db_guard.AdminGrant(
-        thread_id=threading.get_ident(),
-        task=None,
-        registered_databases=frozenset(registered),
-    )
+def configured_settings() -> db_guard.GuardSettings:
+    settings = db_guard.validate_environment(env())
+    assert settings is not None
+    return settings
 
 
 def test_guard_is_inactive_without_an_explicit_opt_in() -> None:
@@ -106,8 +104,7 @@ def test_remote_host_requires_an_explicit_allowlist() -> None:
 
 
 def test_engine_url_is_checked_before_any_connection() -> None:
-    settings = db_guard.validate_environment(env())
-    assert settings is not None
+    settings = configured_settings()
     db_guard.check_engine_url(TEST_URL, settings)
     with pytest.raises(DbGuardError, match="not the disposable test database"):
         db_guard.check_engine_url(
@@ -119,6 +116,25 @@ def test_engine_url_is_checked_before_any_connection() -> None:
         )
 
 
+def test_test_database_requires_an_allowed_username() -> None:
+    settings = configured_settings()
+    with pytest.raises(DbGuardError, match="not permitted"):
+        db_guard.check_engine_url(
+            "postgresql+psycopg://other_user:pw@localhost:5432/nomi_backend_test",
+            settings,
+        )
+    # The configured user and the dedicated runtime role are the only allowed
+    # usernames on the disposable test database.
+    db_guard.check_engine_url(
+        "postgresql+psycopg://nomi_runtime_test:pw@localhost:5432/nomi_backend_test",
+        settings,
+    )
+    db_guard.check_engine_url(
+        f"postgresql+psycopg://{settings.username}:pw@localhost:5432/nomi_backend_test",
+        settings,
+    )
+
+
 def test_inactive_guard_blocks_engine_creation() -> None:
     with pytest.raises(DbGuardInactive, match="not configured"):
         db_guard.check_engine_url(TEST_URL, None)
@@ -126,38 +142,23 @@ def test_inactive_guard_blocks_engine_creation() -> None:
         sqlalchemy.create_engine("postgresql+psycopg://u:pw@localhost:59999/gnb")
 
 
-def test_admin_database_requires_the_explicit_fixture_grant() -> None:
-    settings = db_guard.validate_environment(env())
-    assert settings is not None
+def test_admin_database_requires_an_explicit_capability() -> None:
+    settings = configured_settings()
     admin = "postgresql+psycopg://tester:pw@localhost:5432/postgres"
-    with pytest.raises(DbGuardError, match="admin_database_url"):
+    with pytest.raises(DbGuardError, match="admin_database_url capability"):
         db_guard.check_engine_url(admin, settings)
-    db_guard.check_engine_url(admin, settings, grant=grant_for())
-    with pytest.raises(DbGuardError, match="admin_database_url"):
+    with pytest.raises(DbGuardError, match="admin_database_url capability"):
         db_guard.check_engine_url(
-            "postgresql+psycopg://other_user:pw@localhost:5432/postgres",
+            "postgresql+psycopg://nomi_runtime_test:pw@localhost:5432/postgres",
             settings,
-            grant=grant_for(),
         )
 
 
-def test_temporary_database_requires_exact_registration() -> None:
-    settings = db_guard.validate_environment(env())
-    assert settings is not None
+def test_temporary_database_requires_an_explicit_capability() -> None:
+    settings = configured_settings()
     temporary = "postgresql+psycopg://tester:pw@localhost:5432/nomi_precheck_" + "a" * 32
-    with pytest.raises(DbGuardError, match="admin_database_url"):
+    with pytest.raises(DbGuardError, match="admin_database_url capability"):
         db_guard.check_engine_url(temporary, settings)
-    with pytest.raises(DbGuardError, match="explicitly registered"):
-        db_guard.check_engine_url(temporary, settings, grant=grant_for())
-    db_guard.check_engine_url(
-        temporary, settings, grant=grant_for("nomi_precheck_" + "a" * 32)
-    )
-    with pytest.raises(DbGuardError, match="not the disposable test database"):
-        db_guard.check_engine_url(
-            "postgresql+psycopg://tester:pw@localhost:5432/nomi_precheck_short",
-            settings,
-            grant=grant_for(),
-        )
 
 
 def _require_configured() -> None:
@@ -165,33 +166,76 @@ def _require_configured() -> None:
         pytest.skip("test database guard is not configured")
 
 
-def test_admin_grant_is_scoped_to_the_current_thread_and_context() -> None:
+def test_admin_capability_is_minted_only_by_the_fixture() -> None:
     _require_configured()
-    token = db_guard.grant_admin_database()
+    settings = db_guard.settings()
+    assert settings is not None
+    grant = db_guard.grant_admin_database()
     try:
-        admin_url = str(db_guard.admin_database_url())
-        engine = sqlalchemy.create_engine(admin_url)
-        engine.dispose()
+        capability = db_guard.admin_database_url()
+        assert isinstance(capability, db_guard.GuardedAdminURL)
+        db_guard.check_engine_url(capability, settings)
+        # The same URL text without the capability is not authorised.
+        with pytest.raises(DbGuardError, match="admin_database_url capability"):
+            db_guard.check_engine_url(str(capability), settings)
+        tampered = db_guard.GuardedAdminURL(
+            settings.url.set(
+                database="postgres", username="other_user"
+            ).render_as_string(hide_password=False),
+            capability=capability.capability,
+        )
+        with pytest.raises(DbGuardError, match="capability was modified"):
+            db_guard.check_engine_url(tampered, settings)
+    finally:
+        db_guard.restore_admin_database(grant)
+    with pytest.raises(DbGuardError, match="not valid in the current thread/task"):
+        db_guard.check_engine_url(capability, settings)
 
-        errors: list[Exception] = []
+
+def test_admin_capability_is_not_inherited_by_a_same_thread_copied_context() -> None:
+    _require_configured()
+    grant = db_guard.grant_admin_database()
+    try:
+        capability = db_guard.admin_database_url()
+        copied = contextvars.copy_context()
+        # A copied context that only sees the URL text must not inherit the
+        # grant: Python cannot distinguish a context from its copy, so the
+        # capability object itself is the only authorisation.
+        with pytest.raises(DbGuardError, match="admin_database_url capability"):
+            copied.run(lambda: sqlalchemy.create_engine(str(capability)))
+    finally:
+        db_guard.restore_admin_database(grant)
+
+
+def test_admin_capability_is_scoped_to_the_current_thread_and_task() -> None:
+    _require_configured()
+    settings = db_guard.settings()
+    assert settings is not None
+    grant = db_guard.grant_admin_database()
+    try:
+        capability = db_guard.admin_database_url()
+        db_guard.check_engine_url(capability, settings)
+
+        thread_errors: list[Exception] = []
 
         def worker() -> None:
             try:
-                sqlalchemy.create_engine(admin_url)
+                sqlalchemy.create_engine(capability)
             except DbGuardError as exc:
-                errors.append(exc)
+                thread_errors.append(exc)
 
         thread = threading.Thread(target=worker)
         thread.start()
         thread.join()
-        assert len(errors) == 1
+        assert len(thread_errors) == 1
+        assert "not valid in the current thread/task" in str(thread_errors[0])
 
-        copied = contextvars.copy_context()
         copied_errors: list[Exception] = []
+        copied = contextvars.copy_context()
 
         def copied_worker() -> None:
             try:
-                copied.run(lambda: sqlalchemy.create_engine(admin_url))
+                copied.run(lambda: sqlalchemy.create_engine(str(capability)))
             except DbGuardError as exc:
                 copied_errors.append(exc)
 
@@ -199,46 +243,42 @@ def test_admin_grant_is_scoped_to_the_current_thread_and_context() -> None:
         thread.start()
         thread.join()
         assert len(copied_errors) == 1
-    finally:
-        db_guard.restore_admin_database(token)
-
-
-def test_admin_grant_is_not_inherited_by_an_asyncio_task() -> None:
-    _require_configured()
-    token = db_guard.grant_admin_database()
-    try:
-        admin_url = str(db_guard.admin_database_url())
+        assert "admin_database_url capability" in str(copied_errors[0])
 
         async def probe() -> Exception | None:
             try:
-                sqlalchemy.create_engine(admin_url)
+                sqlalchemy.create_engine(capability)
             except DbGuardError as exc:
                 return exc
             return None
 
-        assert asyncio.run(probe()) is not None
+        task_error = asyncio.run(probe())
+        assert task_error is not None
+        assert "not valid in the current thread/task" in str(task_error)
     finally:
-        db_guard.restore_admin_database(token)
+        db_guard.restore_admin_database(grant)
 
 
 def test_only_the_exact_registered_temporary_database_is_allowed() -> None:
     _require_configured()
     settings = db_guard.settings()
     assert settings is not None
-    token = db_guard.grant_admin_database()
+    grant = db_guard.grant_admin_database()
     try:
         first = settings.url.set(database="nomi_precheck_" + "c" * 32)
-        with pytest.raises(DbGuardError, match="explicitly registered"):
+        with pytest.raises(DbGuardError, match="admin_database_url capability"):
             sqlalchemy.create_engine(first)
-        db_guard.authorize_subprocess_database_url(first)
-        engine = sqlalchemy.create_engine(first)
+        capability = db_guard.authorize_subprocess_database_url(first)
+        engine = sqlalchemy.create_engine(capability)
         engine.dispose()
 
+        # Registration does not turn the bare URL text into a capability.
+        with pytest.raises(DbGuardError, match="admin_database_url capability"):
+            sqlalchemy.create_engine(first)
+
         second = settings.url.set(database="nomi_precheck_" + "d" * 32)
-        with pytest.raises(DbGuardError, match="explicitly registered"):
+        with pytest.raises(DbGuardError, match="admin_database_url capability"):
             sqlalchemy.create_engine(second)
-        with pytest.raises(DbGuardError, match="explicitly registered"):
-            sqlalchemy.create_engine(first.set(username="other_user"))
         with pytest.raises(DbGuardError, match="validated test database user"):
             db_guard.authorize_subprocess_database_url(first.set(username="other_user"))
         with pytest.raises(DbGuardError, match="uniquely named"):
@@ -246,7 +286,24 @@ def test_only_the_exact_registered_temporary_database_is_allowed() -> None:
                 settings.url.set(database="nomi_precheck_short")
             )
     finally:
-        db_guard.restore_admin_database(token)
+        db_guard.restore_admin_database(grant)
+
+
+def test_engine_factory_rejects_a_different_user_on_the_test_database() -> None:
+    _require_configured()
+    settings = db_guard.settings()
+    assert settings is not None
+    other_user = settings.url.set(
+        drivername="postgresql+psycopg", username="other_user"
+    )
+    with pytest.raises(DbGuardError, match="not permitted"):
+        sqlalchemy.create_engine(other_user)
+
+    runtime_url = settings.url.set(
+        drivername="postgresql+psycopg", username="nomi_runtime_test"
+    )
+    runtime_engine = sqlalchemy.create_engine(runtime_url)
+    runtime_engine.dispose()
 
 
 def test_all_sqlalchemy_engine_factory_aliases_are_wrapped() -> None:

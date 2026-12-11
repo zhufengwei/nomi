@@ -13,12 +13,16 @@ Design (see the Phase A report):
   never create an engine still run.
 * When the environment is configured, the wrappers reject any engine URL that
   is not the validated disposable test database. The ``postgres`` maintenance
-  database is allowed only inside the ``admin_database_url`` fixture (explicit
-  grant), and a temporary database is allowed only after
-  :func:`authorize_subprocess_database_url` registers its exact name in the
-  current grant. The grant lives in a ``ContextVar`` bound to the fixture's
-  thread and asyncio task, so other threads, copied contexts and independent
-  tasks do not inherit it.
+  database and temporary databases are authorised only by an explicit
+  :class:`GuardedAdminURL` capability minted by the ``admin_database_url``
+  fixture; the capability records the issuing grant nonce, thread, asyncio task
+  and exact URL. A copied context that merely holds the URL text therefore does
+  not inherit admin access. Python cannot distinguish a context from its copy,
+  so this is an explicit-handle model, not a claim that ``ContextVar`` alone
+  isolates copies: code in the same thread/task that deliberately calls
+  ``admin_database_url()`` again asks for a new capability and receives one.
+* The disposable test database is allowed for the configured user and the
+  ``nomi_runtime_test`` role; any other username is rejected before connecting.
 * A partially configured or inconsistent environment (missing opt-in, non-PG
   URL, default ``gnb`` database, disposable mismatch, remote host without an
   allowlist, ``DATABASE_URL`` mismatch) is reported by ``pytest_configure`` as
@@ -34,8 +38,9 @@ import os
 import re
 import threading
 from collections.abc import Mapping
-from contextvars import ContextVar, Token
 from dataclasses import dataclass, field, replace
+from typing import Self
+from uuid import uuid4
 
 from sqlalchemy.engine import URL, make_url
 
@@ -49,6 +54,9 @@ LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 SAFE_DATABASE_RE = re.compile(r"^nomi_[a-z0-9_]*_test$")
 TEMP_DATABASE_RE = re.compile(r"^nomi_[a-z0-9_]+_[0-9a-f]{32}$")
 POSTGRES_SCHEMES = frozenset({"postgresql", "postgresql+psycopg", "postgresql+asyncpg"})
+# Application roles that tests may use against the disposable test database.
+# They never grant admin/temporary database access.
+TEST_ROLE_ALLOWLIST = frozenset({"nomi_runtime_test"})
 
 
 class DbGuardError(RuntimeError):
@@ -70,18 +78,54 @@ class GuardSettings:
 
 @dataclass(frozen=True)
 class AdminGrant:
-    """A fixture-scoped grant, bound to one thread and one asyncio task."""
+    """A fixture-scoped grant, bound to one thread and one asyncio task.
+
+    The grant by itself authorises nothing: fixtures must mint an explicit
+    :class:`GuardedAdminURL` capability from it.
+    """
 
     thread_id: int
     task: object | None
+    nonce: str
     admin_database: str = ADMIN_DATABASE
     registered_databases: frozenset[str] = field(default_factory=frozenset)
+
+
+@dataclass(frozen=True)
+class AdminCapability:
+    """A non-propagating handle for one exact admin/temporary URL."""
+
+    url: str
+    grant_nonce: str
+    thread_id: int
+    task: object | None
+    admin_database: str
+    username: str
+    registered_databases: frozenset[str] = field(default_factory=frozenset)
+
+
+class GuardedAdminURL(str):
+    """Explicit capability for the postgres/temporary database.
+
+    It behaves as a plain string for SQLAlchemy, but authorisation comes from
+    the attached :class:`AdminCapability` — not from the URL text and not from
+    a ``ContextVar``. Copying a context that only sees the text therefore does
+    not grant access; the holder must pass this object explicitly.
+    """
+
+    capability: AdminCapability
+
+    def __new__(cls, value: str, *, capability: AdminCapability) -> Self:
+        instance = super().__new__(cls, value)
+        instance.capability = capability
+        return instance
 
 
 _settings: GuardSettings | None = None
 _startup_error: DbGuardError | None = None
 _installed = False
-_admin_grant: ContextVar[AdminGrant | None] = ContextVar("nomi_db_guard_admin", default=None)
+_grants: dict[str, AdminGrant] = {}
+_state_lock = threading.RLock()
 
 
 def _safe_label(url: URL) -> str:
@@ -161,16 +205,29 @@ def validate_environment(environ: Mapping[str, str]) -> GuardSettings | None:
     )
 
 
-def check_engine_url(
-    url_value: object, settings: GuardSettings | None, *, grant: AdminGrant | None = None
-) -> None:
-    """Fail closed unless an engine URL targets the validated test database."""
+def _require_allowed_test_user(username: str, settings: GuardSettings) -> None:
+    if username == settings.username or username in TEST_ROLE_ALLOWLIST:
+        return
+    raise DbGuardError(
+        f"engine URL user {username!r} is not permitted for the disposable test database"
+    )
+
+
+def check_engine_url(url_value: object, settings: GuardSettings | None) -> None:
+    """Fail closed unless an engine URL is explicitly authorised.
+
+    The disposable test database is allowed for the configured user and the
+    ``nomi_runtime_test`` role. Admin and temporary databases require a
+    :class:`GuardedAdminURL` capability; the same URL text without the
+    capability is rejected, even inside a copied context.
+    """
     if settings is None:
         raise DbGuardInactive(
             f"test database access is not configured: set {ENV_TEST_URL} and "
             f"{ENV_DISPOSABLE} to an explicit disposable PostgreSQL test database"
         )
 
+    capability = url_value.capability if isinstance(url_value, GuardedAdminURL) else None
     if isinstance(url_value, URL):
         url = url_value
     else:
@@ -193,21 +250,37 @@ def check_engine_url(
         )
 
     database = url.database or ""
-    if database == settings.database:
-        return
-    same_user = (url.username or "") == settings.username
-    if grant is not None and same_user and database == grant.admin_database:
-        return
-    if grant is not None and same_user and database in grant.registered_databases:
-        return
-    if database == ADMIN_DATABASE or TEMP_DATABASE_RE.match(database):
+    username = url.username or ""
+    if capability is None:
+        if database == settings.database:
+            _require_allowed_test_user(username, settings)
+            return
+        if database == ADMIN_DATABASE or TEMP_DATABASE_RE.match(database):
+            raise DbGuardError(
+                f"engine URL database {database!r} requires an explicit "
+                "admin_database_url capability from the fixture"
+            )
         raise DbGuardError(
-            f"engine URL database {database!r} requires the admin_database_url "
-            "fixture and an explicitly registered temporary database"
+            f"engine URL database {database!r} is not the disposable test database "
+            f"{settings.database!r}"
         )
+
+    if not _capability_is_live(capability):
+        raise DbGuardError(
+            "admin URL capability is not valid in the current thread/task; "
+            "obtain it from the admin_database_url fixture"
+        )
+    if str(url_value) != capability.url:
+        raise DbGuardError(
+            "admin URL capability was modified; request a new one from the fixture"
+        )
+    if username != capability.username:
+        raise DbGuardError("engine URL user must match the granted test database user")
+    if database == capability.admin_database or database in capability.registered_databases:
+        return
     raise DbGuardError(
-        f"engine URL database {database!r} is not the disposable test database "
-        f"{settings.database!r}"
+        f"engine URL database {database!r} was not granted by the "
+        "admin_database_url fixture"
     )
 
 
@@ -223,10 +296,51 @@ def is_installed() -> bool:
     return _installed
 
 
-def admin_database_url() -> URL:
+def _capability_for(
+    grant: AdminGrant, value: str, registered_databases: frozenset[str]
+) -> AdminCapability:
+    if _settings is None:  # pragma: no cover - callers check this first
+        raise DbGuardInactive("test database is not configured")
+    return AdminCapability(
+        url=value,
+        grant_nonce=grant.nonce,
+        thread_id=grant.thread_id,
+        task=grant.task,
+        admin_database=grant.admin_database,
+        username=_settings.username,
+        registered_databases=registered_databases,
+    )
+
+
+def _capability_is_live(capability: AdminCapability) -> bool:
+    if capability.thread_id != threading.get_ident():
+        return False
+    if capability.task is not _current_asyncio_task():
+        return False
+    with _state_lock:
+        grant = _grants.get(capability.grant_nonce)
+    return (
+        grant is not None
+        and grant.thread_id == capability.thread_id
+        and grant.task is capability.task
+    )
+
+
+def admin_database_url() -> GuardedAdminURL:
+    """Mint an explicit capability for the maintenance database."""
     if _settings is None:
         raise DbGuardInactive("test database is not configured; no admin URL is available")
-    return _settings.url.set(database=ADMIN_DATABASE)
+    grant = _active_grant()
+    if grant is None:
+        raise DbGuardError(
+            "admin database access requires the admin_database_url fixture "
+            "in the current thread and task"
+        )
+    url = _settings.url.set(database=grant.admin_database)
+    value = url.render_as_string(hide_password=False)
+    return GuardedAdminURL(
+        value, capability=_capability_for(grant, value, grant.registered_databases)
+    )
 
 
 def _current_asyncio_task() -> object | None:
@@ -239,37 +353,44 @@ def _current_asyncio_task() -> object | None:
 
 
 def _active_grant() -> AdminGrant | None:
-    grant = _admin_grant.get()
-    if grant is None:
-        return None
-    if grant.thread_id != threading.get_ident():
-        return None
-    if grant.task is not _current_asyncio_task():
-        return None
+    thread_id = threading.get_ident()
+    task = _current_asyncio_task()
+    with _state_lock:
+        for grant in _grants.values():
+            if grant.thread_id == thread_id and grant.task is task:
+                return grant
+    return None
+
+
+def grant_admin_database() -> AdminGrant:
+    """Register a fixture-scoped grant for the current thread/task."""
+    if _settings is None:
+        raise DbGuardInactive("test database is not configured; admin access is refused")
+    grant = AdminGrant(
+        thread_id=threading.get_ident(),
+        task=_current_asyncio_task(),
+        nonce=uuid4().hex,
+    )
+    with _state_lock:
+        _grants[grant.nonce] = grant
     return grant
 
 
-def grant_admin_database() -> Token:
-    """Bind an admin grant to the current thread/task; returns a reset token."""
-    if _settings is None:
-        raise DbGuardInactive("test database is not configured; admin access is refused")
-    grant = AdminGrant(thread_id=threading.get_ident(), task=_current_asyncio_task())
-    return _admin_grant.set(grant)
+def restore_admin_database(grant: AdminGrant) -> None:
+    """Revoke the grant and every capability issued from it."""
+    with _state_lock:
+        _grants.pop(grant.nonce, None)
 
 
-def restore_admin_database(token: Token) -> None:
-    _admin_grant.reset(token)
-
-
-def authorize_subprocess_database_url(url_value: object) -> None:
-    """Register one exact temporary database in the current admin grant."""
+def authorize_subprocess_database_url(url_value: object) -> GuardedAdminURL:
+    """Register one exact temporary database and return its capability."""
     if _settings is None:
         raise DbGuardInactive("test database is not configured; subprocess access is refused")
     grant = _active_grant()
     if grant is None:
         raise DbGuardError(
             "subprocess Alembic URLs require the admin_database_url fixture "
-            "in the current thread and context"
+            "in the current thread and task"
         )
     if isinstance(url_value, URL):
         url = url_value
@@ -295,14 +416,19 @@ def authorize_subprocess_database_url(url_value: object) -> None:
             f"subprocess URL database {database!r} must be a uniquely named "
             "nomi_*_<32hex> temporary database"
         )
-    _admin_grant.set(
-        replace(grant, registered_databases=grant.registered_databases | {database})
+    registered = grant.registered_databases | {database}
+    updated = replace(grant, registered_databases=registered)
+    with _state_lock:
+        _grants[grant.nonce] = updated
+    value = url.render_as_string(hide_password=False)
+    return GuardedAdminURL(
+        value, capability=_capability_for(updated, value, registered)
     )
 
 
 def _wrap_create_engine(real):
     def guarded(url, *args, **kwargs):
-        check_engine_url(url, _settings, grant=_active_grant())
+        check_engine_url(url, _settings)
         return real(url, *args, **kwargs)
 
     guarded.__name__ = getattr(real, "__name__", "create_engine")

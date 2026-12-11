@@ -240,7 +240,7 @@ def test_group_order_migration_fails_closed_on_legacy_mismatch(admin_database_ur
     database_name = f"nomi_group_order_{uuid4().hex}"
     temporary_url = url.set(database=database_name)
     backend_root = Path(__file__).resolve().parents[1]
-    db_guard.authorize_subprocess_database_url(temporary_url)
+    temporary_engine_url = db_guard.authorize_subprocess_database_url(temporary_url)
 
     try:
         with admin_engine.connect() as connection:
@@ -266,7 +266,7 @@ def test_group_order_migration_fails_closed_on_legacy_mismatch(admin_database_ur
         )
         assert baseline.returncode == 0, baseline.stderr
 
-        temporary_engine = create_engine(temporary_url)
+        temporary_engine = create_engine(temporary_engine_url)
         with temporary_engine.begin() as connection:
             scope = _seed_group_scope(connection)
             participant_a = _participant(
