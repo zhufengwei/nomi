@@ -18,6 +18,10 @@
 --                                        before the upload-lifecycle schema
 --       platform_audit_event             SELECT + INSERT (append-only)
 --       file_asset_version_scan_state    SELECT
+--       supplier_application_attachment  hardened schema only: SELECT +
+--                                        UPDATE(revision_id); on the legacy
+--                                        schema the current API still inserts
+--                                        the projection, so full DML stays
 --       enterprise_upload_session        SELECT + INSERT + UPDATE(revoked_at)
 --       upload_session                   SELECT + INSERT + UPDATE(revoked_at)
 --                                        (PR #8 revision 5 name; the former
@@ -61,6 +65,7 @@ BEGIN
         'supplier_attachment_scan_job',
         'platform_audit_event',
         'file_asset_version_scan_state',
+        'supplier_application_attachment',
         'enterprise_upload_session',
         'upload_session',
         'scan_job_dispatch_proof',
@@ -68,6 +73,17 @@ BEGIN
         'maintenance_exception_approval'
     ]
     LOOP
+        -- In the legacy (pre upload-lifecycle) schema the current API still
+        -- INSERTs the attachment projection and the callback UPDATEs it, so
+        -- this table is not protected yet. Once the canonical state/session
+        -- exists those writes move into controlled functions (PR #8 F.1a).
+        IF protected_table = 'supplier_application_attachment'
+           AND to_regclass('public.file_asset_version_scan_state') IS NULL
+           AND to_regclass('public.enterprise_upload_session') IS NULL
+           AND to_regclass('public.upload_session') IS NULL
+        THEN
+            CONTINUE;
+        END IF;
         IF to_regclass('public.' || protected_table) IS NOT NULL THEN
             EXECUTE format(
                 'REVOKE ALL ON TABLE public.%I FROM nomi_runtime',
@@ -103,6 +119,7 @@ BEGIN
               'supplier_attachment_scan_job',
               'platform_audit_event',
               'file_asset_version_scan_state',
+              'supplier_application_attachment',
               'enterprise_upload_session',
               'upload_session',
               'scan_job_dispatch_proof',
@@ -127,6 +144,23 @@ BEGIN
 
     IF to_regclass('public.file_asset_version') IS NOT NULL THEN
         EXECUTE 'GRANT SELECT ON TABLE public.file_asset_version TO nomi_runtime';
+    END IF;
+
+    -- Legacy attachment projection. In the legacy schema the upload path
+    -- INSERTs it and the callback UPDATEs it, so business DML stays. Once the
+    -- upload-lifecycle schema exists, creation moves into
+    -- nomi_complete_upload_session and scan columns into the verdict function;
+    -- runtime keeps only SELECT and the one-way revision bind.
+    IF to_regclass('public.supplier_application_attachment') IS NOT NULL THEN
+        IF to_regclass('public.file_asset_version_scan_state') IS NOT NULL
+           OR to_regclass('public.enterprise_upload_session') IS NOT NULL
+           OR to_regclass('public.upload_session') IS NOT NULL
+        THEN
+            EXECUTE 'GRANT SELECT ON TABLE public.supplier_application_attachment TO nomi_runtime';
+            EXECUTE 'GRANT UPDATE (revision_id) ON TABLE public.supplier_application_attachment TO nomi_runtime';
+        ELSE
+            EXECUTE 'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.supplier_application_attachment TO nomi_runtime';
+        END IF;
     END IF;
 
     IF to_regclass('public.platform_audit_event') IS NOT NULL THEN
@@ -206,6 +240,40 @@ BEGIN
             OR has_table_privilege('nomi_runtime', 'file_asset_version', 'TRUNCATE'))
     THEN
         RAISE EXCEPTION 'runtime has file_asset_version DML';
+    END IF;
+
+    -- Hardened attachment projection: SELECT + UPDATE(revision_id) only. The
+    -- legacy schema intentionally keeps business DML (the current API inserts
+    -- and updates the projection directly); the check only applies once the
+    -- controlled functions are the writers.
+    IF hardened AND to_regclass('public.supplier_application_attachment') IS NOT NULL THEN
+        IF NOT has_table_privilege(
+               'nomi_runtime', 'supplier_application_attachment', 'SELECT')
+           OR NOT has_column_privilege(
+               'nomi_runtime', 'supplier_application_attachment', 'revision_id', 'UPDATE')
+        THEN
+            RAISE EXCEPTION 'runtime lost the attachment minimum grants';
+        END IF;
+        IF has_table_privilege('nomi_runtime', 'supplier_application_attachment', 'INSERT')
+           OR has_table_privilege('nomi_runtime', 'supplier_application_attachment', 'UPDATE')
+           OR has_table_privilege('nomi_runtime', 'supplier_application_attachment', 'DELETE')
+           OR has_table_privilege('nomi_runtime', 'supplier_application_attachment', 'TRUNCATE')
+        THEN
+            RAISE EXCEPTION 'runtime regained direct attachment creation/update privileges';
+        END IF;
+        SELECT c.column_name INTO bad_column
+        FROM information_schema.columns c
+        WHERE c.table_schema = 'public'
+          AND c.table_name = 'supplier_application_attachment'
+          AND c.column_name <> 'revision_id'
+          AND has_column_privilege(
+                  'nomi_runtime', 'supplier_application_attachment',
+                  c.column_name, 'UPDATE')
+        LIMIT 1;
+        IF bad_column IS NOT NULL THEN
+            RAISE EXCEPTION 'runtime can UPDATE supplier_application_attachment.%',
+                bad_column;
+        END IF;
     END IF;
 
     IF to_regclass('public.platform_audit_event') IS NOT NULL

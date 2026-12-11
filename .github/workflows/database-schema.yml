@@ -257,6 +257,27 @@ jobs:
             IF bad_column IS NOT NULL THEN
               RAISE EXCEPTION 'runtime can UPDATE upload_session.%', bad_column;
             END IF;
+            IF NOT has_table_privilege('nomi_runtime', 'supplier_application_attachment', 'SELECT')
+               OR NOT has_column_privilege('nomi_runtime', 'supplier_application_attachment', 'revision_id', 'UPDATE')
+               OR has_table_privilege('nomi_runtime', 'supplier_application_attachment', 'INSERT')
+               OR has_table_privilege('nomi_runtime', 'supplier_application_attachment', 'UPDATE')
+               OR has_table_privilege('nomi_runtime', 'supplier_application_attachment', 'DELETE')
+               OR has_table_privilege('nomi_runtime', 'supplier_application_attachment', 'TRUNCATE')
+            THEN
+              RAISE EXCEPTION 'hardened attachment grants are not minimal';
+            END IF;
+            SELECT c.column_name INTO bad_column
+            FROM information_schema.columns c
+            WHERE c.table_schema = 'public'
+              AND c.table_name = 'supplier_application_attachment'
+              AND c.column_name <> 'revision_id'
+              AND has_column_privilege(
+                    'nomi_runtime', 'supplier_application_attachment',
+                    c.column_name, 'UPDATE')
+            LIMIT 1;
+            IF bad_column IS NOT NULL THEN
+              RAISE EXCEPTION 'runtime can UPDATE attachment.%', bad_column;
+            END IF;
           END $$;
           SQL
           # Negative proof: an over-grant applied after the script must be seen

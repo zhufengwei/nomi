@@ -41,6 +41,7 @@
     | `supplier_attachment_scan_job` | SELECT；在 upload-lifecycle schema 出现前保留 legacy INSERT/UPDATE，DELETE/TRUNCATE 始终拒绝 |
     | `platform_audit_event` | SELECT + INSERT（append-only） |
     | `file_asset_version_scan_state` | SELECT |
+    | `supplier_application_attachment` | hardened schema：SELECT + UPDATE(`revision_id`)；legacy schema 保留 INSERT/UPDATE/DELETE（当前上传 API 直接写投影） |
     | `enterprise_upload_session` | SELECT + INSERT + UPDATE(`revoked_at`)（旧设计名；存在时同样受保护） |
     | `upload_session` | SELECT + INSERT + UPDATE(`revoked_at`)（PR #8 revision 5 共享会话表） |
     | `scan_job_dispatch_proof` | 无 |
