@@ -1,0 +1,293 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { ApiError } from "../src/lib/api.ts";
+import {
+  applyDirectoryProfile,
+  buildDirectoryPayload,
+  canEditDirectoryProfile,
+  initialDirectoryState,
+  loadDirectoryState,
+  needsDirectoryConfirmation,
+  previewDirectoryRows,
+  saveDirectoryState,
+  setDirectoryFields,
+  setDirectoryVisibility,
+  toggleDirectoryField,
+  validateDirectoryDraft,
+  type DirectoryApi,
+  type DirectoryDraft,
+  type DirectoryField,
+  type DirectoryProfile,
+} from "../src/lib/directory-disclosure.ts";
+
+const baseProfile: DirectoryProfile = {
+  enterprise_id: "ent-1",
+  visibility_scope: "private",
+  searchable_fields: ["name"],
+  updated_at: null,
+};
+
+function makeApi(overrides: Partial<DirectoryApi> = {}): DirectoryApi {
+  return {
+    load: async () => ({ ...baseProfile }),
+    save: async (payload) => ({
+      enterprise_id: payload.enterprise_id,
+      visibility_scope: payload.visibility_scope,
+      searchable_fields: payload.searchable_fields,
+      updated_at: "2026-12-11T00:00:00Z",
+    }),
+    ...overrides,
+  };
+}
+
+function readyState(role: string, draft: DirectoryDraft = applyDirectoryProfile(baseProfile)) {
+  return {
+    ...initialDirectoryState(role),
+    phase: "ready" as const,
+    profile: baseProfile,
+    draft,
+  };
+}
+
+test("defaults to private with only the enterprise name", () => {
+  const state = initialDirectoryState("owner");
+  assert.equal(state.phase, "loading");
+  assert.equal(state.draft.visibility_scope, "private");
+  assert.deepEqual(state.draft.searchable_fields, ["name"]);
+  assert.equal(state.canEdit, true);
+});
+
+test("only owner, admin and editor roles can edit", () => {
+  assert.equal(canEditDirectoryProfile("owner"), true);
+  assert.equal(canEditDirectoryProfile("admin"), true);
+  assert.equal(canEditDirectoryProfile("editor"), true);
+  assert.equal(canEditDirectoryProfile("viewer"), false);
+  assert.equal(canEditDirectoryProfile(null), false);
+  assert.equal(initialDirectoryState("viewer").canEdit, false);
+});
+
+test("platform visibility requires the enterprise name", () => {
+  assert.equal(
+    validateDirectoryDraft({ visibility_scope: "platform", searchable_fields: ["location"] }),
+    "平台可见时必须勾选企业名称。",
+  );
+  assert.equal(
+    validateDirectoryDraft({ visibility_scope: "private", searchable_fields: [] }),
+    null,
+  );
+  assert.equal(
+    validateDirectoryDraft({ visibility_scope: "platform", searchable_fields: ["name"] }),
+    null,
+  );
+  assert.throws(
+    () => buildDirectoryPayload("ent-1", { visibility_scope: "platform", searchable_fields: [] }),
+    /企业名称/,
+  );
+});
+
+test("payload normalizes duplicate and unordered fields", () => {
+  const payload = buildDirectoryPayload("ent-1", {
+    visibility_scope: "platform",
+    searchable_fields: ["products", "name", "products"] as DirectoryField[],
+  });
+  assert.deepEqual(payload, {
+    enterprise_id: "ent-1",
+    visibility_scope: "platform",
+    searchable_fields: ["name", "products"],
+  });
+});
+
+test("viewer state never calls the save API", async () => {
+  let saveCalls = 0;
+  const api = makeApi({
+    save: async (payload) => {
+      saveCalls += 1;
+      return {
+        enterprise_id: payload.enterprise_id,
+        visibility_scope: payload.visibility_scope,
+        searchable_fields: payload.searchable_fields,
+      };
+    },
+  });
+  const state = readyState("viewer");
+  const next = await saveDirectoryState(api, "ent-1", state);
+  assert.equal(saveCalls, 0);
+  assert.deepEqual(next, state);
+});
+
+test("a 403 on load becomes a forbidden read-only state", async () => {
+  const api = makeApi({
+    load: async () => {
+      throw new ApiError(403, "forbidden");
+    },
+  });
+  const state = await loadDirectoryState(api, "ent-1", "owner", () => "无权限");
+  assert.equal(state.phase, "forbidden");
+  assert.equal(state.canEdit, false);
+  assert.equal(state.error, "无权限");
+});
+
+test("GET failure can be retried successfully", async () => {
+  let attempts = 0;
+  const api = makeApi({
+    load: async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("network down");
+      return { ...baseProfile };
+    },
+  });
+  const failed = await loadDirectoryState(api, "ent-1", "owner", (error) =>
+    error instanceof Error ? error.message : "failed",
+  );
+  assert.equal(failed.phase, "error");
+  assert.equal(failed.error, "network down");
+
+  const retried = await loadDirectoryState(api, "ent-1", "owner");
+  assert.equal(retried.phase, "ready");
+  assert.equal(retried.profile?.enterprise_id, "ent-1");
+  assert.deepEqual(retried.draft, applyDirectoryProfile(baseProfile));
+});
+
+test("save success updates the profile and draft", async () => {
+  const api = makeApi();
+  const state = readyState("owner", {
+    visibility_scope: "platform",
+    searchable_fields: ["name", "location"],
+  });
+  const next = await saveDirectoryState(api, "ent-1", state);
+  assert.equal(next.phase, "ready");
+  assert.equal(next.saving, false);
+  assert.equal(next.error, "");
+  assert.equal(next.profile?.visibility_scope, "platform");
+  assert.deepEqual(next.draft.searchable_fields, ["name", "location"]);
+});
+
+test("save failure keeps the edited draft", async () => {
+  const draft: DirectoryDraft = {
+    visibility_scope: "platform",
+    searchable_fields: ["name", "products"],
+  };
+  const api = makeApi({
+    save: async () => {
+      throw new Error("保存失败");
+    },
+  });
+  const next = await saveDirectoryState(
+    api,
+    "ent-1",
+    readyState("owner", draft),
+    (error) => (error instanceof Error ? error.message : "failed"),
+  );
+  assert.equal(next.phase, "ready");
+  assert.equal(next.saving, false);
+  assert.equal(next.error, "保存失败");
+  assert.deepEqual(next.draft, draft);
+  assert.equal(next.profile?.visibility_scope, "private");
+});
+
+test("a 403 on save removes edit access but keeps the draft", async () => {
+  const draft: DirectoryDraft = {
+    visibility_scope: "platform",
+    searchable_fields: ["name"],
+  };
+  const api = makeApi({
+    save: async () => {
+      throw new ApiError(403, "forbidden");
+    },
+  });
+  const next = await saveDirectoryState(
+    api,
+    "ent-1",
+    readyState("owner", draft),
+    () => "无权限",
+  );
+  assert.equal(next.phase, "forbidden");
+  assert.equal(next.canEdit, false);
+  assert.deepEqual(next.draft, draft);
+});
+
+test("confirmation is required only for platform opt-in or field expansion", () => {
+  assert.equal(
+    needsDirectoryConfirmation(baseProfile, {
+      visibility_scope: "platform",
+      searchable_fields: ["name"],
+    }),
+    true,
+  );
+  assert.equal(
+    needsDirectoryConfirmation(null, { visibility_scope: "platform", searchable_fields: ["name"] }),
+    true,
+  );
+
+  const platformProfile: DirectoryProfile = {
+    ...baseProfile,
+    visibility_scope: "platform",
+    searchable_fields: ["name"],
+  };
+  assert.equal(
+    needsDirectoryConfirmation(platformProfile, {
+      visibility_scope: "platform",
+      searchable_fields: ["name"],
+    }),
+    false,
+  );
+  assert.equal(
+    needsDirectoryConfirmation(platformProfile, {
+      visibility_scope: "platform",
+      searchable_fields: ["name", "location"],
+    }),
+    true,
+  );
+  assert.equal(
+    needsDirectoryConfirmation(platformProfile, {
+      visibility_scope: "platform",
+      searchable_fields: [],
+    }),
+    false,
+  );
+  assert.equal(
+    needsDirectoryConfirmation(platformProfile, {
+      visibility_scope: "private",
+      searchable_fields: ["name"],
+    }),
+    false,
+  );
+});
+
+test("preview never fabricates values missing from the current context", () => {
+  const rows = previewDirectoryRows(
+    {
+      visibility_scope: "platform",
+      searchable_fields: ["name", "location", "business_types", "products"],
+    },
+    { legalName: "Acme Manufacturing", businessTypes: "OEM" },
+  );
+  assert.equal(rows[0].value, "Acme Manufacturing");
+  assert.equal(rows[0].available, true);
+  assert.equal(rows[1].available, false);
+  assert.match(rows[1].value, /未提供/);
+  assert.equal(rows[2].value, "OEM");
+  assert.equal(rows[2].available, true);
+  assert.equal(rows[3].available, false);
+  assert.match(rows[3].value, /产品目录/);
+});
+
+test("viewer field edits are ignored", () => {
+  const viewer = readyState("viewer");
+  assert.deepEqual(setDirectoryFields(viewer, ["name", "location"]), viewer);
+  assert.deepEqual(setDirectoryVisibility(viewer, "platform"), viewer);
+  assert.deepEqual(toggleDirectoryField(viewer, "location"), viewer);
+});
+
+test("editor field changes are normalized and toggle correctly", () => {
+  let state = readyState("owner");
+  state = setDirectoryFields(state, ["products", "name", "products"]);
+  assert.deepEqual(state.draft.searchable_fields, ["name", "products"]);
+
+  state = toggleDirectoryField(state, "location");
+  assert.deepEqual(state.draft.searchable_fields, ["name", "location", "products"]);
+
+  state = toggleDirectoryField(state, "name");
+  assert.deepEqual(state.draft.searchable_fields, ["location", "products"]);
+});

@@ -1,0 +1,294 @@
+"use client";
+
+import {
+  Alert,
+  App as AntApp,
+  Button,
+  Card,
+  Checkbox,
+  Descriptions,
+  Flex,
+  Modal,
+  Radio,
+  Space,
+  Spin,
+  Tag,
+  Typography,
+} from "antd";
+import { useEffect, useRef, useState } from "react";
+import { apiErrorMessage, apiFetch } from "@/lib/api";
+import {
+  DIRECTORY_FIELDS,
+  DIRECTORY_FIELD_LABELS,
+  type DirectoryApi,
+  type DirectoryField,
+  type DirectoryPayload,
+  type DirectoryProfile,
+  type DirectoryState,
+  type DirectoryVisibility,
+  canEditDirectoryProfile,
+  initialDirectoryState,
+  loadDirectoryState,
+  needsDirectoryConfirmation,
+  previewDirectoryRows,
+  saveDirectoryState,
+  setDirectoryFields,
+  setDirectoryVisibility,
+  validateDirectoryDraft,
+} from "@/lib/directory-disclosure";
+
+const directoryApi: DirectoryApi = {
+  load: (enterpriseId) =>
+    apiFetch<DirectoryProfile>(
+      `workbench/directory-profile?enterprise_id=${encodeURIComponent(enterpriseId)}`,
+    ),
+  save: (payload: DirectoryPayload) =>
+    apiFetch<DirectoryProfile>("workbench/directory-profile", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+};
+
+interface DirectoryDisclosureCardProps {
+  enterpriseId: string | null;
+  legalName?: string | null;
+  businessTypes?: string | null;
+  role: string | null | undefined;
+}
+
+function fieldTags(fields: readonly DirectoryField[]) {
+  if (!fields.length) return <Typography.Text type="secondary">未选择</Typography.Text>;
+  return (
+    <Space size={[4, 4]} wrap>
+      {fields.map((field) => (
+        <Tag key={field}>{DIRECTORY_FIELD_LABELS[field]}</Tag>
+      ))}
+    </Space>
+  );
+}
+
+export function DirectoryDisclosureCard({
+  enterpriseId,
+  legalName,
+  businessTypes,
+  role,
+}: DirectoryDisclosureCardProps) {
+  const { message } = AntApp.useApp();
+  const [state, setState] = useState<DirectoryState>(() => initialDirectoryState(role));
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const requestRef = useRef(0);
+  const contextKey = `${enterpriseId ?? ""}:${role ?? ""}`;
+
+  function startLoad() {
+    if (!enterpriseId) return;
+    const requestId = ++requestRef.current;
+    void loadDirectoryState(directoryApi, enterpriseId, role, apiErrorMessage).then((next) => {
+      if (requestRef.current !== requestId) return;
+      setState(next);
+      setLoadedKey(contextKey);
+    });
+  }
+
+  useEffect(() => {
+    if (!enterpriseId) return;
+    const requestId = ++requestRef.current;
+    let active = true;
+    void loadDirectoryState(directoryApi, enterpriseId, role, apiErrorMessage).then((next) => {
+      if (!active || requestRef.current !== requestId) return;
+      setState(next);
+      setLoadedKey(contextKey);
+    });
+    return () => {
+      active = false;
+      requestRef.current += 1;
+    };
+  }, [enterpriseId, role, contextKey]);
+
+  if (!enterpriseId) return null;
+
+  const reload = () => {
+    setState((current) => ({
+      ...current,
+      phase: "loading",
+      canEdit: canEditDirectoryProfile(role),
+      error: "",
+    }));
+    startLoad();
+  };
+
+  const stale = loadedKey !== contextKey;
+  const phase = stale ? "loading" : state.phase;
+  const validation = validateDirectoryDraft(state.draft);
+  const previewRows = previewDirectoryRows(state.draft, { legalName, businessTypes });
+
+  async function persist() {
+    if (!enterpriseId) return;
+    setConfirmOpen(false);
+    setState((current) => ({ ...current, saving: true, error: "" }));
+    const next = await saveDirectoryState(directoryApi, enterpriseId, state, apiErrorMessage);
+    setState(next);
+    if (next.error) message.error(next.error);
+    else message.success("披露设置已保存");
+  }
+
+  function handleSave() {
+    if (!state.canEdit || validation) return;
+    if (needsDirectoryConfirmation(state.profile, state.draft)) {
+      setConfirmOpen(true);
+      return;
+    }
+    void persist();
+  }
+
+  let body;
+  if (phase === "loading") {
+    body = (
+      <div style={{ padding: 24, textAlign: "center" }}>
+        <Spin />
+      </div>
+    );
+  } else if (phase === "forbidden") {
+    body = (
+      <Alert
+        type="warning"
+        showIcon
+        message="当前账号没有查看或修改企业披露的权限。"
+        description={state.error || undefined}
+      />
+    );
+  } else if (phase === "error") {
+    body = (
+      <Flex vertical gap="middle" style={{ width: "100%" }}>
+        <Alert type="error" showIcon message="企业披露设置加载失败" description={state.error} />
+        <Button onClick={reload}>重试</Button>
+      </Flex>
+    );
+  } else if (!state.canEdit) {
+    body = (
+      <Flex vertical gap="middle" style={{ width: "100%" }}>
+        <Alert type="info" showIcon message="当前角色为查看者，只能查看披露设置。" />
+        <Descriptions column={1} size="small">
+          <Descriptions.Item label="可见范围">
+            {state.draft.visibility_scope === "platform" ? "平台企业搜索可见" : "仅本企业可见"}
+          </Descriptions.Item>
+          <Descriptions.Item label="可披露字段">{fieldTags(state.draft.searchable_fields)}</Descriptions.Item>
+        </Descriptions>
+      </Flex>
+    );
+  } else {
+    body = (
+      <Flex vertical gap="middle" style={{ width: "100%" }}>
+        <div className="invite-field">
+          <Typography.Text strong>可见范围</Typography.Text>
+          <Radio.Group
+            value={state.draft.visibility_scope}
+            onChange={(event) =>
+              setState((current) =>
+                setDirectoryVisibility(current, event.target.value as DirectoryVisibility),
+              )
+            }
+            options={[
+              { value: "private", label: "仅本企业可见（私有）" },
+              { value: "platform", label: "平台企业搜索可见" },
+            ]}
+          />
+          <Typography.Text type="secondary">
+            {state.draft.visibility_scope === "platform"
+              ? "平台内其他企业可在企业搜索中找到本企业，并且只能看到下方勾选的字段。"
+              : "私有状态下，平台搜索不会展示本企业；下方勾选的字段也不会对外披露。"}
+          </Typography.Text>
+        </div>
+
+        <div className="invite-field">
+          <Typography.Text strong>可披露字段</Typography.Text>
+          <Checkbox.Group
+            value={state.draft.searchable_fields}
+            onChange={(values) =>
+              setState((current) =>
+                setDirectoryFields(current, values.map((value) => String(value))),
+              )
+            }
+            options={DIRECTORY_FIELDS.map((field) => ({
+              value: field,
+              label: DIRECTORY_FIELD_LABELS[field],
+            }))}
+          />
+          <Typography.Text type="secondary">
+            平台可见时必须包含企业名称；所在地区、业务类型、产品目录由用户逐项选择，默认不新增勾选。
+          </Typography.Text>
+        </div>
+
+        {validation && <Alert type="warning" showIcon message={validation} />}
+        {state.error && <Alert type="error" showIcon message="保存失败" description={state.error} />}
+
+        <Space wrap>
+          <Button
+            type="primary"
+            loading={state.saving}
+            disabled={Boolean(validation)}
+            onClick={handleSave}
+          >
+            保存披露设置
+          </Button>
+          {state.profile?.updated_at && (
+            <Typography.Text type="secondary">
+              最近更新：{new Date(state.profile.updated_at).toLocaleString()}
+            </Typography.Text>
+          )}
+        </Space>
+
+        <div className="content-panel" style={{ padding: 16 }}>
+          <Flex vertical gap="small" style={{ width: "100%" }}>
+            <Typography.Text strong>平台内其他企业会看到</Typography.Text>
+            {state.draft.visibility_scope === "private" ? (
+              <Typography.Text type="secondary">
+                当前为私有，平台企业搜索不会展示本企业。
+              </Typography.Text>
+            ) : previewRows.length ? (
+              <Descriptions column={1} size="small">
+                {previewRows.map((row) => (
+                  <Descriptions.Item key={row.field} label={row.label}>
+                    <Typography.Text type={row.available ? undefined : "secondary"}>
+                      {row.value}
+                    </Typography.Text>
+                  </Descriptions.Item>
+                ))}
+              </Descriptions>
+            ) : (
+              <Typography.Text type="secondary">尚未选择任何可披露字段。</Typography.Text>
+            )}
+            <Typography.Text className="page-note">
+              不会披露：成员、文件、联系方式、内部备注，以及未勾选的字段。
+            </Typography.Text>
+          </Flex>
+        </div>
+      </Flex>
+    );
+  }
+
+  return (
+    <>
+      <Card title="企业披露" style={{ marginTop: 24 }}>
+        {body}
+      </Card>
+      <Modal
+        title="确认扩大企业披露范围"
+        open={confirmOpen}
+        onCancel={() => setConfirmOpen(false)}
+        onOk={() => void persist()}
+        confirmLoading={state.saving}
+        okText="确认保存"
+        cancelText="取消"
+      >
+        <Typography.Paragraph>
+          保存后，平台内其他企业在搜索本企业时可看到以下字段：
+        </Typography.Paragraph>
+        {fieldTags(state.draft.searchable_fields)}
+        <Typography.Paragraph className="page-note">
+          成员、文件、联系方式、内部备注不会披露；撤回为私有时可直接保存。
+        </Typography.Paragraph>
+      </Modal>
+    </>
+  );
+}
