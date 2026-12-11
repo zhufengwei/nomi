@@ -742,7 +742,7 @@ PART B contains runnable `DO` blocks that raise with counts and samples and abor
 
 The backfills in PART D are real `INSERT`/`UPDATE` statements, executed only after the prechecks in the same migration:
 
-- D.1 owner backfill uses a window count over distinct candidates and writes only when exactly one exists; then `CHECK` is added `NOT VALID` and `VALIDATE` fails the migration if any row was missed.
+- D.1 owner backfill uses a window count over distinct candidates and writes only when exactly one exists. It runs in stage 1 and does **not** add the CHECK (the legacy adapter still creates NULL-owner enterprise assets); D.1a re-runs the same deterministic update in stage 3 over the interim rows, fails closed if any enterprise-owned row is still unresolved, and only then adds `CHECK ... NOT VALID` and `VALIDATE` (see §11.13).
 - D.2 metadata backfill writes only the single distinct pair.
 - D.3 scan-state backfill maps only the recognized pairs (see §11.2.1); unknown pairs become `unknown/unavailable`; no attachment and no live job becomes `not_scanned/unavailable`; a live queued/submitted job becomes `pending/unavailable`; `sha256 IS NULL` can never become clean; `ON CONFLICT DO NOTHING` makes reruns idempotent with stable counts.
 
@@ -885,6 +885,8 @@ The bootstrap schema already has `UNIQUE (file_asset_id, version_no)` on `file_a
 | M4-1 reconciliation SQL | DDL PART G; §11.7 | **CLOSED** (query draft) |
 | N3 version sequence unique | existing bootstrap constraint `UNIQUE (file_asset_id, version_no)`, B.7; §11.8 | **CLOSED** (no duplicate index); NOT RUN |
 | L1/L2/L3 legacy naming/trigger cleanup | Tracked in §11.1 residual and §11.10; not renamed here | **OPEN (tracked)** |
+| CLAUDE-PR8-STAGE-COMPATIBILITY-REPAIR-001 P1: `ck_file_asset_owner_required` added in PART D together with the stage-1 backfill, while the legacy adapter inserts `enterprise_owned` assets without an owner; §11.13's stage table never placed the CHECK and did not cover stage 1–2 interim rows | DDL D.1/D.1a; §11.13 (stage matrix, owner-CHECK timing, no-write-window proof, migration-order test matrix) | **DESIGN CLOSED**; NOT RUN |
+| CLAUDE-PR8-STAGE-COMPATIBILITY-REPAIR-001 P2: F.4b/F.5 skipped absent objects with `CONTINUE WHEN to_regclass(...) IS NULL` / `IF to_regclass(...) IS NOT NULL` | DDL F.4b/F.5 required-object preflight; §11.13 | **DESIGN CLOSED**; NOT RUN |
 
 ### 11.10 Additional PostgreSQL 16 tests (all NOT RUN)
 
@@ -1038,18 +1040,83 @@ A single migration cannot both install the guards/revokes and keep the legacy ru
 
 - **Stage 0 (prerequisite, outside this design PR):** the controlled bootstrap creates `nomi_scanner` and `nomi_operator` (the current script creates only migration/runtime/maintenance), injects credentials from the secret manager, and runs a fresh-install test that PART A passes. Without stage 0, the migration fails closed with `required roles missing`.
 
-| Stage | Objects enabled | Code state | Failure if applied early |
+Stage 1 is schema, functions and new-object ACL only. Stage 2 is a DDL-free application/scanner release. Stage 3 is the guard/revoke/cutover migration. Every PART C/D/E/F object belongs to exactly one stage:
+
+| Stage | What is enabled | Code state | Failure if applied early |
 |---|---|---|---|
-| 1 | session table, canonical state, dispatch proof, authorization table, completion/enqueue/claim/verdict/repair functions, additive columns, PART F grants for new objects | legacy upload and callback still run as `nomi_runtime` | none |
-| 2 | API creates sessions and calls `nomi_complete_upload_session` / `nomi_enqueue_scan_job`; the trusted scanner service connects as `nomi_scanner`, claims with `nomi_claim_scan_jobs` and applies verdicts with the returned nonce; product image binds the returned target | new writers live; legacy rows still readable | session/scanner path unused |
-| 3 | `trg_guard_file_asset_owner`, `trg_guard_scan_job_terminal_state`, `trg_guard_scan_job_insert_delete`, PART F revokes and F.4 assertions | legacy inserts/callback no longer used | E.1/E.5a/E.5b make legacy path 500/42501; revokes make it 42501 |
+| 1 | every PART C additive object (C.1–C.6), the D.1–D.3 deterministic backfills over pre-existing rows, the PART E objects that do not replace an existing trigger body (E.3a, E.4, E.5, E.5c–E.5e, E.7, E.8, E.9a–E.9d, E.10 function, E.11), and the PART F grants for new objects (F.2, F.3, F.3a, F.3b) | legacy upload and callback still run as `nomi_runtime`; no application code calls the new functions | none — every object is additive or lives on a new table |
+| 2 | no DDL (deploy order only) | API creates sessions and calls `nomi_complete_upload_session`/`nomi_enqueue_scan_job`; the trusted scanner service connects as `nomi_scanner`, claims and applies verdicts; product media binds the returned target. The legacy adapter remains the fallback for paths not yet migrated | — |
+| 3 | E.1, E.2, the E.3 digest triggers, E.4b, the E.6 function replacement, the E.10 trigger, D.1a interim owner re-backfill, `ck_file_asset_owner_required`, all PART F revokes on pre-existing tables (F.1a/F.1/F.1b), F.4/F.4b, F.5 | the legacy adapter and direct callback writes are removed in the same release | E.1/E.2/E.5a/E.5b/E.6 reject the legacy path (500/42501); the revokes raise 42501 |
+
+Object-level mapping (the active writer at each stage is why the object belongs there):
+
+| Object | Stage | Active caller at that stage | Column / state | Failure if enabled early |
+|---|---|---|---|---|
+| C.1 `upload_session` (+ indexes) | 1 | none; API from stage 2 | empty table | none |
+| C.2 `file_asset.owner_enterprise_id`, FK, index | 1 | D.1 backfill; E.4/E.9b | nullable; populated only where provenance proves one owner | none |
+| C.3 version `original_name`/`detected_mime_type` | 1 | D.2; E.4 | nullable | none |
+| C.4 `file_asset_version_scan_state` | 1 | D.3; E.4/E.5 | seeded from attachment history | none |
+| C.5/C.5a job version binding and lease columns | 1 | legacy adapter + new functions | additive | none |
+| C.5b `scan_job_dispatch_proof` | 1 | none; scanner from stage 2 | empty | none |
+| C.5c/C.5c2 authorization tables | 1 | E.9 repairs only | empty | none |
+| C.5d audit columns | 1 | E.8 | nullable | none |
+| C.6 relation target CHECK + 3 unique indexes | 1 | legacy relation inserts (`workbench_files.py:606`, `workbench_product_media.py:354`) | existing rows pass B.5/B.6; both writers insert exactly one target (§9.5) | B.5/B.6 abort before the CHECK |
+| D.1 owner backfill | 1 | migration | pre-existing provable rows only | none |
+| D.2 version metadata backfill | 1 | migration | one distinct pair per version | B.2 aborts |
+| D.3 canonical scan-state backfill | 1 | migration | one distinct status pair per version | B.3 aborts |
+| D.1a interim owner re-backfill + preflight | 3 | migration, immediately before the CHECK | covers assets created in stages 1–2 | none; it is the repair for them |
+| E.1 function + `trg_guard_file_asset_owner` | 3 | SECURITY DEFINER writers | owner always set by E.4/E.9b | legacy INSERT without owner rejected |
+| E.2 function + `trg_file_asset_version_immutable` | 3 | E.4/E.9c | versions immutable outside controlled paths | legacy UPDATE/DELETE rejected |
+| E.3 digest triggers | 3 | legacy + new writes | legacy writes `sha256`; B.4 proves no NULL gap | legacy INSERT without digest rejected |
+| E.3a session guard | 1 | E.4 from stage 2 | intent columns frozen after insert | none |
+| E.4 completion | 1 | none; API from stage 2 | asset, version, state, attachment and job in one transaction; owner set | none |
+| E.4b revision binding | 3 | legacy callback (does not touch `revision_id`) | NULL → one revision, one-way | legacy UPDATE unaffected |
+| E.5 verdict writer | 1 | none; scanner from stage 2 | canonical verdict only | none |
+| E.5a/E.5b job guards | 3 | legacy callback inserts/updates jobs | terminal/insert/delete guards | legacy callback rejected |
+| E.5c/E.5d/E.5e enqueue/claim/fail | 1 | none; stage 2 | version-scoped key, nonce lease | none |
+| E.6 function replacement | 3 | legacy product-image bind until cutover | requires canonical owner and clean/available canonical state | rejects a valid legacy bind: legacy rows have NULL owner and no canonical row in stages 1–2 |
+| E.7 reader view | 1 | readers | reads owner/state (NULL before backfill) | none |
+| E.8 + E.9a–E.9d | 1 | maintenance | audit + owner/version/state repair | none |
+| E.10 function + trigger | 3 | relation writers | shared-target guard | legacy writers verified in §9.5 |
+| E.11 membership writers | 1 | none until the membership cutover | writer-function-only ACL | none |
+| F.2 maintenance grants | 1 | operators (E.9) | SELECT + repair EXECUTE + membership DELETE | none; required for the stage-3 repair path |
+| F.3/F.3a/F.3b scanner/PUBLIC/default ACL | 1 | scanner from stage 2 | scanner has no table privileges; PUBLIC none; default ACL hardened | none |
+| F.1a/F.1/F.1b revokes | 3 | — | runtime loses asset/version/job/attachment/membership writes | legacy path 42501 |
+| F.4/F.4b/F.5 | 3 | deployment gate | final ACL asserted; every required object must exist | mismatch/false failure |
+
+F.4b and F.5 assert the complete stage-3 state; they are not run against stages 1–2. During stages 1–2 the deployment gate is the new-object subset only (upload_session, dispatch proof, maintenance tables, E.11 writers, function EXECUTE grants, PUBLIC revokes), which is also what F.5b checks.
+
+**Owner CHECK timing (P1 repair).** `ck_file_asset_owner_required` is deliberately not part of stage 1. The legacy adapter (`supplier_attachments.py:405`) inserts `ownership_scope='enterprise_owned'` without `owner_enterprise_id`, so adding the CHECK with the column would make every legacy enterprise upload fail in stages 1–2. The chosen repair is deferred backfill plus constraint, with the interim rows handled explicitly:
+
+1. **Stage 1, D.1:** backfill only pre-existing provable rows; no CHECK. B.1 already aborted the migration if any pre-existing `enterprise_owned` asset did not have exactly one distinct candidate owner.
+2. **Stages 1–2:** the legacy adapter may continue to create `enterprise_owned` assets with a NULL owner. These are not ignored: every legacy enterprise upload also writes one projection that carries the enterprise (`supplier_application_attachment` → `supplier_application.enterprise_id`, a relation row → enterprise/factory/product, or `product_image.enterprise_id`), so each interim asset has exactly one candidate in the D.1 candidate set.
+3. **Stage 3 preflight (D.1a):** in the same transaction as the constraint, re-run the D.1 deterministic query over all `enterprise_owned` rows, including assets created during stages 1–2. Then assert `count(*) = 0` for `ownership_scope='enterprise_owned' AND owner_enterprise_id IS NULL`. If any row has zero candidates or more than one distinct candidate, the transaction aborts with the count; the operator resolves the row with `nomi_repair_file_asset_owner` (E.9b, a human decision with audit) and retries. No default owner is ever chosen.
+4. **Stage 3 constraint:** `ALTER TABLE file_asset ADD CONSTRAINT ck_file_asset_owner_required ... NOT VALID` followed by `VALIDATE CONSTRAINT`, in the same transaction. The `NOT VALID` + `VALIDATE` split avoids a full-table scan under the ADD lock while still validating every existing row before commit.
+5. **Applicant-owned rows** keep `owner_enterprise_id = NULL` at every stage; the CHECK predicate only constrains `ownership_scope='enterprise_owned'`.
+
+**No-write-window proof.** Before stage 3 starts, the deployment gate requires the legacy adapter that inserts `file_asset`/`file_asset_version` directly to be gone, so after that gate the only writers that can create an `enterprise_owned` row are E.4 (completion, sets `owner_enterprise_id` in the same INSERT) and E.9b (repair, sets it explicitly). `ADD CONSTRAINT` takes `ACCESS EXCLUSIVE` on `file_asset` and holds it through `VALIDATE` and COMMIT: a writer transaction that began earlier is either already committed (and is covered by the D.1a backfill/preflight) or blocks until commit and is then evaluated against the active CHECK. Therefore no interval exists in which a legacy-shaped `enterprise_owned` insert can commit without an owner. A compatibility dual-write (teaching the legacy adapter to set the owner) was rejected for this design because it requires changing the legacy business code outside the migration; if the implementation PR chooses dual-write instead, D.1a and the preflight are still mandatory for rows written by old processes that were in flight or deployed late during stage 3.
 
 Legacy compatibility rules (caller-by-caller matrix: §9.5):
 
-- Stage 1 and 2 keep `nomi_runtime` INSERT on `file_asset`/`file_asset_version` and the legacy application adapter. The E.1/E.2/E.5a/E.5b triggers are created only in stage 3.
+- Stage 1 and 2 keep `nomi_runtime` INSERT on `file_asset`/`file_asset_version` and the legacy application adapter. The E.1/E.2/E.3/E.4b/E.5a/E.5b/E.6/E.10 guards are created or replaced only in stage 3.
 - The legacy attachment adapter no longer inserts a job row directly in stage 3; it calls `nomi_enqueue_scan_job`, which computes the same version-scoped idempotency key and validates the version/attachment pair as migration. Existing rows keep their historical attachment-based key; the partial unique index still arbitrates.
 - The legacy callback handler must stop writing the job directly. The provider callback terminates at the trusted callback service, which holds the `nomi_scanner` credential; the API runtime must not receive that credential. The service verifies the provider signature/MAC and calls `nomi_apply_scan_verdict` with the nonce from its claim. If the deployment cannot separate the callback service from the API, the design is not satisfied: a runtime credential holder could act as the scanner.
 - Emergency handling after stage 3 is forward-only: the reviewed repair functions in E.9 are the only manual write path; this design does not add a trigger-disable or downgrade path.
+
+**Migration-order test matrix (DESIGN ONLY — NOT RUN).** Each row is a required implementation test. None has been executed, and none may run against a production or pre-existing database; only a disposable isolated PostgreSQL 16 instance is permitted, and the test database must carry the `_test` suffix plus the explicit disposable opt-in used by PR #13.
+
+| ID | Stage | Scenario | Expected result |
+|---|---|---|---|
+| MO-1 | 1 | Legacy enterprise and applicant attachment upload walk the unmodified `supplier_attachments.py` path | both succeed; no trigger/constraint rejection; enterprise asset keeps NULL owner; applicant asset keeps NULL owner |
+| MO-2 | 1 | Legacy product-image chain (`workbench_product_media.py` insert + relation) | succeeds; C.6 CHECK passes; the pre-E.6 trigger body still governs (canonical state not required yet) |
+| MO-3 | 1 | D.2/D.3 re-run over unchanged data | idempotent: zero rows changed |
+| MO-4 | 2 | New session upload: E.4 completion + E.5c enqueue + scanner claim + E.5 verdict, both purposes | asset owner set atomically; canonical state ends clean/available; session consumed exactly once; product-image bind succeeds against canonical state |
+| MO-5 | 2 | D.1a candidate query over the MO-1 interim rows | every enterprise-owned interim asset resolves to exactly one candidate; applicant-owned rows are untouched |
+| MO-6 | 3 | Fail-closed preflight with an interim `enterprise_owned` asset that has no candidate (or two) | Stage 3 transaction aborts with the count; E.9b repair with authorization+audit resolves it; retry passes |
+| MO-7 | 3 | Legacy-style `INSERT INTO file_asset` with `ownership_scope='enterprise_owned'` and NULL owner after cutover | rejected by E.1 and by the CHECK if the trigger is bypassed; no row commits |
+| MO-8 | 3 | Applicant-owned asset with NULL owner before and after the CHECK | allowed at every stage; `VALIDATE` succeeds on it |
+| MO-9 | 3 | Legacy direct job insert/update and legacy attachment insert after the revokes | 42501 from the grant layer, or the E.5a/E.5b guard error if a grant is restored; F.4b and F.5 pass only with the controlled writers in place |
+| MO-10 | 3 | F.4b/F.5 run with one required table or function renamed/dropped | the gate raises the missing-object exception; it must not pass by skipping the object |
 
 ### 11.14 P1-3 repair — upload-session purpose and target binding
 
@@ -1088,7 +1155,7 @@ Target ownership matrix:
 
 | P2 item | Old problem | Fix (DDL) | PR #6 evidence |
 |---|---|---|---|
-| 1. Trigger/revoke deployment order | E.1 INSERT guard and F revokes would break the live legacy upload path | E.1 and F staged rollout; E.1 trigger created only in stage 3 (§11.13) | `workbench_files.py:319-337` (runtime legacy insert path); `scanner_callbacks.py:21-199` |
+| 1. Trigger/revoke deployment order | E.1 INSERT guard and F revokes would break the live legacy upload path | E.1 and F staged rollout; E.1 trigger and `ck_file_asset_owner_required` created only in stage 3, after D.1a re-backfill and preflight (§11.13) | `workbench_files.py:319-337` (runtime legacy insert path); `scanner_callbacks.py:21-199` |
 | 2. Enqueue key / callback attachment | `enqueue_scan_job` key still contained `attachment_id`; callback required it | E.4 version-scoped key with `attachment_id = NULL`; E.5 callback contract (optional, must match when present) | `storage/scan_jobs.py:23-51`; `scanner_callbacks.py:21-27` |
 | 3. Legacy projection | Only `pending_validation` rows were updated; `legacy_unverified` drifted | E.5 projection: malicious quarantines all non-deleted; clean/error updates `pending_validation` + `legacy_unverified` | `0003_attachment_metadata.py:119-131` (real statuses) |
 | 4. B.4 NULL digest | B.4 aborted every `not_scanned` legacy row with NULL digest | B.4 digest policy split by job/non-`not_scanned`; §9.6 unified | `0003` legacy rows; `0006` job digest |
@@ -1501,7 +1568,7 @@ All four treat `p_actor_account_id` as an application-layer assertion, not authe
 
 ### 11.28 Backfill preview contract (read-only; CLAUDE-DESIGN-005/006)
 
-**Status: DESIGN DEFINED — NOT RUN.** PART D (D.1–D.3) writes directly; it has no dry-run switch. Tests 99/102 must use the read-only preflight defined here instead of assuming a migration feature that does not exist.
+**Status: DESIGN DEFINED — NOT RUN.** PART D (D.1–D.3 in stage 1, D.1a in stage 3) writes directly; it has no dry-run switch. Tests 99/102 must use the read-only preflight defined here instead of assuming a migration feature that does not exist.
 
 **Artifact.** `docs/architecture/ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql`. It is not Alembic-managed, is never called by the migration, and must not run in production. Run it against a database already at the migration baseline:
 
@@ -1539,7 +1606,7 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 
 **D.3 mapping is authoritative.** The preview reproduces the mapping table, including: `pending`+`pending_validation` → `pending/unavailable`; `error`+`pending_validation` → `error/unavailable`; `error`+`rejected` and `error`+`deleted` → `unknown/unavailable`; `infected`+any recognized projection → `infected/quarantined`; unrecognized pairs → `unknown/unavailable`; NULL digest → `not_scanned`; conflicting pairs → `unknown`; no attachment with a live job → `pending`; no attachment without one → `not_scanned`. `source_mapping` makes the two error→unknown rows observable; no test may claim that every legacy `error` row becomes canonical `error`.
 
-**Parity and partitions.** The candidate/update predicates above are copied from D.1–D.3; `precheck_multiple_pairs` mirrors the B.2 blocker predicate. D.1–D.3 (and B.2) and the preview must change in the same commit; the preview is not an independent algorithm and may not diverge. Each stage's classes are mutually exclusive and cover its scope:
+**Parity and partitions.** The candidate/update predicates above are copied from D.1–D.3; the owner predicate is also reused unchanged by the stage-3 D.1a re-run. `precheck_multiple_pairs` mirrors the B.2 blocker predicate. D.1–D.3, D.1a (and B.2) and the preview must change in the same commit; the preview is not an independent algorithm and may not diverge. Each stage's classes are mutually exclusive and cover its scope:
 - `owner.scope_null_owner = owner.updatable + owner.conflict + owner.no_candidate`; `owner.precheck_*` is a separate B.1 view over **all** enterprise-owned rows and does not overlap that partition.
 - `version_metadata.scope_missing_metadata = version_metadata.updatable + version_metadata.conflict + version_metadata.no_candidate + version_metadata.partial_metadata`. `conflict` counts only rows where both fields are NULL, so it cannot overlap `partial_metadata`.
 - `version_metadata.precheck_multiple_pairs` is a separate B.2 view over **all** versions (distinct `file_asset_version_id` with more than one distinct legacy `(file_name, detected_mime_type)` pair, `deleted_at IS NULL`), mirroring the B.2 blocker. It is deliberately outside the D.2 partition: a version with exactly one NULL metadata field **and** multiple pairs is counted in both `partial_metadata` and `precheck_multiple_pairs`. That overlap is the point — the partition answers "what does D.2 touch", while this metric answers "what will B.2 block". It is not added to any partition equation, and existing `conflict` semantics are unchanged.

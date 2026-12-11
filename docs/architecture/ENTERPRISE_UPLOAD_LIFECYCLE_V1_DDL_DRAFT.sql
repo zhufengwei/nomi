@@ -139,6 +139,22 @@
 --        aggregation and platform review reads; each is classified as canonical
 --        or legacy-projection with its cutover stage.
 --
+-- Stage compatibility repair (CLAUDE-PR8-STAGE-COMPATIBILITY-REPAIR-001, 2026-12-11):
+--   R8-1 the owner CHECK moved out of D.1 into stage-3 D.1a: the deterministic
+--        backfill is re-run over interim NULL-owner assets created by the
+--        legacy adapter in stages 1-2, a fail-closed preflight counts every
+--        remaining enterprise_owned row, and only then is
+--        ck_file_asset_owner_required added NOT VALID and validated. No
+--        default owner is chosen; unresolved rows require E.9b.
+--   R8-2 F.4b and F.5 assert every required table and function exists; the
+--        to_regclass guards that silently skipped absent objects are removed,
+--        so a dropped/renamed stage-3 object fails the gate.
+--   R8-3 E.6 is a replacement of an existing trigger function and is a stage-3
+--        object: its canonical-owner/canonical-state check would reject a valid
+--        legacy product-image bind in stages 1-2. The rollout comment and
+--        design §11.13 record the ordered stage matrix and the migration-order
+--        test matrix (all tests DESIGN ONLY / NOT RUN).
+--
 -- Every test implied by this file is NOT RUN. No database was connected.
 
 -- ===========================================================================
@@ -1063,8 +1079,20 @@ CREATE UNIQUE INDEX uq_file_asset_relation_product
 -- PART D — Deterministic backfills (no min()/max()/arbitrary choice)
 -- ===========================================================================
 -- Run PART B blocks first; they abort the migration on any conflict. Read-only preview: §11.28 / ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql.
+--
+-- STAGE ORDER (PR8-STAGE-COMPATIBILITY-REPAIR-001; see design §11.13):
+--   * D.1, D.2, D.3 run in stage 1. They touch pre-existing rows only and are
+--     idempotent. D.1 deliberately does NOT add a constraint.
+--   * D.1a runs in stage 3, in the same transaction as
+--     ck_file_asset_owner_required. It re-runs the D.1 candidate query over
+--     rows created during stages 1-2 (the legacy adapter still inserts
+--     enterprise_owned assets without an owner) and then fails closed if any
+--     enterprise_owned row remains unresolved.
 
--- D.1 owner backfill: only assets with exactly one distinct candidate owner.
+-- D.1 owner backfill (stage 1): only assets with exactly one distinct
+-- candidate owner. The CHECK is NOT created here: the legacy adapter keeps
+-- inserting enterprise_owned assets without owner_enterprise_id until the
+-- stage-3 cutover, so a stage-1 constraint would break the live upload path.
 WITH candidates AS (
     SELECT a.file_asset_id, sa.enterprise_id
     FROM supplier_application_attachment a
@@ -1100,7 +1128,75 @@ WHERE fa.id = counted.file_asset_id
   AND fa.ownership_scope = 'enterprise_owned'
   AND fa.owner_enterprise_id IS NULL;
 
--- Then require the owner and validate the constraint.
+-- D.1a interim owner re-backfill + fail-closed preflight (STAGE 3 ONLY).
+-- Runs immediately before the constraint, in the same transaction. It covers
+-- every enterprise_owned asset created after stage 1, including rows written
+-- by the legacy adapter during stages 1-2. Every legacy enterprise upload also
+-- writes one projection that carries the enterprise
+-- (supplier_application_attachment -> supplier_application.enterprise_id, a
+-- relation row -> enterprise/factory/product, or product_image.enterprise_id),
+-- so each interim asset has exactly one candidate here. A row with zero or
+-- more than one distinct candidate is NOT defaulted: the transaction aborts and
+-- the operator resolves it with nomi_repair_file_asset_owner (E.9b).
+WITH candidates AS (
+    SELECT a.file_asset_id, sa.enterprise_id
+    FROM supplier_application_attachment a
+    JOIN supplier_application sa ON sa.id = a.application_id
+    WHERE sa.enterprise_id IS NOT NULL
+    UNION
+    SELECT r.file_asset_id, r.enterprise_id
+    FROM file_asset_relation r
+    WHERE r.enterprise_id IS NOT NULL
+    UNION
+    SELECT r.file_asset_id, efr.enterprise_id
+    FROM file_asset_relation r
+    JOIN enterprise_factory_relation efr
+      ON efr.factory_profile_id = r.factory_profile_id
+     AND efr.relation_status = 'active'
+    UNION
+    SELECT r.file_asset_id, p.enterprise_id
+    FROM file_asset_relation r
+    JOIN product p ON p.id = r.product_id
+    UNION
+    SELECT pi.file_asset_id, pi.enterprise_id
+    FROM product_image pi
+), counted AS (
+    SELECT file_asset_id, enterprise_id,
+           count(*) OVER (PARTITION BY file_asset_id) AS candidate_count
+    FROM (SELECT DISTINCT file_asset_id, enterprise_id FROM candidates) d
+)
+UPDATE file_asset fa
+SET owner_enterprise_id = counted.enterprise_id
+FROM counted
+WHERE fa.id = counted.file_asset_id
+  AND counted.candidate_count = 1
+  AND fa.ownership_scope = 'enterprise_owned'
+  AND fa.owner_enterprise_id IS NULL;
+
+DO $$
+DECLARE
+    unresolved bigint;
+BEGIN
+    SELECT count(*) INTO unresolved
+    FROM file_asset
+    WHERE ownership_scope = 'enterprise_owned'
+      AND owner_enterprise_id IS NULL;
+
+    IF unresolved > 0 THEN
+        RAISE EXCEPTION
+            'D.1a: % enterprise_owned asset(s) still have no provable owner; resolve them with nomi_repair_file_asset_owner before stage 3',
+            unresolved;
+    END IF;
+END;
+$$;
+
+-- Stage 3 constraint (same transaction, after D.1a). Applicant-owned rows keep
+-- owner_enterprise_id = NULL at every stage; the predicate only constrains
+-- enterprise-owned rows. ADD CONSTRAINT takes ACCESS EXCLUSIVE and holds it
+-- through VALIDATE and COMMIT, so a concurrent writer either committed before
+-- the D.1a preflight or blocks and is then evaluated against the active CHECK;
+-- the only writer that could produce a violating enterprise_owned row is the
+-- legacy adapter, which the stage-3 deployment gate has removed.
 ALTER TABLE file_asset
     ADD CONSTRAINT ck_file_asset_owner_required
     CHECK (ownership_scope <> 'enterprise_owned' OR owner_enterprise_id IS NOT NULL)
@@ -2600,7 +2696,12 @@ GRANT EXECUTE ON FUNCTION nomi_fail_scan_dispatch(uuid, text, text) TO nomi_scan
 
 
 -- E.6 product-image trigger validated against canonical owner/state, not an
--- attachment. The existing trigger name is reused with a new body. The trigger
+-- attachment. STAGE 3 ONLY (see design §11.13): this CREATE OR REPLACE
+-- replaces the body of the existing 0021 trigger function immediately. Its
+-- canonical-owner + clean/available-canonical-state predicate would reject a
+-- valid legacy product-image bind during stages 1-2 (legacy assets have a NULL
+-- owner and no canonical state row), so it is deployed in the same release as
+-- the product-media cutover, after D.1a. The trigger
 -- also proves the product/model/variant target belongs to the same enterprise;
 -- binding is therefore not the first time target ownership is checked.
 -- detected_mime_type is nullable for legacy versions: the immutable version
@@ -3697,7 +3798,11 @@ BEGIN
         'enterprise_membership_event'
     ]
     LOOP
-        CONTINUE WHEN to_regclass('public.' || protected_table) IS NULL;
+        -- 0018 creates both membership tables; a missing one means the
+        -- migration base is wrong. Do not skip the revoke silently.
+        IF to_regclass('public.' || protected_table) IS NULL THEN
+            RAISE EXCEPTION 'F.1b: required membership table % is missing', protected_table;
+        END IF;
         EXECUTE format(
             'REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER '
             'ON TABLE public.%I FROM nomi_runtime, nomi_scanner, nomi_operator',
@@ -4200,8 +4305,13 @@ BEGIN
         RAISE EXCEPTION 'E.11 writer signature drift: unexpected overload';
     END IF;
 
+    -- Stage 3 requires EVERY protected object to exist. A missing table is a
+    -- failed migration, not a table to skip: silently skipping would let a
+    -- deployment pass the matrix with an object (and its ACL) absent.
     FOREACH protected_table IN ARRAY tables LOOP
-        CONTINUE WHEN to_regclass('public.' || protected_table) IS NULL;
+        IF to_regclass('public.' || protected_table) IS NULL THEN
+            RAISE EXCEPTION 'F.4b: required protected table % is missing', protected_table;
+        END IF;
         FOREACH role_name IN ARRAY roles LOOP
             table_expected := ARRAY[]::boolean[];
             FOREACH privilege_name IN ARRAY privileges LOOP
@@ -4372,12 +4482,63 @@ $$;
 -- hardened to an object allowlist). The compose order is migrate -> db-grants
 -- (this script and F.5) -> api; a failure here aborts db-grants, so the API
 -- never starts with re-opened privileges. Re-run after any grant/role change.
+-- STAGE GATE: this is the STAGE 3 block (design §11.13). Stages 1-2 run only
+-- the new-object subset, because the legacy asset/version/job grants are
+-- intentionally still present until the cutover; running the full block
+-- against a stage-1 schema reports a false failure. The required-object
+-- preflight below is still stage-3 mandatory and never skips an absent object.
 DO $$
 DECLARE
     e11_signature text;
     e11_oid oid;
+    required_table text;
+    required_function text;
     v_schema record;
 BEGIN
+    -- Stage-3 required-object preflight (PR8-STAGE-COMPATIBILITY-REPAIR-001).
+    -- F.5 is the deployment gate for the COMPLETE stage-3 schema. It must not
+    -- pass by skipping an object that is absent or renamed: a missing required
+    -- table or function aborts before any privilege is re-checked. The old
+    -- `IF to_regclass(...) IS NOT NULL` guards turned a dropped upload_session
+    -- or membership writer into a silent pass; they are removed.
+    FOREACH required_table IN ARRAY ARRAY[
+        'public.file_asset',
+        'public.file_asset_version',
+        'public.file_asset_version_scan_state',
+        'public.supplier_attachment_scan_job',
+        'public.supplier_application_attachment',
+        'public.platform_audit_event',
+        'public.upload_session',
+        'public.enterprise_membership',
+        'public.enterprise_membership_event',
+        'public.scan_job_dispatch_proof',
+        'public.maintenance_authorization',
+        'public.maintenance_exception_approval'
+    ] LOOP
+        IF to_regclass(required_table) IS NULL THEN
+            RAISE EXCEPTION 'F.5: required table % is missing', required_table;
+        END IF;
+    END LOOP;
+
+    FOREACH required_function IN ARRAY ARRAY[
+        'public.nomi_complete_upload_session(text, uuid, text, text, bigint, text, text)',
+        'public.nomi_enqueue_scan_job(uuid, uuid, text, uuid, integer)',
+        'public.nomi_apply_scan_verdict(uuid, text, text, text, text, text, text, bigint, text)',
+        'public.nomi_claim_scan_jobs(integer)',
+        'public.nomi_fail_scan_dispatch(uuid, text, text)',
+        'public.nomi_repair_file_asset_owner(uuid, uuid, uuid, text, text, uuid)',
+        'public.nomi_delete_file_asset_version(uuid, uuid, text, text, text)',
+        'public.nomi_repair_scan_state(uuid, text, text, text, text, uuid, text, text)',
+        'public.nomi_write_maintenance_audit(text, text, uuid, text, uuid, uuid, text, jsonb)',
+        'public.nomi_require_maintenance_authorization(text, text)',
+        'public.nomi_guard_enterprise_owner()',
+        'public.nomi_assert_enterprise_owner(uuid)'
+    ] LOOP
+        IF to_regprocedure(required_function) IS NULL THEN
+            RAISE EXCEPTION 'F.5: required function % is missing', required_function;
+        END IF;
+    END LOOP;
+
     -- OWN-045: re-check the schema CREATE boundary after the grant/role script.
     FOR v_schema IN
         SELECT n.oid, n.nspname FROM pg_namespace n
@@ -4437,30 +4598,31 @@ BEGIN
     -- this block is the post-script gate that must fail closed. It runs as the
     -- db-grants step, and compose makes api depend on db-grants, so a failure
     -- blocks API startup. Run it again after every role/grant script change.
-    IF to_regclass('public.upload_session') IS NOT NULL THEN
-        IF NOT has_table_privilege('nomi_runtime', 'upload_session', 'SELECT')
-           OR NOT has_table_privilege('nomi_runtime', 'upload_session', 'INSERT')
-           OR NOT has_column_privilege('nomi_runtime', 'upload_session', 'revoked_at', 'UPDATE')
-        THEN
-            RAISE EXCEPTION 'F.5: runtime lost the upload_session minimum grants';
-        END IF;
-        IF has_table_privilege('nomi_runtime', 'upload_session', 'UPDATE')
-           OR has_table_privilege('nomi_runtime', 'upload_session', 'DELETE')
-           OR has_table_privilege('nomi_runtime', 'upload_session', 'TRUNCATE')
-        THEN
-            RAISE EXCEPTION 'F.5: runtime has a forbidden upload_session table privilege';
-        END IF;
-        IF EXISTS (
-            SELECT 1
-            FROM information_schema.columns c
-            WHERE c.table_schema = 'public'
-              AND c.table_name = 'upload_session'
-              AND c.column_name <> 'revoked_at'
-              AND has_column_privilege(
-                      'nomi_runtime', 'upload_session', c.column_name, 'UPDATE')
-        ) THEN
-            RAISE EXCEPTION 'F.5: runtime regained an upload_session UPDATE column';
-        END IF;
+    -- Existence is asserted by the preflight above. The old
+    -- `IF to_regclass('public.upload_session') IS NOT NULL` wrapper is removed:
+    -- it turned a dropped/renamed session table into a passing deployment.
+    IF NOT has_table_privilege('nomi_runtime', 'upload_session', 'SELECT')
+       OR NOT has_table_privilege('nomi_runtime', 'upload_session', 'INSERT')
+       OR NOT has_column_privilege('nomi_runtime', 'upload_session', 'revoked_at', 'UPDATE')
+    THEN
+        RAISE EXCEPTION 'F.5: runtime lost the upload_session minimum grants';
+    END IF;
+    IF has_table_privilege('nomi_runtime', 'upload_session', 'UPDATE')
+       OR has_table_privilege('nomi_runtime', 'upload_session', 'DELETE')
+       OR has_table_privilege('nomi_runtime', 'upload_session', 'TRUNCATE')
+    THEN
+        RAISE EXCEPTION 'F.5: runtime has a forbidden upload_session table privilege';
+    END IF;
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.columns c
+        WHERE c.table_schema = 'public'
+          AND c.table_name = 'upload_session'
+          AND c.column_name <> 'revoked_at'
+          AND has_column_privilege(
+                  'nomi_runtime', 'upload_session', c.column_name, 'UPDATE')
+    ) THEN
+        RAISE EXCEPTION 'F.5: runtime regained an upload_session UPDATE column';
     END IF;
     IF has_table_privilege('nomi_maintenance', 'file_asset', 'UPDATE')
        OR has_any_column_privilege('nomi_maintenance', 'file_asset', 'UPDATE')
@@ -4484,8 +4646,11 @@ BEGIN
     -- checking only the invite function would accept a deployment where
     -- accept/decline, invitation-revoke or member-update are missing or
     -- drifted, while runtime has already lost direct DML (fail closed).
-    IF to_regclass('public.enterprise_membership') IS NOT NULL THEN
-        FOREACH e11_signature IN ARRAY ARRAY[
+    -- Existence is asserted by the preflight. The old
+    -- `IF to_regclass('public.enterprise_membership') IS NOT NULL` wrapper is
+    -- removed: a dropped/renamed membership table must fail the gate, not skip
+    -- the writer-set check.
+    FOREACH e11_signature IN ARRAY ARRAY[
             'public.nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)',
             'public.nomi_respond_membership_invitation(uuid, uuid, boolean)',
             'public.nomi_revoke_membership_invitation(uuid, uuid, uuid)',
@@ -4590,7 +4755,7 @@ BEGIN
         THEN
             RAISE EXCEPTION 'F.5: PUBLIC can write enterprise_membership';
         END IF;
-    END IF;
+    -- (outer enterprise_membership IF removed; existence is asserted above)
     IF EXISTS (
         SELECT 1
         FROM pg_default_acl d
@@ -4611,26 +4776,35 @@ $$;
 
 -- Rollout ordering (hard gate; see §11.13). A single migration cannot both add
 -- the guard/revokes and keep the legacy runtime path alive:
---   stage 1 (this file's schema/functions except E.1/E.2/E.4b/E.5a/E.5b/E.10/F):
+--   stage 1 (this file's additive schema, D.1-D.3 and the PART E objects that
+--     do not replace an existing trigger body; NOT E.1/E.2/E.3 digest
+--     triggers/E.4b/E.5a/E.5b/E.6/E.10 trigger, NOT D.1a plus the owner CHECK,
+--     NOT the F.1/F.1a/F.1b revokes on pre-existing tables):
 --     create the upload session table, canonical state, dispatch proof,
---     authorization table, completion/enqueue/claim/verdict/repair functions and
---     grants; legacy upload and callback paths continue to run.
---   stage 2 (application/services release):
+--     authorization tables, completion/enqueue/claim/verdict/repair functions,
+--     and grants for new objects; legacy upload and callback paths continue to
+--     run.
+--   stage 2 (application/services release; no DDL):
 --     the supplier attachment upload calls nomi_complete_upload_session with
 --     purpose supplier_application_attachment; product media creates sessions
 --     and binds the returned target; the trusted scanner service uses its own
 --     nomi_scanner credential to claim and apply verdicts. Product/library
---     readers move to the canonical join (E.7); the submit path keeps binding
---     revision_id directly, now guarded by E.4b.
---   stage 3 (forward migration):
---     create trg_guard_file_asset_owner, trg_guard_scan_job_terminal_state,
+--     readers move to the canonical join (E.7).
+--   stage 3 (forward migration; same release as the cutover):
+--     run D.1a interim owner re-backfill and fail-closed preflight, then add
+--     and validate ck_file_asset_owner_required; create
+--     trg_guard_file_asset_owner, trg_file_asset_version_immutable, the E.3
+--     digest triggers, trg_guard_scan_job_terminal_state,
 --     trg_guard_scan_job_insert_delete, trg_guard_attachment_revision_binding
---     and trg_validate_file_asset_relation_target, then apply the attachment
---     projection revokes (F.1a), the remaining revokes, the default-ACL
---     tightening (F.3b) and the F.4 assertions, in the same release as the
---     cutover. F.5 is re-run after migration and after any grant/role script.
--- Enabling E.1/E.4b/E.5a/E.5b/E.10 before the code cutover makes the legacy
--- path fail closed with 500/42501; revoking before the cutover makes it fail
+--     and trg_validate_file_asset_relation_target; replace the E.6 function
+--     body; apply the attachment projection revokes (F.1a), the remaining
+--     revokes, the default-ACL tightening (F.3b) and the F.4 assertions.
+--     F.5 is re-run after migration and after any grant/role script and
+--     asserts every required table/function exists (it no longer skips a
+--     missing object).
+-- Enabling E.1/E.2/E.4b/E.5a/E.5b/E.6/E.10 before the code cutover makes the
+-- legacy path fail closed with 500/42501; adding the owner CHECK before D.1a
+-- rejects valid interim assets; revoking before the cutover makes it fail
 -- with 42501. Every existing writer must have a controlled entry point before
 -- stage 3: asset/version INSERT and scan-job INSERT/DELETE exist only in
 -- nomi_complete_upload_session / nomi_enqueue_scan_job; attachment INSERT only
@@ -4911,12 +5085,14 @@ ORDER BY r.file_asset_id, r.relation_type;
 -- ===========================================================================
 -- Backfill preview (design-only; NOT executed by this migration)
 --
--- PART D (D.1–D.3) writes directly and has no dry-run switch. The read-only
--- preflight is specified in §11.28 of the design document and implemented in
+-- PART D (D.1–D.3 in stage 1, D.1a in stage 3) writes directly and has no
+-- dry-run switch. The read-only preflight is specified in §11.28 of the design
+-- document and implemented in
 -- docs/architecture/ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql.
 -- It reports owner/version-metadata/scan-state candidate, updatable, conflict,
 -- blocker and D.3 mapping-class counts, and writes nothing (REPEATABLE READ
 -- READ ONLY, ROLLBACK). The migration must never call it. Tests 99/100/102
--- use it as a preflight snapshot; its predicates must stay identical to
--- D.1–D.3 and change in the same commit.
+-- use it as a preflight snapshot; its owner predicate is shared by D.1 and the
+-- stage-3 D.1a re-run, so all three must stay identical and change in the same
+-- commit.
 -- ===========================================================================
