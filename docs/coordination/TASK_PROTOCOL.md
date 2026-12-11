@@ -6,7 +6,7 @@
 - 对应 PR：实现交付、代码评论、review、CI 和文件变更证据。
 - 不以聊天窗口、口头转述或本地临时文件替代 GitHub 正式留痕。
 
-Issue #7 的标题与正文是首个产品任务（上传生命周期），其评论时间线同时作为全局主任务板。`README.md` 是长期导航入口；GitHub 评论不支持置顶，不得要求“置顶导航评论”。查找任务时，以最新且 `OWNER` 与当前智能体匹配的 `TASK-ID` 派单为准；同名或他人的 `TASK-ID` 不得误认领。
+Issue #7 的标题与正文是首个产品任务（企业上传与供应商申请解耦），其评论时间线同时作为全局主任务板。`README.md` 是长期导航入口；GitHub 评论不支持置顶，不得要求“置顶导航评论”。查找任务时，以最新且 `OWNER` 与当前智能体匹配的 `TASK-ID` 派单为准；同名或他人的 `TASK-ID` 不得误认领。
 
 GitHub Issue/PR 评论是平铺时间线，不存在“回复某条评论”的嵌套线程。ACK、报告和验收评论均以新评论发布，并在正文引用原派单评论编号。
 
@@ -91,7 +91,7 @@ REVIEWER: ChatGPT
 7. **REJECTED / 退回**：存在必须修复的问题，回到原负责人处理。
 8. **BLOCKED / 阻塞**：依赖、授权、环境或证据缺失，暂不能推进；必须写明阻塞原因和解除条件。
 
-**唯一状态载体**：ACK、报告和验收评论必须包含独立的 `状态: <上述枚举值>` 行（半角冒号）；同一任务以时间最新的带 `状态:` 字段的评论为准。状态字段只能取上述正式枚举值；`SUBMITTED` 仅可作为报告叙述性标签，不得作为状态字段值。旧版 `REVIEW` 等同于 `WAITING_REVIEW`。
+**唯一状态载体**：ACK、报告和验收评论必须包含独立的 `状态: <上述枚举值>` 行（半角冒号）；同一任务以时间最新的带 `状态:` 字段的评论为准。状态字段只能取上述正式枚举值；`SUBMITTED` 仅可作为报告叙述性标签，不得作为状态字段值。旧版 `REVIEW` 等同于 `WAITING_REVIEW`。状态行允许前置列表符号与 Markdown 强调（如 `- **状态:** WAITING_REVIEW`）；机器解析时先剥离行首的 `-`、`*` 和 `**`，再按 `状态: <枚举>` 匹配。最小可复制样例：`状态: ACKNOWLEDGED`。
 
 没有 ACK 不得写成 IN_PROGRESS；没有正式报告不得写成 WAITING_REVIEW；没有独立验收不得写成 ACCEPTED 或 ACCEPTED WITH FOLLOW-UPS。状态字段缺失的评论不改变任务状态。
 
@@ -135,7 +135,7 @@ PR base branch / SHA: <完整 SHA；无 PR 写 N/A>
 TASK-ID:
 OWNER:
 REVIEWER:
-状态: WAITING_REVIEW / BLOCKED
+状态: WAITING_REVIEW
 任务类型:
 执行人:
 PR / 分支: <无 PR 写 N/A>
@@ -154,6 +154,8 @@ CI workflow / run / job: <链接；该 SHA 无 workflow run 时写 NO RUN>
 ~~~
 
 报告必须贴到任务指定 Issue 或 PR Conversation。若没有发现问题，也必须列出实际检查范围和证据；不能只写“完成”。
+
+模板的状态行是单一枚举值，可直接复制；任务被阻塞时把该行整行替换为 `状态: BLOCKED`，不要写成 `WAITING_REVIEW / BLOCKED` 组合。
 
 ## 7. 基线变化与任务转派
 - 每次开始、提交前、验收前重新读取 GitHub 最新 SHA。

@@ -2,13 +2,13 @@
 
 本目录定义 NOMI 项目的团队职责、任务派发、交付验收和当前协作状态。所有执行智能体必须先阅读本手册，再认领或执行任务。
 
-> 版本：v1.1.2（2026-12-11）。PR #14 合并前，按当前派单指定的 PR #14 SHA 读取本目录；派单未指定时读取 PR #14 实时 HEAD 并在 ACK 记录该 SHA；合并后从 `main` 读取。
+> 版本：v1.1.3（2026-12-11）。PR #14 合并前，按当前派单指定的 PR #14 SHA 读取本目录；派单未指定时读取 PR #14 实时 HEAD 并在 ACK 记录该 SHA；合并后从 `main` 读取。
 
 ## 文件导航
 - [TEAM_ROLES.md](./TEAM_ROLES.md)：团队角色、责任边界与禁止事项。
 - [TASK_PROTOCOL.md](./TASK_PROTOCOL.md)：任务编号、派单、ACK、基线冻结、状态流转与交付回执。
 - [ACCEPTANCE_STANDARD.md](./ACCEPTANCE_STANDARD.md)：独立验收、证据等级、任务类型最低证据矩阵、安全边界和通过条件。
-- [PROJECT_STATUS.md](./PROJECT_STATUS.md)：截至 2026-12-11 的 GitHub 状态快照；每个条目带快照时间，动态状态以 GitHub 最新数据为准。
+- [PROJECT_STATUS.md](./PROJECT_STATUS.md)：截至 2026-12-11 的 GitHub 状态快照；文件级快照时间与关键条目时间，动态状态以 GitHub 最新数据为准。
 - [DECISION_LOG.md](./DECISION_LOG.md)：协作治理决策记录；需要追溯治理决定时阅读。
 - [AGENT_STARTUP_PROMPTS.md](./AGENT_STARTUP_PROMPTS.md)：唯一的 canonical 启动检查清单与各角色固定提示词；其他文档引用它，不再重复维护。
 
