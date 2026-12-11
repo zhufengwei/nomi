@@ -6,18 +6,21 @@
 --         ENTERPRISE_UPLOAD_LIFECYCLE_V1.md and referenced by PART D of
 --         ENTERPRISE_UPLOAD_LIFECYCLE_V1_DDL_DRAFT.sql.
 --
--- The migration NEVER calls this file. It writes nothing: the transaction is
--- READ ONLY, and the final ROLLBACK is defensive. It reports the counts the
--- D.1 (owner), D.2 (version metadata) and D.3 (scan state) backfills would
--- affect, plus the D.3 mapping classification, so tests 99/100/102 can assert
--- an executable preflight instead of an assumed "dry-run" switch that the
--- migration does not have.
+-- The migration NEVER calls this file. It writes nothing: every statement is a
+-- pure SELECT/CTE query (no CREATE TEMP TABLE, no side-effecting function, no
+-- explicit lock), the transaction is READ ONLY, and the final ROLLBACK is
+-- defensive. It reports the counts the D.1 (owner), D.2 (version metadata) and
+-- D.3 (scan state) backfills would affect, plus the D.3 mapping
+-- classification, so tests 99/100/102 can assert an executable preflight
+-- instead of an assumed "dry-run" switch that the migration does not have.
 --
 -- Run (preflight only; requires an existing schema at the migration baseline):
 --   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 --     -f docs/architecture/ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql
 --
--- Output: one row per (stage, metric, class), value is bigint.
+-- Exit behavior: with ON_ERROR_STOP=1 any error (including 25006 from a write
+-- attempt, though there is none) exits non-zero; a successful preview exits 0
+-- after ROLLBACK. The output is written to stdout, one row per metric.
 --   stage  : owner | version_metadata | scan_state
 --   metric : see the per-stage blocks below
 --   class  : NULL unless the metric is a classification
@@ -233,7 +236,7 @@ SELECT 'version_metadata', 'updatable', NULL, count(*)::bigint
 FROM version_scoped WHERE both_null AND pair_count = 1
 UNION ALL
 SELECT 'version_metadata', 'conflict', NULL, count(*)::bigint
-FROM version_scoped WHERE pair_count > 1
+FROM version_scoped WHERE both_null AND pair_count > 1
 UNION ALL
 SELECT 'version_metadata', 'no_candidate', NULL, count(*)::bigint
 FROM version_scoped WHERE both_null AND COALESCE(pair_count, 0) = 0

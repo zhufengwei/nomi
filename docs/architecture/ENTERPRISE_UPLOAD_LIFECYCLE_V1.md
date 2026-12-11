@@ -1510,7 +1510,7 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
   -f docs/architecture/ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql
 ```
 
-**Read-only and snapshot semantics.** The script opens `BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY` and ends with `ROLLBACK`. It contains no DDL/DML; any write in that transaction fails (25006), and the rollback is defensive. It takes no explicit table locks and uses one stable MVCC snapshot. The output is a **preflight snapshot**, not a strong-consistency promise for a later backfill. Test 102 asserts equality with the actual backfill only on a quiescent test database; with concurrent writers, only the classification counts are interpretable.
+**Read-only and snapshot semantics.** Every statement is a **pure SELECT/CTE query**: no `CREATE TEMP TABLE`, no write to a temporary or persistent table, no side-effecting function call, and no explicit lock that can change business state. The script opens `BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY` and ends with `ROLLBACK`; the READ ONLY transaction is additional protection, not a substitute for the statement-level review. Any write in that transaction fails (25006), and the rollback is defensive. With `psql -v ON_ERROR_STOP=1`, any error exits non-zero; a successful preview exits 0 after ROLLBACK. It takes no explicit table locks and uses one stable MVCC snapshot. The output is a **preflight snapshot**, not a strong-consistency promise for a later backfill. Test 102 asserts equality with the actual backfill only on a quiescent test database; if data changes between preview and backfill, run the preview again. With concurrent writers, only the classification counts are interpretable.
 
 **Output schema.** One row per `(stage, metric, class)`; `value` is `bigint`.
 
@@ -1525,7 +1525,9 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 | owner | `conflict` / `no_candidate` | NULL | non-updatable NULL-owner rows |
 | version_metadata | `scope_missing_metadata` | NULL | versions missing original_name and/or mime |
 | version_metadata | `updatable` | NULL | D.2 would update (both NULL, one pair) |
-| version_metadata | `conflict` / `no_candidate` / `partial_metadata` | NULL | non-updatable classes |
+| version_metadata | `conflict` | NULL | both NULL and >1 distinct pair (D.2 skips; disjoint from `partial_metadata`) |
+| version_metadata | `no_candidate` | NULL | both NULL and zero pairs |
+| version_metadata | `partial_metadata` | NULL | exactly one of the two fields is NULL (D.2 intentionally skips) |
 | scan_state | `total_versions` | NULL | all versions considered by D.3 |
 | scan_state | `would_insert` / `would_skip_existing` | NULL | D.3 insert vs ON CONFLICT skip |
 | scan_state | `blockers_conflicting_pairs` | NULL | versions with >1 distinct legacy pair |
@@ -1536,18 +1538,23 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 
 **D.3 mapping is authoritative.** The preview reproduces the mapping table, including: `pending`+`pending_validation` → `pending/unavailable`; `error`+`pending_validation` → `error/unavailable`; `error`+`rejected` and `error`+`deleted` → `unknown/unavailable`; `infected`+any recognized projection → `infected/quarantined`; unrecognized pairs → `unknown/unavailable`; NULL digest → `not_scanned`; conflicting pairs → `unknown`; no attachment with a live job → `pending`; no attachment without one → `not_scanned`. `source_mapping` makes the two error→unknown rows observable; no test may claim that every legacy `error` row becomes canonical `error`.
 
-**Parity rule.** The candidate/update predicates above are copied from D.1–D.3. D.1–D.3 and the preview must change in the same commit; the preview is not an independent algorithm and may not diverge.
+**Parity and partitions.** The candidate/update predicates above are copied from D.1–D.3. D.1–D.3 and the preview must change in the same commit; the preview is not an independent algorithm and may not diverge. Each stage's classes are mutually exclusive and cover its scope:
+- `owner.scope_null_owner = owner.updatable + owner.conflict + owner.no_candidate`; `owner.precheck_*` is a separate B.1 view over **all** enterprise-owned rows and does not overlap that partition.
+- `version_metadata.scope_missing_metadata = version_metadata.updatable + version_metadata.conflict + version_metadata.no_candidate + version_metadata.partial_metadata`. `conflict` counts only rows where both fields are NULL, so it cannot overlap `partial_metadata`.
+- `scan_state.would_insert + scan_state.would_skip_existing = scan_state.total_versions`, and the `classification` rows sum to `total_versions`.
 
 **Test 99 — deterministic, zero-write preview.**
-1. Run the preview twice into two files; `diff` must be empty.
-2. The transaction is READ ONLY; assert a write attempt in the same transaction fails.
-3. Assert row counts of `file_asset`, `file_asset_version` and `file_asset_version_scan_state` are unchanged before/after.
-4. Assert the partitions: `owner.updatable + owner.conflict + owner.no_candidate = owner.scope_null_owner`; `version_metadata.updatable + conflict + no_candidate + partial_metadata = scope_missing_metadata`; `scan_state.would_insert + would_skip_existing = total_versions`; the `classification` rows sum to `total_versions`.
+1. Statically confirm the script contains only SELECT/CTE statements — no `CREATE TEMP TABLE`, no DML/DDL, no side-effecting function call.
+2. Run the preview twice into two files; `diff` must be empty.
+3. The transaction is READ ONLY; assert a write attempt in the same transaction fails (25006).
+4. Assert row counts of `file_asset`, `file_asset_version` and `file_asset_version_scan_state` are unchanged before/after, and `alembic_version` is unchanged.
+5. Assert the partitions: `owner.updatable + owner.conflict + owner.no_candidate = owner.scope_null_owner`; `version_metadata.updatable + conflict + no_candidate + partial_metadata = scope_missing_metadata`; `scan_state.would_insert + would_skip_existing = total_versions`; the `classification` rows sum to `total_versions`.
 
 **Test 102 — after fixing the injected cause, preview and backfill agree.**
 1. Run the preview and record `owner.updatable`, `version_metadata.updatable` and `scan_state.would_insert`.
 2. Run PART D on the quiescent database. Assert: the drop in `file_asset` rows with `owner_enterprise_id IS NULL` equals `owner.updatable`; the drop in versions with both metadata fields NULL equals `version_metadata.updatable`; the number of new `file_asset_version_scan_state` rows equals `scan_state.would_insert`.
-3. Rerun the preview: `owner.updatable = 0`, `version_metadata.updatable = 0` for still-missing pairs, `scan_state.would_insert = 0`; rerun PART D writes nothing and leaves values identical.
+3. If the data changed between the preview and PART D, the preview must be rerun; equality is asserted only on a quiescent database and is not a concurrency guarantee.
+4. Rerun the preview: `owner.updatable = 0`, `version_metadata.updatable = 0` for still-missing pairs, `scan_state.would_insert = 0`; rerun PART D writes nothing and leaves values identical.
 
 Tests 100/101 follow the same invariants: after a successful backfill the preview reports `updatable = 0`/`would_insert = 0`, and a failed backfill rollback leaves the preview unchanged.
 
