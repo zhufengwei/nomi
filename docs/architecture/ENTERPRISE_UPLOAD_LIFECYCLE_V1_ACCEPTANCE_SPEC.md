@@ -2,14 +2,12 @@
 
 > **Status: DESIGN-LEVEL ACCEPTANCE SPECIFICATION — NOT IMPLEMENTED, NOT TESTED, NOT MIGRATED.**
 >
-> **Revision 8** — baselines: PR #8 head `72bcfc2` (COORD-011 preview tightening, §11.28) on PR #6
-> `71a1342` (OWN-044). Supersedes revision 7 (`2cf916e`), revision 6 (`d78d612`), revision 5
-> (`f5ae09e`), revision 4 (`c24b927`) and revision 3 (`1ceae75`). Revision 8 incorporates
-> `CHATGPT-COORD-011`'s pre-submission review: the preview is declared and checked as pure SELECT/CTE
-> (no temp tables, no side-effecting functions, no lock), psql `ON_ERROR_STOP` exit behavior is
-> specified, the per-stage classes are mutually exclusive and partition their scope, #99 also asserts
-> `alembic_version` unchanged, #102 re-previews when data changed and claims equality only on a
-> quiescent database, and §7.1 states the explicit no-rebase deployment precondition.
+> **Revision 9** — baselines: PR #8 head `2c49117` (COORD-012/013 B.2 blocker metric, §11.28) on PR #6
+> `71a1342` (OWN-044). Supersedes revision 8 (`4fe4eac`), revision 7 (`2cf916e`), revision 6
+> (`d78d612`), revision 5 (`f5ae09e`), revision 4 (`c24b927`) and revision 3 (`1ceae75`). Revision 9
+> adds the standalone `version_metadata.precheck_multiple_pairs` metric: a B.2 global blocker view over
+> **all** versions, deliberately outside the D.2 partition (it may overlap `partial_metadata`), plus the
+> #99 fixture that proves the overlap and that the partition equations are unchanged.
 >
 > This document does **not** restate or replace the design. It converts the security requirements
 > already described in `ENTERPRISE_UPLOAD_LIFECYCLE_V1.md` (Revision 5 + OWN-029 addendum) and
@@ -17,21 +15,21 @@
 > criteria, and records what is **not** yet covered.
 >
 > **Verified baseline of this revision**
-> - Design head: **`72bcfc2fdf3d0f8088e3b1894e93b129855e5414`**
->   (`design/enterprise-upload-lifecycle-v1`). Design doc **203,913 B**; DDL draft **222,883 B**;
->   read-only preview `ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql` **12,506 B** (all STATUS:
+> - Design head: **`2c4911793bd0eea350436aa9e28fce2097a34613`**
+>   (`design/enterprise-upload-lifecycle-v1`). Design doc **205,605 B**; DDL draft **222,883 B**;
+>   read-only preview `ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql` **13,121 B** (all STATUS:
 >   DESIGN ONLY / NOT EXECUTED)
 > - Parent baseline: PR #6 `fix/nomi-core-acceptance-v1` @ **`71a1342ac4e037726832fcb3749ec7626006d340`**
 >   (PR #8's recorded base is still the merge-base `9de9b20`; the branch tree intentionally does not
 >   vendor PR #6 implementation code — see §7.1)
 > - PR #2 head `4610327fa8f9c47b57696e0370f18be96603bfa2`
-> - Superseded baselines kept only in the delta log (§7): `2ac0611`, `d78d612`, `f5ae09e`, `c24b927`,
->   `dfcb8e2`, `8dcc548`, `87614bd`, `3c0de0f`, `44cd17b`, `50e4e74`
+> - Superseded baselines kept only in the delta log (§7): `72bcfc2`, `2ac0611`, `d78d612`, `f5ae09e`,
+>   `c24b927`, `dfcb8e2`, `8dcc548`, `87614bd`, `3c0de0f`, `44cd17b`, `50e4e74`
 >
 > Scope: enterprise-owned uploads for product media and future enterprise file use cases.
 > References: Issue #7 (product-media decoupling), PR #8 (design proposal), Issue #9 (AUDIT-001).
-> Every § reference and line number below was read from `72bcfc2`, not from an earlier commit.
-> Revision 7 → 8 baseline change is docs-only: PR #8 `2ac0611` → `72bcfc2` touches the design doc and
+> Every § reference and line number below was read from `2c49117`, not from an earlier commit.
+> Revision 8 → 9 baseline change is docs-only: PR #8 `72bcfc2` → `2c49117` touches the design doc and
 > the preview script only (DDL unchanged at 4,922 lines); no existing § or DDL anchor moved.
 > PR #6 remains `71a1342`; the PR #6 file facts in §6 are unchanged.
 
@@ -112,6 +110,10 @@ Revision-8 change: applies COORD-011's pre-submission review — pure SELECT/CTE
 exit behavior, mutually exclusive per-stage partitions, #99 `alembic_version` assertion, #102
 re-preview/quiescent-DB caveat, and the explicit no-rebase deployment precondition. No design semantics
 changed; no test was run.
+Revision-9 change: applies COORD-012/013 — adds `version_metadata.precheck_multiple_pairs` (distinct
+versions with >1 distinct legacy pair, mirroring B.2, over all versions), states that it is outside the
+D.2 partition and may overlap `partial_metadata`, and adds the #99 B.2 equality assertion plus the
+partial+duplicate fixture. No design semantics changed; no test was run.
 
 ---
 
@@ -327,7 +329,7 @@ upload_session; `SET ROLE` denied; membership DML denial per AC-10; schema CREAT
 
 **Status:** **PARTIAL.** Role attributes / membership / table ACL: `IMPLEMENTED (branch 71a1342)` +
 green CI, but not independently accepted. Schema CREATE: `CODE SUBMITTED — NOT ACCEPTED` on both PR #6
-`71a1342` and PR #8 `72bcfc2` (AC-12); it must not be inferred from the table ACL matrix. **No AC here
+`71a1342` and PR #8 `2c49117` (AC-12); it must not be inferred from the table ACL matrix. **No AC here
 is `VERIFIED`**, and AC-06 as a whole must not be marked `VERIFIED` / `ACCEPTED` while AC-12 is
 unexecuted.
 
@@ -514,7 +516,7 @@ no such grant.
 is 5,896 B (5,366 B at `9de9b201`) — `REVOKE CREATE ON SCHEMA public FROM PUBLIC` **L112**,
 `… FROM :"runtime_user"` **L113**, `GRANT USAGE … TO runtime` **L114**; `grant_runtime_role.sql` is
 28,106 B (27,343 B at `9de9b201`) — effective-CREATE loop **L128–136**, raise at **L134**. PR #8
-`72bcfc2` (unchanged from `381d3da`): F.4 gate **L3842–3860** (raise **L3853–3854**, migration assertion
+`2c49117` (unchanged from `381d3da`): F.4 gate **L3842–3860** (raise **L3853–3854**, migration assertion
 **L3858–3859**), F.5 gate **L4381–4395** (raise **L4388–4389**, migration assertion **L4393–4394**), PART H
 negative matrix **L4788–4799**. At `dfcb8e2` the DDL contains **zero** `has_schema_privilege` /
 `CREATE ON SCHEMA` / `REVOKE CREATE` occurrences.
@@ -560,7 +562,8 @@ is not a recovery test.
 Output is one row per `(stage, metric, class)` with `stage ∈ {owner, version_metadata, scan_state}`:
 `owner.{total_enterprise_owned, already_owned, scope_null_owner, precheck_blockers,
 precheck_zero_candidates, precheck_multiple_candidates, updatable, conflict, no_candidate}`;
-`version_metadata.{scope_missing_metadata, updatable, conflict, no_candidate, partial_metadata}`;
+`version_metadata.{scope_missing_metadata, updatable, conflict, no_candidate, partial_metadata,
+precheck_multiple_pairs}`;
 `scan_state.{total_versions, would_insert, would_skip_existing, blockers_conflicting_pairs,
 blockers_deleted_without_timestamp, classification, would_insert_classification, source_mapping}`.
 `source_mapping` exposes each legacy pair and its canonical result, including
@@ -569,7 +572,11 @@ Each stage's classes are mutually exclusive and cover its scope: owner `scope_nu
 conflict + no_candidate` (the `precheck_*` metrics are a separate B.1 view over all enterprise-owned
 rows); version metadata `scope_missing_metadata = updatable + conflict + no_candidate + partial_metadata`,
 where `conflict` counts only both-NULL rows; scan state `would_insert + would_skip_existing =
-total_versions`, and `classification` sums to `total_versions`.
+total_versions`, and `classification` sums to `total_versions`. `version_metadata.precheck_multiple_pairs`
+is a **separate B.2 view over all versions** (distinct `file_asset_version_id` with >1 distinct legacy
+`(file_name, detected_mime_type)` pair, `deleted_at IS NULL`): it is deliberately outside the D.2
+partition, so a version with exactly one NULL metadata field and multiple pairs is counted in both
+`partial_metadata` and `precheck_multiple_pairs`. It is never added to a partition equation.
 It is a preflight snapshot: equality with the backfill is asserted on a quiescent database; under
 concurrent writers only the classification counts are interpretable.
 
@@ -578,7 +585,7 @@ concurrent writers only the classification counts are interpretable.
 | # | Scenario | Expected |
 |---|---|---|
 | 98 | Apply the migration on the raw `0024` baseline | rc=0; expected tables/functions/constraints present |
-| 99 | Statically confirm the preview is SELECT/CTE only, then run it twice into two files and `diff` | no `CREATE TEMP TABLE`/DML/DDL/side-effecting call in the script; identical output; transaction is READ ONLY (a write fails 25006); row counts of `file_asset`, `file_asset_version`, `file_asset_version_scan_state` and `alembic_version` unchanged; partitions hold: `owner.updatable+conflict+no_candidate = scope_null_owner`; `version_metadata.updatable+conflict+no_candidate+partial_metadata = scope_missing_metadata` (conflict is both-NULL only); `scan_state.would_insert+would_skip_existing = total_versions`; `classification` sums to `total_versions` |
+| 99 | Statically confirm the preview is SELECT/CTE only, then run it twice into two files and `diff`; then inject the partial+duplicate fixture | no `CREATE TEMP TABLE`/DML/DDL/side-effecting call in the script; identical output; transaction is READ ONLY (a write fails 25006); row counts of `file_asset`, `file_asset_version`, `file_asset_version_scan_state` and `alembic_version` unchanged; partitions hold: `owner.updatable+conflict+no_candidate = scope_null_owner`; `version_metadata.updatable+conflict+no_candidate+partial_metadata = scope_missing_metadata` (conflict is both-NULL only); `scan_state.would_insert+would_skip_existing = total_versions`; `classification` sums to `total_versions`; `precheck_multiple_pairs` equals the independent B.2 count; the fixture (one NULL metadata field + two distinct pairs) increments `partial_metadata` and `precheck_multiple_pairs` each by 1, leaves the partition equation unchanged, and moves no other class |
 | 100 | Run the backfill twice, with the preview before/after | second run writes 0 rows; preview after shows `owner.updatable = 0`, `version_metadata.updatable = 0` for still-missing pairs, `scan_state.would_insert = 0`; values identical |
 | 101 | Inject a failure mid-backfill | transaction rolls back; migration version unchanged; no partial rows; the preview output is unchanged before/after |
 | 102 | Fix the injected cause, rerun the preview, then the backfill | on a quiescent database (re-preview if data changed), backfill effects equal the preview: the drop in `file_asset` rows with NULL owner = `owner.updatable`; the drop in versions with both metadata fields NULL = `version_metadata.updatable`; new `file_asset_version_scan_state` rows = `scan_state.would_insert`; a second preview shows the same three counters at 0; rerun writes 0; this is not a concurrency guarantee |
@@ -590,7 +597,7 @@ has never been executed.
 
 ---
 
-## 3. AC → DDL anchor map (`72bcfc2`)
+## 3. AC → DDL anchor map (`2c49117`)
 
 | AC | DDL anchor(s) |
 |---|---|
@@ -603,11 +610,11 @@ has never been executed.
 | AC-10 | L3293 E.11 section; L3315 / L3384 / L3454 / L3513 the four writers |
 | AC-11 | L4137 F.4b FOREACH completeness contract; F.5b gate `IF` **L4487**, `FOREACH` **L4488**, comment **L4473** |
 | AC-12 | L3847 F.4 schema CREATE loop; L3854 runtime-raise message; L3859 migration-CREATE assertion; L4382 / L4389 / L4394 the F.5 counterparts |
-| AC-13 | L308 B.1, L560 B.8 prechecks; L1067 D.1, L1111 D.2, L1131 D.3 backfill; read-only preview §11.28 (`ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql`) |
+| AC-13 | L308 B.1, L560 B.8 prechecks; L1067 D.1, L1111 D.2, L1131 D.3 backfill; read-only preview §11.28 (`ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql`), including the B.2 global blocker `precheck_multiple_pairs` (outside the D.2 partition) |
 
 Design-document anchors: §11.24 L1311, §11.25 L1351, §11.26 L1392, §11.27 L1437; §11.28 L1502 —
-unchanged at `72bcfc2` (§11.28 edits are inside the appended section). All DDL anchors were
-re-grepped at `72bcfc2`. The OWN-045 schema gate shifted the
+unchanged at `2c49117` (§11.28 edits are inside the appended section). All DDL anchors were
+re-grepped at `2c49117`. The OWN-045 schema gate shifted the
 **code anchors** F.4b L4115 → **L4137** (+22) and F.5b L4449 → **L4487** (+38; gate `IF` L4487,
 `FOREACH` L4488, comment L4473); the corresponding
 comment lines move L4110 → L4132 and L4435 → L4473. No other DDL anchor at or before L3683 moved.
@@ -698,10 +705,11 @@ taken from the design text:
 | PR #8 @ `381d3da` (OWN-045, revision 6 baseline) | **0 workflow runs** (checked via API) | Everything; the new F.4/F.5 schema gate has never executed |
 | PR #8 @ `2ac0611` (CLAUDE-DESIGN-005, docs-only preview design) | **0 workflow runs** (checked via API) | The §11.28 preview is a design artifact; nothing executes it |
 | PR #8 @ `72bcfc2` (COORD-011 tightening, docs-only) | **0 workflow runs** (checked via API) | The preview is still never executed by CI |
+| PR #8 @ `2c49117` (COORD-012/013 B.2 metric, docs-only) | **0 workflow runs** (checked via API) | The new `precheck_multiple_pairs` metric is still never executed by CI |
 | **PR #10 @ `1ceae75`** (revision 3, before this re-anchor) | **0 `pull_request`-event checks; 3 `push`-event workflow runs, all `success`** — Backend `48704101169`, database-schema `48704101204`, Compose `48704101318` | They ran PR #6 branch code; **not** the design DDL. The push compare (`9583dfd...1ceae75`) spanned a rebase and included `backend/scripts/*` and `.github/workflows/*`, which matched the `paths:` filters |
 | PR #10 @ `c24b927` (revision 4, superseded) | **0 workflow runs** (checked via API) | Everything |
 | PR #10 @ `f5ae09e` (revision 5, superseded by this revision) | **0 workflow runs** (checked via API) | Everything |
-| PR #10 @ the commit carrying revision 8 | **0 `pull_request` checks expected** — every workflow is `paths:`-filtered (`backend/**`, `frontend/**`, `prototype/**`, `docker-compose.yml`, …) and this PR touches only `docs/architecture/*.md`; the actual count is measured after the push and reported | Not a failure and **not** a pass |
+| PR #10 @ the commit carrying revision 9 | **0 `pull_request` checks expected** — every workflow is `paths:`-filtered (`backend/**`, `frontend/**`, `prototype/**`, `docker-compose.yml`, …) and this PR touches only `docs/architecture/*.md`; the actual count is measured after the push and reported | Not a failure and **not** a pass |
 
 **Historical snapshot (kept only as history, not current):** at `f5d6c63` the API reported 7 check runs,
 all `success`; at `9de9b201` it reported 6 (Backend `48701980586`, database-schema `48701980597` and
@@ -726,7 +734,8 @@ branch.
 | `dfcb8e2` | 196,417 B | 218,891 B | Docs-only "attribute CI evidence to the PR #6 workflow gates"; **comment-only** in the DDL (two comment blocks), but +4 lines total, so every anchor above was re-grepped. No §11.24–§11.27 technical change. |
 | **`381d3da`** | **196,623 B** | **221,991 B** | OWN-045: F.4/F.5 gain the schema CREATE effective-privilege gate (DDL +59 lines, 4,850 → 4,909: +22 before F.4b, +38 by F.5b, remainder in PART H); design doc gains §11.27 CI-attribution correction (OWN-041). No change to F.4b/F.5b logic or E.11. Revision 6 was verified here (superseded by `2ac0611`); PR #10 base moved from `dfcb8e2` to `381d3da`. |
 | **`2ac0611`** | **202,218 B** | **222,883 B** | CLAUDE-DESIGN-005: §11.28 (read-only backfill preview contract) and `ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql` (12,210 B); DDL +13 lines appended (4,909 → 4,922) and the PART D pointer edited in place. No existing § or DDL anchor moved. Revision 7 was verified here (superseded by `72bcfc2`); PR #10 base moved to `2ac0611`. |
-| **`72bcfc2`** | **203,913 B** | **222,883 B** | COORD-011 tightening: pure SELECT/CTE statement rule + psql exit behavior, disjoint version-metadata classes, #99 `alembic_version`, #102 re-preview. Design doc §11.28 and preview only (2 files, +26/−16); DDL byte-identical; no § or DDL anchor moved. Revision 8 is verified here; PR #10 base moves to `72bcfc2`. |
+| **`72bcfc2`** | **203,913 B** | **222,883 B** | COORD-011 tightening: pure SELECT/CTE statement rule + psql exit behavior, disjoint version-metadata classes, #99 `alembic_version`, #102 re-preview. Design doc §11.28 and preview only (2 files, +26/−16); DDL byte-identical; no § or DDL anchor moved. Revision 8 was verified here (superseded by `2c49117`). |
+| **`2c49117`** | **205,605 B** | **222,883 B** | COORD-012/013: adds `version_metadata.precheck_multiple_pairs` (B.2 global blocker, outside the D.2 partition, may overlap `partial_metadata`), documents the deliberate overlap, and extends #99 with the B.2 equality assertion and partial+duplicate fixture. Design doc §11.28 and preview only (+21/−4; preview 12,506 → 13,121 B); DDL byte-identical; no § or DDL anchor moved. Revision 9 is verified here; PR #10 base moves to `2c49117`. |
 
 Verification of the `dfcb8e2` claim: `diff` of the DDL between `87614bd` and `dfcb8e2` touches only two
 comment blocks (header lines 4–14 and the closing status note), and contains **zero** matches for
@@ -749,9 +758,16 @@ Verification of the `72bcfc2` claim (revision 8): `git diff --stat 2ac0611 72bcf
 every cited § and DDL anchor is unchanged. The preview change restricts `version_metadata.conflict` to
 both-NULL rows, making the four classes disjoint, and adds the pure-SELECT and exit-behavior statements.
 
+Verification of the `2c49117` claim (revision 9): `git diff --stat 72bcfc2 2c49117` is 2 files / +21 / −4
+(design doc §11.28 and the preview script only). The DDL is byte-identical (222,883 B) and every cited
+§/DDL anchor is unchanged (§11.28 remains at L1502). The preview adds one metric block,
+`version_metadata.precheck_multiple_pairs`, computed from `version_counted` (`pair_count > 1`, grouped
+by `file_asset_version_id`) — the same CTE that feeds D.2 — and keeps it outside every partition
+equation; the existing `conflict` (both-NULL only) and `partial_metadata` definitions are untouched.
+
 ### 7.1 PR #8 ↔ PR #6 dependency boundary (CLAUDE-DESIGN-005, COORD-009)
 
-- `git merge-base 72bcfc2 71a1342` = **`9de9b20`**. PR #8's recorded base is therefore the merge-base,
+- `git merge-base 2c49117 71a1342` = **`9de9b20`**. PR #8's recorded base is therefore the merge-base,
   not the live PR #6 tip.
 - Missing commit between the merge-base and PR #6 HEAD: **`71a1342`** (OWN-044), touching 5 files —
   `backend/scripts/postgres-init-roles.sh`, `backend/scripts/grant_runtime_role.sql`,
@@ -786,7 +802,7 @@ both-NULL rows, making the four classes disjoint, and adds the pure-SELECT and e
 - The API still writes the membership tables directly as runtime at PR #6 `71a1342` (E.11 comment block
   in the DDL says so explicitly); the hardened ACL is only correct **once the four E.11 functions are
   deployed** (AC-11). Deploying the grant script alone would remove the write path.
-- The new AC-12 schema CREATE gates have never executed: F.4/F.5 at `72bcfc2` are design DDL, and PR #6
+- The new AC-12 schema CREATE gates have never executed: F.4/F.5 at `2c49117` are design DDL, and PR #6
   OWN-044's green CI validates only the PR #6 bootstrap/precheck. No deployment has yet proven that a
   persistent volume converges.
 - AC-13 is defined against a migration that does not exist: no Alembic revision past
@@ -800,8 +816,8 @@ both-NULL rows, making the four classes disjoint, and adds the pure-SELECT and e
   a real scanner worker, and PG16/E2E acceptance exist.
 - This spec is stacked on PR #8's design; it modifies neither `main` nor PR #8.
 - The PR #10 **description** is updated in the same push that carries this revision; base is now PR #8
-  `72bcfc2`, and it must not keep `2cf916e` / `2ac0611` / `d78d612` / `381d3da` / `dfcb8e2` as the
-  current baseline.
+  `2c49117`, and it must not keep `4fe4eac` / `72bcfc2` / `2cf916e` / `2ac0611` / `d78d612` / `381d3da`
+  / `dfcb8e2` as the current baseline.
 
 ---
 
@@ -829,9 +845,9 @@ both-NULL rows, making the four classes disjoint, and adds the pure-SELECT and e
 
 ## 10. Self-consistency check performed for this revision
 
-What was actually verified against `72bcfc2` (not copied from prose):
+What was actually verified against `2c49117` (not copied from prose):
 
-1. Every AC anchor in §3 exists at the cited DDL line (grep-verified at `72bcfc2`: L701, L835, L1316,
+1. Every AC anchor in §3 exists at the cited DDL line (grep-verified at `2c49117`: L701, L835, L1316,
    L1318, L1611, L1655, L1688, L1717, L3293, L3309, L3315, L3384, L3454, L3513, L3683, L4137, L4487,
    L4488; schema gate L3847/L3854/L3859 and L4382/L4389/L4394; B/D sections L308, L560, L1067, L1111,
    L1131; §11.28 at L1502). The previous revision's numbers (L697, L831, L1312, L1314, L1607, L1651,
@@ -851,11 +867,12 @@ What was actually verified against `72bcfc2` (not copied from prose):
    `has_schema_privilege` blocks and the §11.27 doc change; the `2ac0611` claim was checked with
    `diff --stat 381d3da 2ac0611` (3 files, +363/−1) and by confirming §11.28 is appended after §11.27;
    the `72bcfc2` amendment was checked with `diff --stat 2ac0611 72bcfc2` (2 files, +26/−16; DDL
-   byte-identical).
-7. The `381d3da`, `2ac0611`, `72bcfc2` and `c24b927` heads report **0 workflow runs** (checked via the
-   Actions API); `1ceae75` reports 0 `pull_request` checks and 3 `push` runs (`48704101169`,
-   `48704101204`, `48704101318`), all success. The spec attributes them to PR #6 code only, never to the
-   design DDL.
+   byte-identical); the `2c49117` amendment was checked with `diff --stat 72bcfc2 2c49117` (2 files,
+   +21/−4; DDL byte-identical, 222,883 B; §11.28 still at L1502).
+7. The `381d3da`, `2ac0611`, `72bcfc2`, `2c49117` and `c24b927` heads report **0 workflow runs**
+   (checked via the Actions API); `1ceae75` reports 0 `pull_request` checks and 3 `push` runs
+   (`48704101169`, `48704101204`, `48704101318`), all success. The spec attributes them to PR #6 code
+   only, never to the design DDL.
 8. Revision 4's AC-12 wording, Rule 5, AC-06 narrowing and CI correction were read from `c24b927`
    directly before being folded in; its comment-line drift figures (L4110→L4132, L4435→L4473) were
    reconciled with this revision's code anchors (L4115→L4137, L4449→L4487; +22 and +38 lines).
@@ -888,6 +905,13 @@ What was actually verified against `72bcfc2` (not copied from prose):
    and a static SELECT-only check; #102 re-previews when data changed and claims equality only on a
    quiescent database; §7.1 states the no-rebase deployment precondition (run the PR #6 `71a1342`
    bootstrap/grant gate before migration/F.4/F.5). No SQL or database was executed.
+16. Revision 9: the preview was re-read at `2c49117` — `precheck_multiple_pairs` is
+   `count(DISTINCT file_asset_version_id)` over `version_counted WHERE pair_count > 1`, i.e. the same
+   distinct-pair CTE that feeds D.2 and the same predicate as B.2 (`count(*) > 1` per version). It is
+   emitted as its own row, is not referenced by any partition equation, and does not change `conflict`
+   (both-NULL only) or `partial_metadata`. #99 adds the independent B.2 equality assertion and a
+   partial+duplicate fixture (counted in both views, partition unchanged). No SQL or database was
+   executed.
 
 What this revision does **not** claim: that the four E.11 functions work, that the API calls them, that
 the schema CREATE gates have executed, that the migration exists, that the §11.28 preview has ever been
