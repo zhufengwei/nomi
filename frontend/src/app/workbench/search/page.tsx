@@ -10,9 +10,9 @@ import { PartnerDetailDrawer } from "@/components/partner-detail-drawer";
 interface SearchResult {
   entity_type: "enterprise" | "factory" | "product";
   entity_id: string;
-  name: string;
+  name: string | null;
   enterprise_id: string;
-  enterprise_name: string;
+  enterprise_name: string | null;
   location?: string | null;
   summary?: string | null;
 }
@@ -69,7 +69,7 @@ export default function SearchPage() {
   }
 
   const columns: ColumnsType<SearchResult> = [
-    { title: "名称", dataIndex: "name", key: "name", render: (value: string, row) => <><strong>{value}</strong><div className="table-subtext">{row.enterprise_name}</div></> },
+    { title: "名称", dataIndex: "name", key: "name", render: (value: string | null, row) => <><strong>{value || "未披露名称"}</strong>{row.enterprise_name ? <div className="table-subtext">{row.enterprise_name}</div> : null}</> },
     { title: "类型", dataIndex: "entity_type", key: "entity_type", render: (value: string) => <Tag>{({ enterprise: "企业", factory: "工厂", product: "产品" } as Record<string, string>)[value] || value}</Tag> },
     { title: "位置", dataIndex: "location", key: "location", render: (value?: string) => value || "企业未披露" },
     { title: "摘要", dataIndex: "summary", key: "summary", render: (value?: string) => value || "—" },

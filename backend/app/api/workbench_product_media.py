@@ -16,6 +16,7 @@ from app.core.auth import get_current_account
 from app.core.config import get_settings
 from app.db.session import get_db_session
 from app.storage.local import LocalPrivateStorage
+from app.storage.streaming import iter_file_chunks
 
 router = APIRouter(prefix="/workbench/products", tags=["factory-workbench-product-media"])
 
@@ -559,7 +560,7 @@ async def download_product_image(
         raise HTTPException(status_code=404, detail="Product image content not found") from None
     filename = quote(image["original_filename"] or "product-image")
     return StreamingResponse(
-        file_obj,
+        iter_file_chunks(file_obj),
         media_type=image["mime_type"],
         headers={
             "Content-Disposition": f"inline; filename*=UTF-8''{filename}",

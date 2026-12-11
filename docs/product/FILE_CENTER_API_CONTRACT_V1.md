@@ -13,7 +13,7 @@
 | GET | `/workbench/files/{asset_id}?enterprise_id=...` | 文件详情、版本和业务关联 |
 | POST | `/workbench/files/{asset_id}/relations` | 关联企业/工厂/产品 |
 | DELETE | `/workbench/files/{asset_id}/relations/{relation_id}` | 解除业务关联 |
-| PATCH | `/workbench/files/{asset_id}/visibility` | owner/admin 设置 private 或 restricted |
+| PATCH | `/workbench/files/{asset_id}/visibility` | owner/admin 设置 private、restricted 或 shared |
 | GET | `/workbench/files/{asset_id}/content?enterprise_id=...` | 安全读取指定或最新 clean 文件版本 |
 
 ## 2. 上传与扫描
@@ -37,6 +37,7 @@
 
 - private：企业 active 成员可读。
 - restricted：仅企业 owner/admin 可读；普通 editor/viewer 的列表不返回该文件。
+- shared：显式共享给有效合作企业。读取方必须同时满足：文件 visibility 为 shared、读取方对关联工厂有 active 关系、文件所有方对同一工厂有 active 关系、双方存在 active cooperation relationship。cooperation 是企业对企业维度，不按工厂拆分；每条工厂关系分别检查双方 active factory relation。private/restricted 文件不会进入共享读取。
 - 暂不允许 public；shared_with_operator 也未开放，避免在没有平台侧授权流程时产生错误承诺。
 - 所有查询都验证 enterprise_id 和业务对象归属。
 - 内容读取必须有 clean/available 附件记录，使用受控 API 流式返回，不暴露 storage_key 或永久 URL。

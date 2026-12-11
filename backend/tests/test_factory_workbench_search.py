@@ -295,6 +295,127 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
                     {"enterprise_id": listed_enterprise, "account_id": account_id},
                 )
 
+                # Legacy/inconsistent platform profile without the mandatory name
+                # field. It must not leak the enterprise or factory name through a
+                # location match; the API-level validator normally prevents this.
+                legacy_enterprise = connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise
+                            (legal_name, country_code, registered_city)
+                        VALUES ('Legacy Hidden Name Works', 'CN', 'Legacy Hidden City')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                enterprise_ids.append(str(legacy_enterprise))
+                legacy_factory = connection.execute(
+                    text(
+                        """
+                        INSERT INTO factory_profile (profile_name)
+                        VALUES ('Legacy Hidden Factory')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                factory_ids.append(str(legacy_factory))
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_factory_relation
+                            (enterprise_id, factory_profile_id, relation_type)
+                        VALUES (:enterprise_id, :factory_id, 'owner')
+                        """
+                    ),
+                    {"enterprise_id": legacy_enterprise, "factory_id": legacy_factory},
+                )
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_directory_profile
+                            (enterprise_id, visibility_scope, searchable_fields,
+                             updated_by_account_id)
+                        VALUES
+                            (:enterprise_id, 'platform', '["location"]'::jsonb,
+                             CAST(:account_id AS uuid))
+                        """
+                    ),
+                    {"enterprise_id": legacy_enterprise, "account_id": account_id},
+                )
+
+                # Partial disclosure: products only. Product names may be shown,
+                # but the enterprise name and location must stay hidden.
+                products_only_enterprise = connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise
+                            (legal_name, country_code, registered_city)
+                        VALUES ('Products Only Hidden Works', 'CN', 'Hidden Product City')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                enterprise_ids.append(str(products_only_enterprise))
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO product (enterprise_id, product_name)
+                        VALUES (:enterprise_id, 'Products Only Widget')
+                        """
+                    ),
+                    {"enterprise_id": products_only_enterprise},
+                )
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_directory_profile
+                            (enterprise_id, visibility_scope, searchable_fields,
+                             updated_by_account_id)
+                        VALUES
+                            (:enterprise_id, 'platform', '["products"]'::jsonb,
+                             CAST(:account_id AS uuid))
+                        """
+                    ),
+                    {"enterprise_id": products_only_enterprise, "account_id": account_id},
+                )
+
+                # Partial disclosure: business types only. The match is allowed,
+                # but neither the enterprise nor its location may be projected.
+                types_only_enterprise = connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise
+                            (legal_name, country_code, registered_city)
+                        VALUES ('Types Only Hidden Works', 'CN', 'Hidden Type City')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                enterprise_ids.append(str(types_only_enterprise))
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_business_type
+                            (enterprise_id, business_type)
+                        VALUES (:enterprise_id, 'other')
+                        """
+                    ),
+                    {"enterprise_id": types_only_enterprise},
+                )
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_directory_profile
+                            (enterprise_id, visibility_scope, searchable_fields,
+                             updated_by_account_id)
+                        VALUES
+                            (:enterprise_id, 'platform', '["business_types"]'::jsonb,
+                             CAST(:account_id AS uuid))
+                        """
+                    ),
+                    {"enterprise_id": types_only_enterprise, "account_id": account_id},
+                )
+
             headers = {"Authorization": "Bearer workbench-token"}
             equipment_created = client.post(
                 f"/api/v1/workbench/factories/{owner_factory}/equipment",
@@ -407,6 +528,59 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
                 "Listed Huzhou Factory",
                 "Owner Huzhou Factory",
             ]
+
+            legacy_hidden = client.get(
+                "/api/v1/workbench/search",
+                params={
+                    "enterprise_id": str(owner_enterprise),
+                    "q": "Legacy Hidden City",
+                    "entity_type": "all",
+                },
+                headers=headers,
+            )
+            assert legacy_hidden.status_code == 200, legacy_hidden.text
+            legacy_items = legacy_hidden.json()["items"]
+            assert {item["entity_type"] for item in legacy_items} == {"enterprise", "factory"}
+            for item in legacy_items:
+                assert item["name"] is None
+                assert item["enterprise_name"] is None
+                assert item["location"] == "Legacy Hidden City"
+
+            products_only = client.get(
+                "/api/v1/workbench/search",
+                params={
+                    "enterprise_id": str(owner_enterprise),
+                    "q": "Products Only Widget",
+                    "entity_type": "product",
+                },
+                headers=headers,
+            )
+            assert products_only.status_code == 200, products_only.text
+            assert products_only.json()["total"] == 1
+            products_only_item = products_only.json()["items"][0]
+            assert products_only_item["name"] == "Products Only Widget"
+            assert products_only_item["enterprise_name"] is None
+            assert products_only_item["location"] is None
+
+            types_only = client.get(
+                "/api/v1/workbench/search",
+                params={
+                    "enterprise_id": str(owner_enterprise),
+                    "q": "other",
+                    "entity_type": "enterprise",
+                },
+                headers=headers,
+            )
+            assert types_only.status_code == 200, types_only.text
+            types_only_item = next(
+                item
+                for item in types_only.json()["items"]
+                if item["enterprise_id"] == str(types_only_enterprise)
+            )
+            assert types_only_item["name"] is None
+            assert types_only_item["enterprise_name"] is None
+            assert types_only_item["location"] is None
+            assert types_only_item["summary"] == "other"
 
             hidden = client.get(
                 "/api/v1/workbench/search",
@@ -585,6 +759,15 @@ def test_factory_workbench_search_is_internal_and_opt_in(monkeypatch) -> None:
                     text(
                         """
                         DELETE FROM product
+                        WHERE enterprise_id = ANY(CAST(:ids AS uuid[]))
+                        """
+                    ),
+                    {"ids": enterprise_ids},
+                )
+                connection.execute(
+                    text(
+                        """
+                        DELETE FROM enterprise_business_type
                         WHERE enterprise_id = ANY(CAST(:ids AS uuid[]))
                         """
                     ),

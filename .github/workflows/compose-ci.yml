@@ -6,6 +6,9 @@ on:
       - "docker-compose.yml"
       - ".env.example"
       - "backend/Dockerfile"
+      - "backend/scripts/grant_runtime_role.sql"
+      - "backend/scripts/upload_session_acl_fixture.sql"
+      - "backend/scripts/check_upload_session_fixture.py"
       - ".github/workflows/compose-ci.yml"
   push:
     branches:
@@ -14,6 +17,9 @@ on:
       - "docker-compose.yml"
       - ".env.example"
       - "backend/Dockerfile"
+      - "backend/scripts/grant_runtime_role.sql"
+      - "backend/scripts/upload_session_acl_fixture.sql"
+      - "backend/scripts/check_upload_session_fixture.py"
       - ".github/workflows/compose-ci.yml"
 
 jobs:
@@ -21,6 +27,35 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Verify upload_session fixture matches PR #8 C.1 (drift gate)
+        env:
+          PR8_BRANCH: design/enterprise-upload-lifecycle-v1
+          PR8_DDL_PATH: docs/architecture/ENTERPRISE_UPLOAD_LIFECYCLE_V1_DDL_DRAFT.sql
+        run: |
+          set -euo pipefail
+          source_sha="$(python3 - <<'PY'
+          import pathlib
+          import re
+
+          text = pathlib.Path("backend/scripts/upload_session_acl_fixture.sql").read_text(
+              encoding="utf-8"
+          )
+          match = re.search(r"^--\s*SOURCE_SHA:\s*([0-9a-f]{40})\s*$", text, re.MULTILINE)
+          print(match.group(1) if match else "")
+          PY
+          )"
+          if [ -z "$source_sha" ]; then
+            echo 'upload_session fixture is missing its SOURCE_SHA header' >&2
+            exit 2
+          fi
+          git fetch --no-tags --depth=1 origin "$PR8_BRANCH"
+          git show FETCH_HEAD:"$PR8_DDL_PATH" > "$RUNNER_TEMP/pr8-c1-tip.sql"
+          git fetch --no-tags --depth=1 origin "$source_sha"
+          git show "$source_sha":"$PR8_DDL_PATH" > "$RUNNER_TEMP/pr8-c1-source.sql"
+          python3 backend/scripts/check_upload_session_fixture.py \
+            --fixture backend/scripts/upload_session_acl_fixture.sql \
+            --ddl-at-source "$RUNNER_TEMP/pr8-c1-source.sql" \
+            --ddl-at-tip "$RUNNER_TEMP/pr8-c1-tip.sql"
       - name: Validate Compose configuration with safe test values
         env:
           POSTGRES_PASSWORD: ci_local_password
@@ -83,7 +118,7 @@ jobs:
           set -e
           if [ "$status" -ne 0 ]; then
             docker compose --env-file .env.example ps
-            docker compose --env-file .env.example logs postgres db-roles migrate api
+            docker compose --env-file .env.example logs postgres db-roles migrate db-grants api
             exit "$status"
           fi
           for attempt in $(seq 1 60); do
@@ -93,7 +128,7 @@ jobs:
             sleep 2
           done
           docker compose --env-file .env.example ps
-          docker compose --env-file .env.example logs postgres db-roles migrate api
+          docker compose --env-file .env.example logs postgres db-roles migrate db-grants api
           exit 1
       - name: Verify API and database health
         run: |
@@ -122,6 +157,353 @@ jobs:
         run: |
           curl --fail --silent --show-error http://localhost:8000/api/v1/health
           curl --fail --silent --show-error http://localhost:8000/api/v1/health/db
+      - name: Re-run grants and verify protected table ACLs do not flow back
+        run: |
+          set -euo pipefail
+          docker compose --env-file .env.example exec -T postgres psql \
+            -U nomi_migration -d gnb -v ON_ERROR_STOP=1 \
+            < backend/scripts/grant_runtime_role.sql
+          docker compose --env-file .env.example exec -T postgres psql \
+            -U nomi_migration -d gnb -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          BEGIN
+            IF has_table_privilege('nomi_runtime', 'file_asset', 'INSERT')
+               OR has_table_privilege('nomi_runtime', 'file_asset', 'DELETE')
+               OR has_table_privilege('nomi_runtime', 'file_asset', 'TRUNCATE')
+               OR NOT has_column_privilege('nomi_runtime', 'file_asset', 'visibility', 'UPDATE')
+            THEN
+              RAISE EXCEPTION 'runtime file_asset grants are not minimal';
+            END IF;
+            IF has_table_privilege('nomi_runtime', 'file_asset_version', 'INSERT')
+               OR has_table_privilege('nomi_runtime', 'file_asset_version', 'UPDATE')
+               OR has_table_privilege('nomi_runtime', 'file_asset_version', 'DELETE')
+            THEN
+              RAISE EXCEPTION 'runtime has file_asset_version DML';
+            END IF;
+            IF has_table_privilege('nomi_runtime', 'supplier_attachment_scan_job', 'DELETE')
+               OR has_table_privilege('nomi_runtime', 'supplier_attachment_scan_job', 'TRUNCATE')
+            THEN
+              RAISE EXCEPTION 'runtime can delete or truncate scan jobs';
+            END IF;
+            IF has_table_privilege('nomi_runtime', 'platform_audit_event', 'UPDATE')
+               OR has_table_privilege('nomi_runtime', 'platform_audit_event', 'DELETE')
+            THEN
+              RAISE EXCEPTION 'runtime can mutate the audit table';
+            END IF;
+          END $$;
+          SQL
+      - name: Verify upload_session ACL gate on the real PR #8 table shape
+        run: |
+          set -euo pipefail
+          psql_cli() {
+            docker compose --env-file .env.example exec -T postgres psql -U nomi_migration -d gnb -v ON_ERROR_STOP=1 "$@"
+          }
+          assert_upload_session_acl() {
+            psql_cli <<'SQL'
+          DO $$
+          DECLARE
+            bad_column text;
+          BEGIN
+            IF NOT has_table_privilege('nomi_runtime', 'upload_session', 'SELECT')
+               OR NOT has_table_privilege('nomi_runtime', 'upload_session', 'INSERT')
+               OR NOT has_column_privilege('nomi_runtime', 'upload_session', 'revoked_at', 'UPDATE')
+            THEN
+              RAISE EXCEPTION 'runtime lost the upload_session minimum grants';
+            END IF;
+            IF has_table_privilege('nomi_runtime', 'upload_session', 'UPDATE')
+               OR has_table_privilege('nomi_runtime', 'upload_session', 'DELETE')
+               OR has_table_privilege('nomi_runtime', 'upload_session', 'TRUNCATE')
+            THEN
+              RAISE EXCEPTION 'runtime has a forbidden upload_session table privilege';
+            END IF;
+            SELECT c.column_name INTO bad_column
+            FROM information_schema.columns c
+            WHERE c.table_schema = 'public'
+              AND c.table_name = 'upload_session'
+              AND c.column_name <> 'revoked_at'
+              AND has_column_privilege(
+                    'nomi_runtime', 'upload_session', c.column_name, 'UPDATE')
+            LIMIT 1;
+            IF bad_column IS NOT NULL THEN
+              RAISE EXCEPTION 'runtime can UPDATE upload_session.%', bad_column;
+            END IF;
+            IF NOT has_table_privilege('nomi_runtime', 'supplier_application_attachment', 'SELECT')
+               OR NOT has_column_privilege('nomi_runtime', 'supplier_application_attachment', 'revision_id', 'UPDATE')
+               OR has_table_privilege('nomi_runtime', 'supplier_application_attachment', 'INSERT')
+               OR has_table_privilege('nomi_runtime', 'supplier_application_attachment', 'UPDATE')
+               OR has_table_privilege('nomi_runtime', 'supplier_application_attachment', 'DELETE')
+               OR has_table_privilege('nomi_runtime', 'supplier_application_attachment', 'TRUNCATE')
+            THEN
+              RAISE EXCEPTION 'hardened attachment grants are not minimal';
+            END IF;
+            SELECT c.column_name INTO bad_column
+            FROM information_schema.columns c
+            WHERE c.table_schema = 'public'
+              AND c.table_name = 'supplier_application_attachment'
+              AND c.column_name <> 'revision_id'
+              AND has_column_privilege(
+                    'nomi_runtime', 'supplier_application_attachment',
+                    c.column_name, 'UPDATE')
+            LIMIT 1;
+            IF bad_column IS NOT NULL THEN
+              RAISE EXCEPTION 'runtime can UPDATE attachment.%', bad_column;
+            END IF;
+          END $$;
+          SQL
+          }
+          psql_cli < backend/scripts/upload_session_acl_fixture.sql
+          psql_cli < backend/scripts/grant_runtime_role.sql
+          assert_upload_session_acl
+          # Negative proof 1: table-level over-grant applied after the script
+          # must be seen by the same effective-privilege check F.5 uses.
+          psql_cli -c 'GRANT DELETE ON upload_session TO nomi_runtime'
+          if assert_upload_session_acl; then
+            echo 'upload_session ACL gate failed to detect a DELETE over-grant' >&2
+            exit 1
+          fi
+          psql_cli -c 'REVOKE DELETE ON upload_session FROM nomi_runtime'
+          assert_upload_session_acl
+          # Negative proof 2: the PR #8 C.1 shape has consumed_scan_job_id;
+          # a column-level UPDATE grant on it must also fail the gate.
+          psql_cli -c 'GRANT UPDATE (consumed_scan_job_id) ON upload_session TO nomi_runtime'
+          if assert_upload_session_acl; then
+            echo 'upload_session ACL gate failed to detect a consumed_scan_job_id UPDATE over-grant' >&2
+            exit 1
+          fi
+          psql_cli -c 'REVOKE UPDATE (consumed_scan_job_id) ON upload_session FROM nomi_runtime'
+          assert_upload_session_acl
+
+      - name: Verify enterprise_membership ACL gate requires all four writers
+        run: |
+          set -euo pipefail
+          psql_cli() {
+            docker compose --env-file .env.example exec -T postgres psql -U nomi_migration -d gnb -v ON_ERROR_STOP=1 "$@"
+          }
+          create_writers() {
+            psql_cli <<'SQL'
+          CREATE OR REPLACE FUNCTION public.nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)
+          RETURNS uuid LANGUAGE sql AS 'SELECT NULL::uuid';
+          CREATE OR REPLACE FUNCTION public.nomi_respond_membership_invitation(uuid, uuid, boolean)
+          RETURNS text LANGUAGE sql AS 'SELECT NULL::text';
+          CREATE OR REPLACE FUNCTION public.nomi_revoke_membership_invitation(uuid, uuid, uuid)
+          RETURNS uuid LANGUAGE sql AS 'SELECT NULL::uuid';
+          CREATE OR REPLACE FUNCTION public.nomi_update_enterprise_member(uuid, uuid, uuid, varchar, varchar)
+          RETURNS uuid LANGUAGE sql AS 'SELECT NULL::uuid';
+          SQL
+          }
+          drop_writers() {
+            psql_cli -c 'DROP FUNCTION IF EXISTS public.nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)'
+            psql_cli -c 'DROP FUNCTION IF EXISTS public.nomi_respond_membership_invitation(uuid, uuid, boolean)'
+            psql_cli -c 'DROP FUNCTION IF EXISTS public.nomi_revoke_membership_invitation(uuid, uuid, uuid)'
+            psql_cli -c 'DROP FUNCTION IF EXISTS public.nomi_update_enterprise_member(uuid, uuid, uuid, varchar, varchar)'
+          }
+          run_grants() {
+            psql_cli < backend/scripts/grant_runtime_role.sql
+          }
+          assert_hardened() {
+            psql_cli <<'SQL'
+          DO $$
+          BEGIN
+            IF NOT has_table_privilege('nomi_runtime', 'enterprise_membership', 'SELECT') THEN
+              RAISE EXCEPTION 'runtime lost enterprise_membership SELECT';
+            END IF;
+            IF has_table_privilege('nomi_runtime', 'enterprise_membership', 'INSERT')
+               OR has_table_privilege('nomi_runtime', 'enterprise_membership', 'UPDATE')
+               OR has_table_privilege('nomi_runtime', 'enterprise_membership', 'DELETE')
+               OR has_table_privilege('nomi_runtime', 'enterprise_membership', 'TRUNCATE')
+               OR has_any_column_privilege('nomi_runtime', 'enterprise_membership', 'INSERT')
+               OR has_any_column_privilege('nomi_runtime', 'enterprise_membership', 'UPDATE')
+            THEN
+              RAISE EXCEPTION 'runtime regained direct enterprise_membership DML';
+            END IF;
+            IF to_regclass('public.enterprise_membership_event') IS NOT NULL THEN
+              IF has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'INSERT')
+                 OR has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'UPDATE')
+                 OR has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'DELETE')
+                 OR has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'TRUNCATE')
+                 OR has_any_column_privilege('nomi_runtime', 'enterprise_membership_event', 'INSERT')
+                 OR has_any_column_privilege('nomi_runtime', 'enterprise_membership_event', 'UPDATE')
+              THEN
+                RAISE EXCEPTION 'runtime can forge enterprise_membership_event rows';
+              END IF;
+            END IF;
+          END $$;
+          SQL
+          }
+          assert_legacy() {
+            psql_cli <<'SQL'
+          DO $$
+          BEGIN
+            IF NOT has_table_privilege('nomi_runtime', 'enterprise_membership', 'INSERT') THEN
+              RAISE EXCEPTION 'incomplete writer set must keep legacy INSERT';
+            END IF;
+            IF NOT has_table_privilege('nomi_runtime', 'enterprise_membership', 'UPDATE')
+               OR NOT has_table_privilege('nomi_runtime', 'enterprise_membership', 'DELETE')
+            THEN
+              RAISE EXCEPTION 'incomplete writer set must keep legacy UPDATE/DELETE';
+            END IF;
+            IF to_regclass('public.enterprise_membership_event') IS NOT NULL
+               AND NOT has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'INSERT')
+            THEN
+              RAISE EXCEPTION 'incomplete writer set must keep legacy event INSERT';
+            END IF;
+          END $$;
+          SQL
+          }
+          create_writers
+          run_grants
+          assert_hardened
+          for target in \
+            'nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)' \
+            'nomi_respond_membership_invitation(uuid, uuid, boolean)' \
+            'nomi_revoke_membership_invitation(uuid, uuid, uuid)' \
+            'nomi_update_enterprise_member(uuid, uuid, uuid, varchar, varchar)'
+          do
+            psql_cli -c "DROP FUNCTION public.${target}"
+            run_grants
+            assert_legacy
+            create_writers
+          done
+          psql_cli -c 'DROP FUNCTION public.nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)'
+          psql_cli -c "CREATE FUNCTION public.nomi_invite_enterprise_member(uuid, uuid, uuid) RETURNS uuid LANGUAGE sql AS 'SELECT NULL::uuid'"
+          run_grants
+          assert_legacy
+          psql_cli -c 'DROP FUNCTION public.nomi_invite_enterprise_member(uuid, uuid, uuid)'
+          create_writers
+          run_grants
+          assert_hardened
+          run_grants
+          assert_hardened
+          psql_cli -c 'GRANT INSERT ON enterprise_membership TO nomi_runtime'
+          if psql_cli <<'SQL'
+          DO $$
+          BEGIN
+            IF has_table_privilege('nomi_runtime', 'enterprise_membership', 'INSERT') THEN
+              RAISE EXCEPTION 'over-grant detected';
+            END IF;
+          END $$;
+          SQL
+          then
+            echo 'enterprise_membership ACL gate failed to detect an over-grant' >&2
+            exit 1
+          fi
+          psql_cli -c 'REVOKE INSERT ON enterprise_membership FROM nomi_runtime'
+          drop_writers
+          psql_cli -c 'DROP FUNCTION IF EXISTS public.nomi_membership_writers_complete()'
+
+      - name: Converge pre-existing hostile roles through db-roles
+        env:
+          POSTGRES_PASSWORD: ci_local_password
+          CORS_ORIGINS: '["http://localhost:3000"]'
+        run: |
+          set -euo pipefail
+          compose() { docker compose --env-file .env.example "$@"; }
+          psql_super() {
+            compose exec -T postgres psql -U gnb -d gnb -v ON_ERROR_STOP=1 "$@"
+          }
+          before_runtime="$(psql_super -tAc "SELECT rolpassword FROM pg_authid WHERE rolname = 'nomi_runtime'")"
+          before_migration="$(psql_super -tAc "SELECT rolpassword FROM pg_authid WHERE rolname = 'nomi_migration'")"
+          # Simulate a persistent volume that already carries hostile role
+          # attributes. Passwords are left untouched and compared below.
+          psql_super <<'SQL'
+          ALTER ROLE nomi_runtime LOGIN SUPERUSER CREATEROLE BYPASSRLS;
+          ALTER ROLE nomi_migration LOGIN SUPERUSER CREATEROLE BYPASSRLS;
+          ALTER ROLE nomi_maintenance LOGIN SUPERUSER CREATEROLE BYPASSRLS;
+          SQL
+          # Re-run the one-shot bootstrap; it must converge attributes without
+          # rotating existing passwords.
+          compose up --force-recreate --no-deps db-roles
+          psql_super <<'SQL'
+          DO $$
+          DECLARE
+            v_role record;
+          BEGIN
+            FOR v_role IN
+              SELECT rolname, rolsuper, rolcreatedb, rolcreaterole,
+                     rolreplication, rolbypassrls, rolcanlogin
+              FROM pg_roles
+              WHERE rolname IN ('nomi_runtime', 'nomi_migration')
+            LOOP
+              IF v_role.rolsuper OR v_role.rolcreatedb OR v_role.rolcreaterole
+                 OR v_role.rolreplication OR v_role.rolbypassrls
+                 OR NOT v_role.rolcanlogin THEN
+                RAISE EXCEPTION 'role % has unsafe attributes: %', v_role.rolname, v_role;
+              END IF;
+            END LOOP;
+            SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole,
+                   rolreplication, rolbypassrls
+            INTO v_role FROM pg_roles WHERE rolname = 'nomi_maintenance';
+            IF NOT FOUND OR v_role.rolcanlogin OR v_role.rolsuper
+               OR v_role.rolcreatedb OR v_role.rolcreaterole
+               OR v_role.rolreplication OR v_role.rolbypassrls THEN
+              RAISE EXCEPTION 'nomi_maintenance has unsafe attributes: %', v_role;
+            END IF;
+          END $$;
+          SQL
+          after_runtime="$(psql_super -tAc "SELECT rolpassword FROM pg_authid WHERE rolname = 'nomi_runtime'")"
+          after_migration="$(psql_super -tAc "SELECT rolpassword FROM pg_authid WHERE rolname = 'nomi_migration'")"
+          if [ "$before_runtime" != "$after_runtime" ] \
+             || [ "$before_migration" != "$after_migration" ]; then
+            echo 'the role bootstrap rotated an existing password' >&2
+            exit 1
+          fi
+          if compose exec -T -e PGPASSWORD=x postgres \
+            psql -h 127.0.0.1 -U nomi_maintenance -d gnb -c 'SELECT 1' >/dev/null 2>&1; then
+            echo 'nomi_maintenance can still log in' >&2
+            exit 1
+          fi
+          # The grant script's catalog precheck must accept the converged roles.
+          compose up --force-recreate --no-deps db-grants
+          # OWN-033-R2: pre-existing role membership is a privilege path even
+          # with INHERIT FALSE / SET FALSE; the precheck must fail closed.
+          # `compose up` returns 0 for a one-shot service that exits nonzero, so
+          # use `compose run` (which propagates the container exit code).
+          psql_super -c 'CREATE ROLE nomi_ci_inherited NOLOGIN'
+          psql_super -c 'GRANT nomi_ci_inherited TO nomi_runtime WITH INHERIT FALSE, SET FALSE'
+          set +e
+          compose run --rm --no-deps db-grants >/tmp/db-grants-inherited.log 2>&1
+          forbidden_rc=$?
+          set -e
+          if [ "$forbidden_rc" -eq 0 ]; then
+            echo 'grant precheck accepted a runtime role with an inherited role' >&2
+            exit 1
+          fi
+          echo "inherited-role db-grants exit=$forbidden_rc (expected non-zero)"
+          grep -q 'nomi_runtime inherits another role' /tmp/db-grants-inherited.log
+          psql_super -c 'REVOKE nomi_ci_inherited FROM nomi_runtime'
+          compose run --rm --no-deps db-grants
+          # OWN-044: converge a historical CREATE on public granted to PUBLIC
+          # or directly to runtime, then prove migration keeps CREATE.
+          psql_super -c 'GRANT CREATE ON SCHEMA public TO PUBLIC'
+          psql_super -c 'GRANT CREATE ON SCHEMA public TO nomi_runtime'
+          compose up --force-recreate --no-deps db-roles
+          psql_super <<'SQL'
+          DO $$
+          BEGIN
+            IF has_schema_privilege('nomi_runtime', 'public', 'CREATE') THEN
+              RAISE EXCEPTION 'runtime kept schema CREATE after bootstrap';
+            END IF;
+            IF NOT has_schema_privilege('nomi_migration', 'public', 'CREATE') THEN
+              RAISE EXCEPTION 'migration lost schema CREATE';
+            END IF;
+          END $$;
+          SQL
+          # A schema CREATE grant injected after the bootstrap must fail the
+          # grant precheck closed; the next bootstrap run converges it.
+          psql_super -c 'GRANT CREATE ON SCHEMA public TO PUBLIC'
+          set +e
+          compose run --rm --no-deps db-grants >/tmp/db-grants-schema.log 2>&1
+          schema_rc=$?
+          set -e
+          if [ "$schema_rc" -eq 0 ]; then
+            echo 'grant precheck accepted runtime schema CREATE' >&2
+            exit 1
+          fi
+          echo "schema-CREATE db-grants exit=$schema_rc (expected non-zero)"
+          grep -q 'nomi_runtime has CREATE on schema public' /tmp/db-grants-schema.log
+          compose up --force-recreate --no-deps db-roles
+          compose run --rm --no-deps db-grants
+
       - name: Stop test stack
         if: always()
         run: docker compose --env-file .env.example down --volumes --remove-orphans

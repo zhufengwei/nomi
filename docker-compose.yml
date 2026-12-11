@@ -59,6 +59,27 @@ services:
       TZ: Asia/Shanghai
     command: ["alembic", "upgrade", "head"]
 
+  # One-shot least-privilege grants. The init script only sets a SELECT default
+  # for future tables; this service grants per-object DML after migrations and
+  # revokes the protected surface (asset/version/scan job/audit/proof). It runs
+  # as the migration role, never as the API role.
+  db-grants:
+    image: postgres:16-alpine
+    container_name: nomi-supplier-db-grants
+    restart: "no"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      PGHOST: postgres
+      PGDATABASE: ${POSTGRES_DB:-gnb}
+      PGUSER: ${NOMI_MIGRATION_USER:-nomi_migration}
+      PGPASSWORD: ${NOMI_MIGRATION_PASSWORD:?set NOMI_MIGRATION_PASSWORD in .env}
+      TZ: Asia/Shanghai
+    volumes:
+      - ./backend/scripts/grant_runtime_role.sql:/scripts/grant_runtime_role.sql:ro
+    entrypoint: ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/scripts/grant_runtime_role.sql"]
+
   api:
     build:
       context: ./backend
@@ -78,7 +99,7 @@ services:
     ports:
       - "${API_PORT:-8000}:8000"
     depends_on:
-      migrate:
+      db-grants:
         condition: service_completed_successfully
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
     healthcheck:
