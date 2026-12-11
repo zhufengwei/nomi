@@ -4843,6 +4843,8 @@ ORDER BY r.file_asset_id, r.relation_type;
 -- records a PostgreSQL 16 run that applied this DDL as nomi_migration on the
 -- 0024 baseline (rc=0) and exercised the F.4b/F.5b completeness matrix
 -- (#85-#91). That evidence was produced by the implementer (Claude) and has
--- not been independently reproduced by ChatGPT or another reviewer. PR #8 CI
--- does not execute this DDL; the PR #8 workflow runs cover only the PR #6
--- fixture drift gate and the upload_session/membership ACL gates.
+-- not been independently reproduced by ChatGPT or another reviewer. The PR #6
+-- database-schema and Compose workflows validate their fixture drift and ACL
+-- gates; this design DDL itself has no execution or CI evidence. After the
+-- rebase push those workflows also ran on this branch and passed, but they
+-- still do not execute the design DDL.
