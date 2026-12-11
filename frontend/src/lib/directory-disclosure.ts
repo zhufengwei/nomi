@@ -35,7 +35,12 @@ export interface DirectoryApi {
   save(payload: DirectoryPayload): Promise<DirectoryProfile>;
 }
 
-export type DirectoryPhase = "loading" | "ready" | "error" | "forbidden";
+export type DirectoryPhase =
+  | "loading"
+  | "ready"
+  | "error"
+  | "load_forbidden"
+  | "save_forbidden";
 
 export interface DirectoryState {
   phase: DirectoryPhase;
@@ -69,8 +74,9 @@ export const DIRECTORY_PREVIEW_TITLE = "将披露以下字段";
 export const DIRECTORY_NOTE_COLOR = "#595959";
 export const DIRECTORY_FIRST_USE_NOTE =
   "尚未保存过披露设置，以下为服务端当前生效默认值。";
-export const DIRECTORY_FORBIDDEN_COPY =
+export const DIRECTORY_SAVE_FORBIDDEN_COPY =
   "当前账号不能修改企业披露设置，但仍可查看服务端当前生效的披露设置。";
+export const DIRECTORY_LOAD_FORBIDDEN_COPY = "当前账号无权读取企业披露设置。";
 export const DIRECTORY_UNSAVED_COPY =
   "刚才的修改尚未保存，也未生效；以下为服务端当前生效的披露设置。";
 export const DIRECTORY_PROFILE_ERROR = "披露设置响应格式异常，请稍后重试。";
@@ -284,7 +290,10 @@ export async function loadDirectoryState(
     const forbidden = isForbidden(error);
     return {
       ...base,
-      phase: forbidden ? "forbidden" : "error",
+      // A 403 from the read endpoint means the server never disclosed the
+      // profile: this is not "read-only but visible", so it must not reuse the
+      // save-forbidden state or render a summary/first-use note.
+      phase: forbidden ? "load_forbidden" : "error",
       canEdit: forbidden ? false : base.canEdit,
       error: messageOf(error),
     };
@@ -318,7 +327,9 @@ export async function saveDirectoryState(
     const forbidden = isForbidden(error);
     return {
       ...savingState,
-      phase: forbidden ? "forbidden" : savingState.phase,
+      // The profile was already loaded on this path, so a 403 here still
+      // allows showing the last server-confirmed settings.
+      phase: forbidden ? "save_forbidden" : savingState.phase,
       canEdit: forbidden ? false : savingState.canEdit,
       saving: false,
       error: messageOf(error),

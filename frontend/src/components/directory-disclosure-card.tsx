@@ -22,9 +22,10 @@ import {
   DIRECTORY_FIELDS_LABEL,
   DIRECTORY_FIELD_LABELS,
   DIRECTORY_FIRST_USE_NOTE,
-  DIRECTORY_FORBIDDEN_COPY,
+  DIRECTORY_LOAD_FORBIDDEN_COPY,
   DIRECTORY_NOTE_COLOR,
   DIRECTORY_PREVIEW_TITLE,
+  DIRECTORY_SAVE_FORBIDDEN_COPY,
   DIRECTORY_UNSAVED_COPY,
   DIRECTORY_VISIBILITY_LABEL,
   type DirectoryApi,
@@ -201,13 +202,27 @@ export function DirectoryDisclosureCard({
         <Spin />
       </div>
     );
-  } else if (phase === "forbidden") {
+  } else if (phase === "load_forbidden") {
+    // The profile was never read, so there is nothing truthful to summarize:
+    // do not render a saved/default summary or the first-use note here.
     body = (
       <Flex vertical gap="middle" style={{ width: "100%" }}>
         <Alert
           type="warning"
           showIcon
-          message={DIRECTORY_FORBIDDEN_COPY}
+          message={DIRECTORY_LOAD_FORBIDDEN_COPY}
+          description={state.error || undefined}
+        />
+        <Button onClick={reload}>重试</Button>
+      </Flex>
+    );
+  } else if (phase === "save_forbidden") {
+    body = (
+      <Flex vertical gap="middle" style={{ width: "100%" }}>
+        <Alert
+          type="warning"
+          showIcon
+          message={DIRECTORY_SAVE_FORBIDDEN_COPY}
           description={state.error || undefined}
         />
         {hasUnsavedDraft && (

@@ -6,9 +6,10 @@ import { ApiError } from "../src/lib/api.ts";
 import {
   DIRECTORY_FIELDS_LABEL,
   DIRECTORY_FIRST_USE_NOTE,
-  DIRECTORY_FORBIDDEN_COPY,
+  DIRECTORY_LOAD_FORBIDDEN_COPY,
   DIRECTORY_NOTE_COLOR,
   DIRECTORY_PREVIEW_TITLE,
+  DIRECTORY_SAVE_FORBIDDEN_COPY,
   DIRECTORY_PROFILE_ERROR,
   DIRECTORY_UNSAVED_COPY,
   DIRECTORY_VISIBILITY_LABEL,
@@ -131,16 +132,35 @@ test("viewer state never calls the save API", async () => {
   assert.deepEqual(next, state);
 });
 
-test("a 403 on load becomes a forbidden read-only state", async () => {
+test("a 403 on load becomes a load-forbidden state with no profile", async () => {
   const api = makeApi({
     load: async () => {
       throw new ApiError(403, "forbidden");
     },
   });
   const state = await loadDirectoryState(api, "ent-1", "owner", () => "无权限");
-  assert.equal(state.phase, "forbidden");
+  assert.equal(state.phase, "load_forbidden");
   assert.equal(state.canEdit, false);
+  assert.equal(state.profile, null);
+  assert.deepEqual(state.draft, { visibility_scope: "private", searchable_fields: ["name"] });
   assert.equal(state.error, "无权限");
+});
+
+test("a load 403 cannot be followed by a save attempt", async () => {
+  let saveCalls = 0;
+  const api = makeApi({
+    load: async () => {
+      throw new ApiError(403, "forbidden");
+    },
+    save: async () => {
+      saveCalls += 1;
+      throw new ApiError(403, "forbidden");
+    },
+  });
+  const state = await loadDirectoryState(api, "ent-1", "owner");
+  const next = await saveDirectoryState(api, "ent-1", state);
+  assert.equal(saveCalls, 0);
+  assert.equal(next, state);
 });
 
 test("first use is detected from a null updated_at, not from the field values", () => {
@@ -277,7 +297,7 @@ test("save failure keeps the edited draft", async () => {
   assert.equal(next.profile?.visibility_scope, "private");
 });
 
-test("a 403 on save removes edit access but keeps the draft", async () => {
+test("a 403 on save becomes save-forbidden and keeps the loaded profile", async () => {
   const draft: DirectoryDraft = {
     visibility_scope: "platform",
     searchable_fields: ["name"],
@@ -293,8 +313,32 @@ test("a 403 on save removes edit access but keeps the draft", async () => {
     readyState("owner", draft),
     () => "无权限",
   );
-  assert.equal(next.phase, "forbidden");
+  assert.equal(next.phase, "save_forbidden");
   assert.equal(next.canEdit, false);
+  assert.deepEqual(next.draft, draft);
+  assert.deepEqual(next.profile, baseProfile);
+  assert.equal(next.error, "无权限");
+});
+
+test("a 403 on save with no loaded profile still keeps the draft", async () => {
+  const draft: DirectoryDraft = {
+    visibility_scope: "platform",
+    searchable_fields: ["name"],
+  };
+  const api = makeApi({
+    save: async () => {
+      throw new ApiError(403, "forbidden");
+    },
+  });
+  const state = {
+    ...initialDirectoryState("owner"),
+    phase: "ready" as const,
+    profile: null,
+    draft,
+  };
+  const next = await saveDirectoryState(api, "ent-1", state);
+  assert.equal(next.phase, "save_forbidden");
+  assert.equal(next.profile, null);
   assert.deepEqual(next.draft, draft);
 });
 
@@ -543,7 +587,7 @@ test("directory note colour meets WCAG AA normal-text contrast on white", () => 
   assert.ok(contrastRatio(DIRECTORY_NOTE_COLOR, "#ffffff") >= 4.5);
 });
 
-test("card notes use the AA colour and the 403 copy describes read-only access", () => {
+test("card splits load-403 and save-403 copy and only summarizes on save 403", () => {
   const source = readFileSync(
     new URL("../src/components/directory-disclosure-card.tsx", import.meta.url),
     "utf8",
@@ -553,11 +597,32 @@ test("card notes use the AA colour and the 403 copy describes read-only access",
   assert.match(source, /style=\{NOTE_STYLE\} id="directory-fields-help"/);
   assert.match(source, /className="page-note" style=\{NOTE_STYLE\}/);
   assert.equal(source.match(/styles=\{DESCRIPTION_STYLES\}/g)?.length, 2);
+  assert.equal(DIRECTORY_LOAD_FORBIDDEN_COPY, "当前账号无权读取企业披露设置。");
   assert.equal(
-    DIRECTORY_FORBIDDEN_COPY,
+    DIRECTORY_SAVE_FORBIDDEN_COPY,
     "当前账号不能修改企业披露设置，但仍可查看服务端当前生效的披露设置。",
   );
-  assert.match(source, /message=\{DIRECTORY_FORBIDDEN_COPY\}/);
+  assert.match(source, /phase === "load_forbidden"/);
+  assert.match(source, /message=\{DIRECTORY_LOAD_FORBIDDEN_COPY\}/);
+  assert.match(source, /phase === "save_forbidden"/);
+  assert.match(source, /message=\{DIRECTORY_SAVE_FORBIDDEN_COPY\}/);
+  assert.doesNotMatch(source, /phase === "forbidden"/);
   assert.doesNotMatch(source, /最近一次服务端确认的披露设置/);
   assert.doesNotMatch(source, /没有查看或修改企业披露的权限/);
+
+  const loadBranch = source.slice(
+    source.indexOf('phase === "load_forbidden"'),
+    source.indexOf('phase === "save_forbidden"'),
+  );
+  assert.ok(loadBranch.length > 0);
+  assert.doesNotMatch(loadBranch, /readOnlySummary\(\)/);
+  assert.doesNotMatch(loadBranch, /DIRECTORY_FIRST_USE_NOTE/);
+  assert.doesNotMatch(loadBranch, /尚无已保存/);
+
+  const saveBranch = source.slice(
+    source.indexOf('phase === "save_forbidden"'),
+    source.indexOf('phase === "error"'),
+  );
+  assert.ok(saveBranch.length > 0);
+  assert.match(saveBranch, /readOnlySummary\(\)/);
 });
