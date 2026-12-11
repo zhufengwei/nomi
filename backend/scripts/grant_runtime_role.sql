@@ -5,7 +5,10 @@
 --
 -- The runtime role satisfies every NOMI requirement:
 --   NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
--- and is never the owner of a schema, table, sequence or function.
+-- and is never the owner of a schema, table, sequence or function. Before the
+-- first grant the script verifies those attributes (runtime and migration
+-- LOGIN, maintenance NOLOGIN), rejects any role inherited by runtime, and
+-- rejects any object owned by runtime (OWN-033).
 --
 -- Strategy (CLAUDE-PR6-RUNTIME-ACL-HARDENING-001):
 --   * SELECT on every current table; reads are not the privilege boundary.
@@ -48,6 +51,75 @@
 -- DELETE, no TRUNCATE and no UPDATE except revoked_at. This script enforces
 -- exactly that allowlist and fails closed if any other effective privilege is
 -- found after re-granting.
+
+-- Fail-closed catalog precheck (OWN-033). Table ACLs cannot prove that the
+-- runtime LOGIN is unprivileged: a persistent volume can carry a pre-existing
+-- nomi_runtime / nomi_migration with SUPERUSER, CREATEROLE or BYPASSRLS, and
+-- postgres-init-roles.sh converges those attributes only if it actually runs.
+-- This block refuses to grant anything unless the converged state is in place.
+-- It also rejects an inherited role (which would make every has_*_privilege
+-- check below pass for the wrong reason) and any object owned by runtime.
+DO $$
+DECLARE
+    v_role record;
+BEGIN
+    IF (SELECT count(*) FROM pg_roles
+        WHERE rolname IN ('nomi_runtime', 'nomi_migration')) <> 2 THEN
+        RAISE EXCEPTION 'nomi_runtime and nomi_migration must exist before granting';
+    END IF;
+
+    FOR v_role IN
+        SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolreplication,
+               rolbypassrls, rolcanlogin
+        FROM pg_roles
+        WHERE rolname IN ('nomi_runtime', 'nomi_migration')
+    LOOP
+        IF v_role.rolsuper OR v_role.rolcreatedb OR v_role.rolcreaterole
+           OR v_role.rolreplication OR v_role.rolbypassrls
+           OR NOT v_role.rolcanlogin
+        THEN
+            RAISE EXCEPTION 'role % has unsafe attributes: %',
+                v_role.rolname, v_role;
+        END IF;
+    END LOOP;
+
+    SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication,
+           rolbypassrls
+    INTO v_role FROM pg_roles WHERE rolname = 'nomi_maintenance';
+    IF FOUND AND (v_role.rolcanlogin OR v_role.rolsuper OR v_role.rolcreatedb
+                  OR v_role.rolcreaterole OR v_role.rolreplication
+                  OR v_role.rolbypassrls)
+    THEN
+        RAISE EXCEPTION 'nomi_maintenance must be NOLOGIN without admin/bypass attributes: %',
+            v_role;
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM pg_roles r
+        WHERE r.rolname <> 'nomi_runtime'
+          AND pg_has_role('nomi_runtime', r.oid, 'MEMBER')
+    ) THEN
+        RAISE EXCEPTION 'nomi_runtime inherits another role';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner
+        WHERE r.rolname = 'nomi_runtime')
+       OR EXISTS (
+        SELECT 1 FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner
+        WHERE r.rolname = 'nomi_runtime')
+       OR EXISTS (
+        SELECT 1 FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner
+        WHERE r.rolname = 'nomi_runtime')
+       OR EXISTS (
+        SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba
+        WHERE r.rolname = 'nomi_runtime')
+    THEN
+        RAISE EXCEPTION 'nomi_runtime owns a schema, relation, function or database';
+    END IF;
+END;
+$$;
 
 GRANT USAGE ON SCHEMA public TO nomi_runtime;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO nomi_runtime;

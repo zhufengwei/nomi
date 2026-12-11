@@ -20,7 +20,7 @@
 ## 2. 启动顺序
 
 1. `postgres` 启动并以初始化超级用户创建数据库。
-2. `db-roles` 连接一次，创建 migration/runtime/maintenance 角色；表默认权限只授予 runtime `SELECT`（不授予 DML）。
+2. `db-roles` 连接一次，创建 migration/runtime/maintenance 角色；表默认权限只授予 runtime `SELECT`（不授予 DML）。对已存在的同名角色（持久化 volume 升级）无条件执行 `ALTER ROLE` 收敛：runtime/migration 必须 `LOGIN` 且 `NOSUPERUSER/NOCREATEDB/NOCREATEROLE/NOREPLICATION/NOBYPASSRLS`，maintenance 必须 `NOLOGIN` 且同样无管理/绕过属性。`ALTER` 不带 `PASSWORD`，既有密码保持不变；收敛失败（例如执行者不是超级用户）直接中止，不会继续授权。
 3. `migrate` 以 `nomi_migration` 执行 `alembic upgrade head`。
 4. `db-grants` 以 `nomi_migration` 执行 `grant_runtime_role.sql`，按对象授予业务 DML 并收紧保护表。
 5. `api` 以 `nomi_runtime` 启动 uvicorn，不再执行迁移或授权。
@@ -49,6 +49,7 @@
     | `scan_job_dispatch_proof` | 无 |
     | `maintenance_authorization` | 无 |
     | `maintenance_exception_approval` | 无 |
+- 脚本在任何 `GRANT` 之前执行 fail-closed catalog 自检（OWN-033）：runtime 与 migration 必须存在、`LOGIN` 且无 `SUPERUSER/CREATEDB/CREATEROLE/REPLICATION/BYPASSRLS`；maintenance 若存在必须 `NOLOGIN` 且无上述属性；runtime 不得直接或间接继承任何角色，也不得拥有 schema、关系（表/序列/视图）、函数或数据库。表级 ACL 检查不能替代这些角色属性检查。
 - 脚本先 REVOKE 保护表上的所有旧授权，再逐列 REVOKE 残余列级 ACL（`REVOKE ALL ON TABLE` 不会清除列级授权），最后按上表重授；重复执行不会恢复越权权限。
 - `upload_session` 是上传会话 bearer 能力表：runtime 只能 SELECT/INSERT 和单向撤销 `revoked_at`；DELETE、TRUNCATE 与其他列 UPDATE 都拒绝。脚本自检逐列检查有效权限（含继承与残留列级 ACL），任何不匹配立即失败，因此 `db-grants` 失败会阻断 `api` 启动。
 - `enterprise_membership` / `enterprise_membership_event` 是受控写表（OWN-024/OWN-027）：只有当 PR #8 E.11 的**四个**写函数全部存在且签名匹配时，脚本才把两表移出业务 DML 循环、撤销表级与列级写权限并只授 runtime `SELECT`；任一缺失或签名漂移都保持 legacy 直写，绝不部分切换。四个签名由脚本内的 `nomi_membership_writers_complete()` 统一判定，保护名单跳过、业务 DML 排除、最小 GRANT 与自检共用该判据（`to_regprocedure`，`to_regclass` 只查关系不能检测函数）。函数集合：`nomi_invite_enterprise_member(uuid,uuid,uuid,varchar)`、`nomi_respond_membership_invitation(uuid,uuid,boolean)`、`nomi_revoke_membership_invitation(uuid,uuid,uuid)`、`nomi_update_enterprise_member(uuid,uuid,uuid,varchar,varchar)`。成员邀请/接受/撤销/角色变更只能走这些 SECURITY DEFINER 函数。
@@ -79,8 +80,8 @@
 CI：
 
 - `backend-ci` 通过 pytest 执行上述测试；
-- `database-schema` 在 bootstrap schema 上创建 runtime 角色，验证属性、owner、GRANT、保护表最小权限与 schema CREATE 权限；并用 `backend/scripts/upload_session_acl_fixture.sql`（PR #8 C.1 真实表结构的逐字副本）执行“建表 → 授权脚本 → 正反向断言”，其中反向场景先 `GRANT DELETE`，再注入 `GRANT UPDATE (consumed_scan_job_id)`，两次都必须证明门禁会失败，撤销后再次通过；
-- `compose-ci` 验证 API 使用 `nomi_runtime`、migrate 使用 `nomi_migration`、`db-grants` 在 migrate 之后运行，且 API 不再使用 bootstrap 用户；同样执行 upload_session 门禁（建表 → 重跑授权脚本 → 有效权限正反向断言，含 `consumed_scan_job_id` 列级 UPDATE 负向探针），任何失败阻断发布。
+- `database-schema` 在 bootstrap schema 上先覆盖两种角色场景：fresh cluster（另一组角色名）创建后属性安全；再以同名、预先设为 `SUPERUSER/CREATEROLE/BYPASSRLS` 的 hostile runtime/migration/maintenance 运行 `postgres-init-roles.sh`，断言属性被收敛、密码哈希不变、runtime/migration 可登录、maintenance 不能登录，并重复运行验证幂等；随后运行 `grant_runtime_role.sql`，验证属性、owner、GRANT、保护表最小权限与 schema CREATE 权限；并用 `backend/scripts/upload_session_acl_fixture.sql`（PR #8 C.1 真实表结构的逐字副本）执行“建表 → 授权脚本 → 正反向断言”，其中反向场景先 `GRANT DELETE`，再注入 `GRANT UPDATE (consumed_scan_job_id)`，两次都必须证明门禁会失败，撤销后再次通过；
+- `compose-ci` 验证 API 使用 `nomi_runtime`、migrate 使用 `nomi_migration`、`db-grants` 在 migrate 之后运行，且 API 不再使用 bootstrap 用户；同样执行 upload_session 门禁（建表 → 重跑授权脚本 → 有效权限正反向断言，含 `consumed_scan_job_id` 列级 UPDATE 负向探针）。测试末尾把已存在的 runtime/migration/maintenance 改为 hostile 属性，重新运行 `db-roles` 与 `db-grants`，断言属性收敛、密码哈希不变、maintenance 不能登录；任何失败阻断发布。
 - 两个工作流在数据库步骤之前都运行 fixture 漂移门禁：从 PR #8 分支与 fixture 头部 `SOURCE_SHA` 指定的提交读取 C.1，由 `backend/scripts/check_upload_session_fixture.py` 规范化比较 `CREATE TABLE upload_session` 块。fixture 与来源提交不一致、或 PR #8 C.1 已前进而 fixture 未重新同步时，job 直接失败；PR #8 分支或该提交不可获取同样按失败处理，不得跳过。fixture 因此不能被当作 migration/function/worker 的完整验收，只证明该表形状下的 ACL。
 - 两个 CI 工作流还执行 `enterprise_membership` 门禁：创建四个受控写函数签名的 stub → 重跑授权脚本 → 断言 runtime 仅 SELECT、无表级/列级写 → 逐一删除任一函数（四个场景）验证仍为 legacy 直写 → 用一个签名漂移的函数验证仍为 legacy → 恢复完整集合后断言 hardened → 重跑幂等 → 注入 `GRANT INSERT` 证明门禁会失败 → 清理 stub。任何失败阻断发布。
 - 迁移或授权脚本每次变化后都必须重跑 `db-grants`；`db-grants` 失败时 `api` 不会启动。upload-lifecycle 迁移落地时，把 fixture 步骤替换为真实迁移，不得删除该 gate。
@@ -96,6 +97,7 @@ CI：
 ## 6. 已知限制
 
 - `CREATE ROLE` 需要初始化超级用户或具备 CREATEROLE 的部署角色；托管数据库需由平台管理员预创建角色并执行等价 GRANT。
+- `db-roles` 不重置既有角色密码（OWN-033）；如果持久化 volume 中的密码与当前部署凭据不一致，API/migrate 会连接失败，必须由运维以受控流程轮换密码，不能依赖 bootstrap 覆盖。
 - `nomi_maintenance` 的清理入口尚未实现为独立作业；当前只用于受控维护/测试。
 - 迁移角色仍拥有对象；生产环境应禁止 runtime 与 migration 角色互相 `SET ROLE`，并把迁移凭据仅注入一次性 Job。
 - 每次迁移后都必须运行 `grant_runtime_role.sql`（compose 的 `db-grants` 已自动执行）；否则新业务表只有 SELECT，没有 DML。

@@ -391,6 +391,67 @@ jobs:
           drop_writers
           psql_cli -c 'DROP FUNCTION IF EXISTS public.nomi_membership_writers_complete()'
 
+      - name: Converge pre-existing hostile roles through db-roles
+        run: |
+          set -euo pipefail
+          compose() { docker compose --env-file .env.example "$@"; }
+          psql_super() {
+            compose exec -T postgres psql -U gnb -d gnb -v ON_ERROR_STOP=1 "$@"
+          }
+          before_runtime="$(psql_super -tAc "SELECT rolpassword FROM pg_authid WHERE rolname = 'nomi_runtime'")"
+          before_migration="$(psql_super -tAc "SELECT rolpassword FROM pg_authid WHERE rolname = 'nomi_migration'")"
+          # Simulate a persistent volume that already carries hostile role
+          # attributes. Passwords are left untouched and compared below.
+          psql_super <<'SQL'
+          ALTER ROLE nomi_runtime LOGIN SUPERUSER CREATEROLE BYPASSRLS;
+          ALTER ROLE nomi_migration LOGIN SUPERUSER CREATEROLE BYPASSRLS;
+          ALTER ROLE nomi_maintenance LOGIN SUPERUSER CREATEROLE BYPASSRLS;
+          SQL
+          # Re-run the one-shot bootstrap; it must converge attributes without
+          # rotating existing passwords.
+          compose up --force-recreate --no-deps db-roles
+          psql_super <<'SQL'
+          DO $$
+          DECLARE
+            v_role record;
+          BEGIN
+            FOR v_role IN
+              SELECT rolname, rolsuper, rolcreatedb, rolcreaterole,
+                     rolreplication, rolbypassrls, rolcanlogin
+              FROM pg_roles
+              WHERE rolname IN ('nomi_runtime', 'nomi_migration')
+            LOOP
+              IF v_role.rolsuper OR v_role.rolcreatedb OR v_role.rolcreaterole
+                 OR v_role.rolreplication OR v_role.rolbypassrls
+                 OR NOT v_role.rolcanlogin THEN
+                RAISE EXCEPTION 'role % has unsafe attributes: %', v_role.rolname, v_role;
+              END IF;
+            END LOOP;
+            SELECT rolcanlogin, rolsuper, rolcreatedb, rolcreaterole,
+                   rolreplication, rolbypassrls
+            INTO v_role FROM pg_roles WHERE rolname = 'nomi_maintenance';
+            IF NOT FOUND OR v_role.rolcanlogin OR v_role.rolsuper
+               OR v_role.rolcreatedb OR v_role.rolcreaterole
+               OR v_role.rolreplication OR v_role.rolbypassrls THEN
+              RAISE EXCEPTION 'nomi_maintenance has unsafe attributes: %', v_role;
+            END IF;
+          END $$;
+          SQL
+          after_runtime="$(psql_super -tAc "SELECT rolpassword FROM pg_authid WHERE rolname = 'nomi_runtime'")"
+          after_migration="$(psql_super -tAc "SELECT rolpassword FROM pg_authid WHERE rolname = 'nomi_migration'")"
+          if [ "$before_runtime" != "$after_runtime" ] \
+             || [ "$before_migration" != "$after_migration" ]; then
+            echo 'the role bootstrap rotated an existing password' >&2
+            exit 1
+          fi
+          if compose exec -T -e PGPASSWORD=x postgres \
+            psql -h 127.0.0.1 -U nomi_maintenance -d gnb -c 'SELECT 1' >/dev/null 2>&1; then
+            echo 'nomi_maintenance can still log in' >&2
+            exit 1
+          fi
+          # The grant script's catalog precheck must accept the converged roles.
+          compose up --force-recreate --no-deps db-grants
+
       - name: Stop test stack
         if: always()
         run: docker compose --env-file .env.example down --volumes --remove-orphans

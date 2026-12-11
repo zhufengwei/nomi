@@ -7,7 +7,9 @@
 #
 # Runs under /bin/sh in postgres:16-alpine; keep this file POSIX sh only.
 # Existing roles keep their password and grants: rerunning is idempotent and
-# does not rotate credentials.
+# does not rotate credentials. Their safety attributes are converged on every
+# run (OWN-033), so a pre-existing hostile role cannot keep SUPERUSER,
+# CREATEROLE or BYPASSRLS.
 set -eu
 
 : "${POSTGRES_DB:?POSTGRES_DB is required}"
@@ -57,6 +59,19 @@ SELECT format('CREATE ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
               'NOREPLICATION NOBYPASSRLS', 'nomi_maintenance')
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'nomi_maintenance')
 \gexec
+
+-- OWN-033: CREATE-if-absent only secures a fresh cluster. A persistent volume
+-- can already contain these names with SUPERUSER / CREATEROLE / BYPASSRLS or a
+-- LOGIN maintenance role, and the API would keep using that principal. Converge
+-- the attributes unconditionally. No PASSWORD clause is used for existing
+-- roles, so credentials are preserved; a fresh role keeps the password set
+-- above. ALTER ROLE with ON_ERROR_STOP makes an unconverged role fail closed.
+ALTER ROLE :"migration_user" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+    NOREPLICATION NOBYPASSRLS;
+ALTER ROLE :"runtime_user" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+    NOREPLICATION NOBYPASSRLS;
+ALTER ROLE nomi_maintenance NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+    NOREPLICATION NOBYPASSRLS;
 
 GRANT CONNECT ON DATABASE :"db" TO :"runtime_user", :"migration_user";
 GRANT USAGE, CREATE ON SCHEMA public TO :"migration_user";
