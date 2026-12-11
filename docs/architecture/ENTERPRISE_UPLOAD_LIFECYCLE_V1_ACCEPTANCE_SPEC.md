@@ -2,8 +2,8 @@
 
 > **Status: DESIGN-LEVEL ACCEPTANCE SPECIFICATION — NOT IMPLEMENTED, NOT TESTED, NOT MIGRATED.**
 >
-> **Revision 2** — verified against the current PR #8 head `87614bd` (post-OWN-029). Supersedes
-> revision 1 (verified against `44cd17b`) and the interim `3c0de0f` reading.
+> **Revision 3** — verified against the current PR #8 head `dfcb8e2` (post-OWN-041). Supersedes
+> revision 2 (`87614bd`) and the interim `8dcc548` reading.
 >
 > This document does **not** restate or replace the design. It converts the security requirements
 > already described in `ENTERPRISE_UPLOAD_LIFECYCLE_V1.md` (Revision 5 + OWN-029 addendum) and
@@ -11,17 +11,19 @@
 > criteria, and records what is **not** yet covered.
 >
 > **Verified baseline of this revision**
-> - Design head: **`87614bda7f98f2b36d0faa9b6a62fc0ee7dfe63b`** (`design/enterprise-upload-lifecycle-v1`)
-> - Design doc **195,607 B**; DDL draft **218,455 B** (STATUS: DESIGN ONLY / NOT EXECUTED)
-> - Parent baseline: PR #6 `fix/nomi-core-acceptance-v1` @ **`f5d6c639ae3c8fc5b66541636314ee72bde6ea8a`**
-> - PR #2 head `a58d424637d867a5e0cc77ff6b8e08c51d610390`; PR #8 base = PR #6 head
-> - Superseded baselines kept only in the delta log (§7): `3c0de0f`, `44cd17b`, `50e4e74`
+> - Design head: **`dfcb8e283d9f646da44be1b684c45aacd691ba53`** (`design/enterprise-upload-lifecycle-v1`)
+> - Design doc **196,417 B**; DDL draft **218,891 B** (STATUS: DESIGN ONLY / NOT EXECUTED)
+> - Parent baseline: PR #6 `fix/nomi-core-acceptance-v1` @ **`9de9b201d3a9c046060f8c5f0fad9e09fd2dbedb`**
+> - PR #2 head `4610327fa8f9c47b57696e0370f18be96603bfa2`; PR #8 base = PR #6 head
+> - Superseded baselines kept only in the delta log (§7): `8dcc548`, `87614bd`, `3c0de0f`, `44cd17b`, `50e4e74`
 >
 > Scope: enterprise-owned uploads for product media and future enterprise file use cases.
 > References: Issue #7 (product-media decoupling), PR #8 (design proposal), Issue #9 (AUDIT-001).
-> Every § reference and line number below was read from `87614bd`, not from an earlier commit. The
-> `3c0de0f` → `87614bd` step is one docs-only commit (`docs(pr8): align the current baseline with the
-> OWN-029 rebase`) that shifted the DDL by 3 lines; every DDL anchor below was re-grepped after it.
+> Every § reference and line number below was read from `dfcb8e2`, not from an earlier commit.
+> PR #8 advanced twice after revision 2: `87614bd` → `8dcc548` (rebase onto PR #6 `9de9b20`) →
+> `dfcb8e2` (docs-only CI-evidence attribution). Both steps changed **only comment text** in the DDL
+> but moved it by **+4 lines**, so every DDL anchor below was re-grepped at `dfcb8e2`. Design-document
+> § line numbers did not move.
 
 ---
 
@@ -46,6 +48,9 @@
   `SUBMITTER REPORTED`, never `VERIFIED`. This applies to the PG16 evidence in §11.26 and §11.27.
 - **Rule 3.** `IMPLEMENTED (branch)` requires a named branch and SHA. "Plans to change PR #6" is a plan,
   not an implementation.
+- **Rule 4.** A green CI run is evidence **only** for what that run executes. PR #6 workflows validate
+  PR #6 branch code (role bootstrap, grant precheck, ACL/fixture gates); they never execute the PR #8
+  design DDL. See §6.1.
 
 ---
 
@@ -56,20 +61,22 @@
 | 1 | Upload-token storage & trust boundary | §4.3, §11.18, §11.25 (L1351) | AC-01 | DESIGN ADDRESSED; tests NOT RUN |
 | 2 | Member permission & concurrent de-authorization at completion | §4.1, §11.26 (L1392), §11.27 (L1437) | AC-02 | DESIGN ADDRESSED; tests 61–70 NOT RUN |
 | 3 | Consumed-session replay, revocation, idempotency | §4.3, §4.8, §11.25, §11.26.3 | AC-03 | DESIGN ADDRESSED; tests NOT RUN |
-| 4 | File-asset enterprise ownership & cross-tenant isolation | §9.1, §10.3; DDL L697 | AC-04 | DESIGN ADDRESSED; tests NOT RUN |
-| 5 | Scan state, download authorization, legacy attachment compatibility | §9.2, §9.5, §10.5–10.8; DDL L831 | AC-05 | DESIGN ADDRESSED; tests NOT RUN |
-| 6 | Least privilege: runtime / scanner / maintenance | §11.12, §11.16–11.23; DDL L3679 | AC-06 | DESIGN ADDRESSED (design); PR #6 script IMPLEMENTED |
+| 4 | File-asset enterprise ownership & cross-tenant isolation | §9.1, §10.3; DDL L701 | AC-04 | DESIGN ADDRESSED; tests NOT RUN |
+| 5 | Scan state, download authorization, legacy attachment compatibility | §9.2, §9.5, §10.5–10.8; DDL L835 | AC-05 | DESIGN ADDRESSED; tests NOT RUN |
+| 6 | Least privilege: runtime / scanner / maintenance | §11.12, §11.16–11.23; DDL L3683 | AC-06 | DESIGN ADDRESSED (design); PR #6 script IMPLEMENTED at `f5d6c63`, still present at `9de9b201` |
 | 7 | PG16 negative & concurrency tests, post-deploy re-check | §6, §10.13, §11.19, §11.23, §11.27 | AC-07 | TEST DEFINED — NOT RUN |
 | — | OWN-018 upload-session token capability | §11.25 | AC-01, AC-03 | DESIGN ADDRESSED |
 | — | OWN-019 completion vs membership revocation | §11.26 | AC-02, AC-03 | DESIGN ADDRESSED |
-| — | **OWN-022 application gate before replay** | **§11.27 P2-A**; DDL L1713 | **AC-09** | DESIGN ADDRESSED; tests 81–84 NOT RUN |
-| — | **OWN-024 membership write ACL** | **§11.27 P2-B**; DDL L3289, L3679 | **AC-10** | DESIGN ADDRESSED; tests 71–80 NOT RUN |
-| — | **OWN-029 complete-set gate (4 E.11 writers)** | **§11.27 (OWN-029)**; DDL L4106, L4431 | **AC-11** | DESIGN ADDRESSED; tests 85–91 NOT RUN |
+| — | **OWN-022 application gate before replay** | **§11.27 P2-A**; DDL L1717 | **AC-09** | DESIGN ADDRESSED; tests 81–84 NOT RUN |
+| — | **OWN-024 membership write ACL** | **§11.27 P2-B**; DDL L3293, L3683 | **AC-10** | DESIGN ADDRESSED; tests 71–80 NOT RUN |
+| — | **OWN-029 complete-set gate (4 E.11 writers)** | **§11.27 (OWN-029)**; DDL L4110, L4435 | **AC-11** | DESIGN ADDRESSED; tests 85–91 NOT RUN |
 
 Revision-1 corrections carried forward: OWN-019 is **recorded** (§11.26), not a gap; replay is not a
 revocation-proof capability; a design claim of executed probes is not test evidence.
-Revision-2 corrections: the **canonical lock order changed** (see AC-02.5), and OWN-022 / OWN-024 /
-OWN-029 became independently testable requirements.
+Revision-2 corrections carried forward: the **canonical lock order is enterprise before membership**,
+and OWN-022 / OWN-024 / OWN-029 are independently testable requirements.
+Revision-3 change: no design semantics changed (the two upstream steps were comment-only); the baseline
+and every DDL anchor were re-verified, and the CI evidence is now attributed per workflow (§6.1).
 
 ---
 
@@ -82,7 +89,7 @@ SELECT) could consume another account's session; a shared runtime login cannot a
 **Acceptance criteria.**
 - **AC-01.1** The completion function takes only a raw client token and hashes it **inside** the
   SECURITY DEFINER body; the stored digest is never accepted as input.
-  DDL L1607 (`nomi_complete_upload_session(p_raw_token text, …)`), digest at **L1651**
+  DDL L1611 (`nomi_complete_upload_session(p_raw_token text, …)`), digest at **L1655**
   (`v_token_hash := encode(sha256(convert_to(p_raw_token,'UTF8')),'hex')`). (§11.25.1–2)
 - **AC-01.2** The raw token is high-entropy, never persisted, never returned, never logged; the API must
   not log the token header. (§11.25.3)
@@ -111,17 +118,17 @@ completion could authorize against a stale snapshot after the revocation already
   then validates status/role **under the lock**. (§11.26.1)
 - **AC-02.3** Completion locks the session row `FOR UPDATE` first, then the enterprise and membership
   rows `FOR SHARE`, then re-validates. **No unlocked authorization read path may exist** in creation,
-  completion or replay. (§11.26.2; DDL L1684)
+  completion or replay. (§11.26.2; DDL L1688)
 - **AC-02.4** Enterprise suspension is locked `FOR SHARE` at completion: completion must not succeed
   after a committed suspension. (§11.26.5)
-- **AC-02.5 — canonical lock order (CHANGED in this baseline).**
+- **AC-02.5 — canonical lock order (re-verified at this baseline).**
   The order is **`upload_session → enterprise → enterprise_membership → supplier_application → file_asset`**.
   The enterprise row is taken **before** membership because the E.11 membership writers and the deferred
-  owner guard lock the enterprise row first. The previous revision of this spec stated
+  owner guard lock the enterprise row first. Revision 1 of this spec stated
   `upload_session → enterprise_membership → enterprise → …`; that order is **wrong** at this baseline and
   would reintroduce the deadlock inversion the design is meant to avoid.
   Sources: §11.26 (lock order), §11.27 ("Lock order is enterprise first, then memberships"),
-  DDL **L1312** (lock policy), **L1314** (canonical order), **L1684**, **L3306** (E.11 note).
+  DDL **L1316** (lock policy), **L1318** (canonical order), **L1688**, **L3309** (E.11 note).
 - **AC-02.6** A bulk job touching membership **and** session rows must take session rows first; no
   inversion is permitted. (§11.26 deadlock analysis)
 - **AC-02.7** Each denial path raises a stable, distinct error (e.g. `active writer membership required`,
@@ -169,7 +176,7 @@ would have no owner and shared reads could not resolve the owner side.
 
 **Acceptance criteria.**
 - **AC-04.1** `file_asset.owner_enterprise_id` is the single canonical owner for `enterprise_owned`
-  assets, NOT NULL in that scope. (DDL **L697**; §9.1, §10.3)
+  assets, NOT NULL in that scope. (DDL **L701**; §9.1, §10.3)
 - **AC-04.2** Owner is fixed at completion and immutable afterwards; change requires the controlled
   `nomi_maintenance` path; no session-settable GUC. (§9.1, §11.17)
 - **AC-04.3** Client-supplied enterprise IDs never establish ownership; product/model/variant ownership
@@ -194,7 +201,7 @@ a clean file must not become public.
 
 **Acceptance criteria.**
 - **AC-05.1** `file_asset_version_scan_state` is the single canonical verdict source, one row per
-  version; attachment `scan_status` is a legacy projection. (DDL **L831**; §9.2, §10.5)
+  version; attachment `scan_status` is a legacy projection. (DDL **L835**; §9.2, §10.5)
 - **AC-05.2** Only an authenticated callback for the live lease, exact version, object and checksum may
   set clean/available; checksum equality spans `job = attachment = version = callback`. (§4.6, §11.19)
 - **AC-05.3** Pending / error / timeout / revoked / expired / archived / deleted / unavailable versions
@@ -226,16 +233,17 @@ ACL gates — including writing `enterprise_membership` directly (OWN-024).
 - **AC-06.5** **Membership tables are writer-function-only** (OWN-024): F.1b revokes runtime/scanner/
   operator INSERT/UPDATE/DELETE/TRUNCATE and residual column ACLs on `enterprise_membership` and
   `enterprise_membership_event`, grants runtime SELECT, keeps maintenance's documented DELETE cleanup.
-  (DDL **L3679**; §11.27 P2-B)
+  (DDL **L3683**; §11.27 P2-B)
 - **AC-06.6 — status must not be overstated.** The membership write-path protection is
-  `IMPLEMENTED (branch)` on **PR #6 `f5d6c63`** for the grant script only; PR #8's F.1b/F.4b/F.5b remain
-  `DESIGN ADDRESSED`. The API's direct-DML code path is unchanged until the E.11 functions are deployed;
-  a hardened grant without the four functions must **not** happen (see AC-11).
+  `IMPLEMENTED (branch)` on **PR #6 `9de9b201`** for the grant script only (the switch and predicate are
+  unchanged since `f5d6c63`; `9de9b201` adds the OWN-033 catalog precheck and CI diagnostics); PR #8's
+  F.1b/F.4b/F.5b remain `DESIGN ADDRESSED`. The API's direct-DML code path is unchanged until the E.11
+  functions are deployed; a hardened grant without the four functions must **not** happen (see AC-11).
 
 **Required tests.** §11.23 ACL matrix; runtime DML denied except `SELECT/INSERT/UPDATE(revoked_at)` on
 upload_session; `SET ROLE` denied; membership DML denial per AC-10.
 
-**Status:** design side `DESIGN ADDRESSED`; PR #6 script side `IMPLEMENTED (branch f5d6c63)`;
+**Status:** design side `DESIGN ADDRESSED`; PR #6 script side `IMPLEMENTED (branch 9de9b201)`;
 **no AC here is `VERIFIED`**.
 
 ---
@@ -255,8 +263,8 @@ upload_session; `SET ROLE` denied; membership DML denial per AC-10.
   (§11.23; AUDIT-001 NOMI-003/004)
 - **AC-07.4** Every concurrency test runs in **two real connections** with an explicit `lock_timeout`;
   a single-session simulation is not a race test. (§11.26 item 63)
-- **AC-07.5** CI evidence is bound to the exact commit; a local "passed" claim without a run id is not
-  acceptance.
+- **AC-07.5** CI evidence is bound to the exact commit **and** to what the workflow actually executes
+  (Rule 4): a green PR #6 run is not evidence that the PR #8 design DDL works.
 - **AC-07.6** Re-running the **old** grant script after hardening must fail the deployment gate
   (§11.27 item 80) — grant regression is a first-class failure, not a warning.
 
@@ -283,7 +291,7 @@ attachment/asset/application identifiers for a record that can no longer change.
 **Acceptance criteria.**
 - **AC-09.1** E.4 performs the application gate for **every** `supplier_application_attachment` session,
   applicant- and enterprise-owned alike, **before** the consumed branch, under the canonical lock order.
-  (§11.27 P2-A; DDL **L1713**)
+  (§11.27 P2-A; DDL **L1717**)
 - **AC-09.2** The gate locks the application `FOR SHARE` and re-validates existence, editable status
   (`draft` / `supplement_required`), applicant/enterprise binding and target binding.
 - **AC-09.3** Once the application leaves editable status, exact replay is rejected with
@@ -303,19 +311,20 @@ binding changed after completion → replay rejected), **84** (product_image con
 ---
 
 ### AC-10 — OWN-024: membership write ACL (runtime cannot write membership)
-**Risk.** PR #6's grant script did not list `enterprise_membership` / `enterprise_membership_event` in
-the protected or business-DML exclusion lists, so runtime received INSERT/UPDATE/DELETE on both. The API
-writes those tables directly as runtime, so the E.3a/E.4 `FOR SHARE` model was not a boundary: any SQL as
-runtime could change roles/status, bypassing validation, including self-promotion and last-owner removal.
+**Risk.** Before `f5d6c63`, PR #6's grant script did not list `enterprise_membership` /
+`enterprise_membership_event` in the protected or business-DML exclusion lists, so runtime received
+INSERT/UPDATE/DELETE on both. The API writes those tables directly as runtime, so the E.3a/E.4
+`FOR SHARE` model was not a boundary: any SQL as runtime could change roles/status, bypassing
+validation, including self-promotion and last-owner removal.
 
 **Acceptance criteria.**
 - **AC-10.1** Runtime holds **no** direct INSERT/UPDATE/DELETE/TRUNCATE (and no residual column DML) on
-  either table; SELECT is retained. (DDL **L3679**; §11.27 P2-B)
+  either table; SELECT is retained. (DDL **L3683**; §11.27 P2-B)
 - **AC-10.2** `enterprise_membership_event` stays append-only (trigger rejects UPDATE/DELETE except the
   maintenance cleanup path).
-- **AC-10.3** Writes go through the four SECURITY DEFINER functions (E.11, DDL **L3289**):
-  `nomi_invite_enterprise_member` (L3311), `nomi_respond_membership_invitation` (L3380),
-  `nomi_revoke_membership_invitation` (L3450), `nomi_update_enterprise_member` (L3509).
+- **AC-10.3** Writes go through the four SECURITY DEFINER functions (E.11, DDL **L3293**):
+  `nomi_invite_enterprise_member` (L3315), `nomi_respond_membership_invitation` (L3384),
+  `nomi_revoke_membership_invitation` (L3454), `nomi_update_enterprise_member` (L3513).
 - **AC-10.4** Authorization inside the functions: actor must be active owner/admin; **admin cannot
   invite admin**; admin cannot revoke or manage owner/admin; **owner-only promotion**; self-change
   restricted to owner; invited/revoked transitions rejected.
@@ -352,7 +361,7 @@ availability gate, not a proven privilege bypass.
   `nomi_respond_membership_invitation(uuid,uuid,boolean)`,
   `nomi_revoke_membership_invitation(uuid,uuid,uuid)`,
   `nomi_update_enterprise_member(uuid,uuid,uuid,varchar,varchar)`.
-  (§11.27 OWN-029; DDL F.4b **L4106**, F.5b **L4431**)
+  (§11.27 OWN-029; DDL F.4b **L4110**, F.5b **L4435**)
 - **AC-11.2** Each function must be `SECURITY DEFINER`, owned by `nomi_migration`, carry the fixed
   `search_path=pg_catalog, public`, grant runtime EXECUTE, and grant **PUBLIC nothing**.
 - **AC-11.3** **Any additional overload** of those names (e.g. a three-argument invite) fails the gate
@@ -360,9 +369,10 @@ availability gate, not a proven privilege bypass.
 - **AC-11.4** Any missing writer fails **closed**, with the missing signature named in the error.
 - **AC-11.5** F.4b and F.5b implement the contract **independently**, so either gate alone rejects a
   partial switch.
-- **AC-11.6** The PR #6 switch uses the same standard: `nomi_membership_writers_complete()` must find all
-  four exact signatures (`to_regprocedure`, not `to_regclass`); no partial switch; legacy direct DML is
-  retained until every function exists.
+- **AC-11.6** The PR #6 switch uses the same standard: `nomi_membership_writers_complete()` (defined at
+  PR #6 `9de9b201` L136, `REVOKE ALL … FROM PUBLIC` at L155) must find all four exact signatures
+  (`to_regprocedure`, not `to_regclass`); no partial switch; legacy direct DML is retained until every
+  function exists.
 - **AC-11.7** Resolution must use `to_regprocedure` — a relation lookup cannot prove a function exists.
 
 **Required tests (NOT RUN).** §11.27 items **85** (full set passes both gates), **86** (drop each of the
@@ -377,20 +387,21 @@ reproduction.
 
 ---
 
-## 3. AC → DDL anchor map (`87614bd`)
+## 3. AC → DDL anchor map (`dfcb8e2`)
 
 | AC | DDL anchor(s) |
 |---|---|
-| AC-01 | L1607 `nomi_complete_upload_session`; L1651 token hash in-function |
-| AC-02 | L1312 lock policy; L1314 canonical order; L1684 completion lock order |
-| AC-04 | L697 `file_asset.owner_enterprise_id` |
-| AC-05 | L831 `file_asset_version_scan_state` |
-| AC-06 | L3679 F.1b writer-function-only |
-| AC-09 | L1713 OWN-022 application gate before the consumed branch |
-| AC-10 | L3289 E.11 section; L3311 / L3380 / L3450 / L3509 the four writers |
-| AC-11 | L4106 F.4b completeness contract; L4431 F.5b membership gate; L3306 canonical-order note |
+| AC-01 | L1611 `nomi_complete_upload_session`; L1655 token hash in-function |
+| AC-02 | L1316 lock policy; L1318 canonical order; L1688 completion lock order; L3309 E.11 lock-order note |
+| AC-04 | L701 `file_asset.owner_enterprise_id` |
+| AC-05 | L835 `file_asset_version_scan_state` |
+| AC-06 | L3683 F.1b writer-function-only |
+| AC-09 | L1717 OWN-022 application gate before the consumed branch |
+| AC-10 | L3293 E.11 section; L3315 / L3384 / L3454 / L3513 the four writers |
+| AC-11 | L4110 F.4b completeness contract; L4435 F.5b membership gate |
 
-Design-document anchors: §11.24 L1311, §11.25 L1351, §11.26 L1392, §11.27 L1437.
+Design-document anchors: §11.24 L1311, §11.25 L1351, §11.26 L1392, §11.27 L1437 (unchanged by the two
+upstream steps; only DDL line numbers moved, by +4).
 
 ---
 
@@ -408,11 +419,12 @@ Design-document anchors: §11.24 L1311, §11.25 L1351, §11.26 L1392, §11.27 L1
 | R-08 | Grants regress after re-running init scripts | P2 | Gate defined (§11.23, item 80); NOT RUN |
 | R-09 | Lock-order inversion by a bulk job on membership + session rows | P2 | Rule §11.26; no test |
 | R-10 | "Probes executed" accepted without a committed run id | P2 | Mitigated by §0; artifact still missing |
-| **R-11** | **Spec/design diverge on lock order (enterprise before membership)** | **P1** | **Fixed in this revision (AC-02.5); revision 1 was wrong** |
-| **R-12** | **Replay hands back ids after the application is no longer editable (OWN-022)** | **P1** | Design fixed (§11.27 P2-A, L1713); tests 81–84 NOT RUN |
-| **R-13** | **Runtime writes membership directly, bypassing API rules (OWN-024)** | **P1** | Design fixed (§11.27 P2-B); PR #6 script implemented; tests 71–80 NOT RUN |
-| **R-14** | **Partial hardened switch: runtime loses DML while a writer is missing (OWN-029)** | **P1** | Design fixed (§11.27, L4106/L4431); tests 85–91 NOT RUN |
-| **R-15** | **The three gates drift apart (F.4b vs F.5b vs PR #6 predicate)** | **P2** | Design requires independence + the same standard (AC-11.5/11.6); only tests 85–91 cover it |
+| R-11 | Spec/design diverge on lock order (enterprise before membership) | P1 | Fixed in revision 2 (AC-02.5); re-verified here |
+| R-12 | Replay hands back ids after the application is no longer editable (OWN-022) | P1 | Design fixed (§11.27 P2-A, L1717); tests 81–84 NOT RUN |
+| R-13 | Runtime writes membership directly, bypassing API rules (OWN-024) | P1 | Design fixed (§11.27 P2-B); PR #6 script implemented; tests 71–80 NOT RUN |
+| R-14 | Partial hardened switch: runtime loses DML while a writer is missing (OWN-029) | P1 | Design fixed (§11.27, L4110/L4435); tests 85–91 NOT RUN |
+| R-15 | The three gates drift apart (F.4b vs F.5b vs PR #6 predicate) | P2 | Design requires independence + the same standard (AC-11.5/11.6); only tests 85–91 cover it |
+| **R-16** | **A green CI run is mis-read as proof that the design DDL works** | **P2** | **Mitigated by Rule 4 / §6.1; the design DDL is executed by no workflow at any SHA** |
 
 ---
 
@@ -435,20 +447,36 @@ Design-document anchors: §11.24 L1311, §11.25 L1351, §11.26 L1392, §11.27 L1
 
 ## 6. PR #6 dependency status (verified, not assumed)
 
-Verified directly at `f5d6c63`, not taken from the design text:
+Verified directly at **`9de9b201`**, not taken from the design text:
 
-- `backend/scripts/grant_runtime_role.sql` — 24,415 B
-  - `public.nomi_membership_writers_complete()` defined at **L64**, `REVOKE ALL … FROM PUBLIC` at L83
-  - protected list contains `enterprise_membership` / `enterprise_membership_event` at **L106–107**
-  - hardened switch gated on `NOT nomi_membership_writers_complete()` at **L132–133**
-  - business-DML exclusion at **L184–185**
-- `backend/scripts/upload_session_acl_fixture.sql` — 7,038 B, contains `consumed_scan_job_id`
-  (3 occurrences) → the OWN-028 fixture drift is addressed at this SHA
-- CI at `f5d6c63`: 7 check runs, **all `success`** (`backend` ×2, `postgres16-schema` ×2,
-  `compose-config` ×2, `frontend`)
+- `backend/scripts/grant_runtime_role.sql` — 27,343 B (24,415 B at `f5d6c63`; the growth is the OWN-033
+  precheck)
+  - **OWN-033 fail-closed catalog precheck** (comment at **L55**, checks from **L72**): refuses to grant
+    anything unless runtime/migration/maintenance attributes are already converged, no role is inherited
+    by runtime, and no object is owned by runtime
+  - `public.nomi_membership_writers_complete()` defined at **L136**, `REVOKE ALL … FROM PUBLIC` at **L155**
+  - protected list contains `enterprise_membership` / `enterprise_membership_event` at **L178–179**
+  - hardened switch gated on `NOT nomi_membership_writers_complete()` at **L205**
+- `backend/scripts/upload_session_acl_fixture.sql` — 7,038 B, `consumed_scan_job_id` ×3, identical at
+  `f5d6c63` and `9de9b201` → the OWN-028 fixture drift stays addressed
+- CI at `9de9b201`: 6 workflow runs, **all `success`** — Backend CI `48701980586`, database-schema
+  `48701980597` and `48701975199`, Frontend CI `48701980985`, Compose Configuration CI `48701980714`
+  and `48701975187` (the duplicated names are the push and pull_request events on one commit)
 
-What this does **not** prove: that the E.11 functions exist in any application database, that the API
-was switched to call them, or that any of tests 71–91 ran. PR #6 remains an unmerged branch.
+### 6.1 Evidence attribution — what each green check actually executes
+
+| Evidence | What it executes | What it does **not** cover |
+|---|---|---|
+| PR #6 CI @ `9de9b201` | PR #6 branch code: role bootstrap convergence, pre-GRANT catalog precheck, upload_session/membership ACL gates, fixture drift gate | The PR #8 design DDL; tests 71–91 |
+| PR #8 CI @ `8dcc548` (rebase push): Backend `48702651025`, database-schema `48702651018`, Compose `48702651027` — all `success` | The same PR #6 workflows, now running on the rebased branch | The design DDL is still never executed; a green run says nothing about §11.25–§11.27 behaviour |
+| PR #8 @ `dfcb8e2` (docs-only, CI-evidence attribution) | **0 check runs / 0 workflow runs** | Everything |
+| PR #10 @ the commit carrying this spec | **0 check runs** — every workflow in this repo is `paths:`-filtered (`backend/**`, `frontend/**`, `prototype/**`, `docker-compose.yml`, …) and this PR touches only `docs/architecture/*.md` | Not a failure and **not** a pass |
+
+**Historical snapshot (kept only as history, not current):** at `f5d6c63` the API reported 7 check runs,
+all `success`. That belongs to `f5d6c63`; it is not evidence for `9de9b201`.
+
+What none of this proves: that the E.11 functions exist in any application database, that the API was
+switched to call them, or that any of tests 71–91 ran. PR #6 remains an unmerged branch.
 
 ---
 
@@ -459,7 +487,13 @@ was switched to call them, or that any of tests 71–91 ran. PR #6 remains an un
 | `50e4e74` | 177 KB | 182 KB | OWN-019 absent → reported as a blocking gap (wrong at later baselines) |
 | `44cd17b` | 184,247 B | 187,449 B | §11.26 added (OWN-019); OWN-022/OWN-024 still missing; lock order membership-before-enterprise |
 | `3c0de0f` | 194,952 B | 217,637 B | §11.27 added: OWN-022 application gate, OWN-024 membership ACL, OWN-029 four-writer gate; **lock order now enterprise before membership**; PR #8 rebased onto PR #6 `f5d6c63` |
-| **`87614bd`** | **195,607 B** | **218,455 B** | One docs-only commit aligning the stated baseline with the OWN-029 rebase; DDL shifted +3 lines, so every anchor in this spec was re-grepped. Content of OWN-022/024/029 unchanged. |
+| `87614bd` | 195,607 B | 218,455 B | Docs-only baseline alignment; DDL +3 lines. Revision 2 was verified here. |
+| `8dcc548` | 196,516 B | 218,762 B | Rebase onto PR #6 `9de9b20`; comment-only baseline rewrite. Interim reading only (was never pushed as a spec revision). |
+| **`dfcb8e2`** | **196,417 B** | **218,891 B** | Docs-only "attribute CI evidence to the PR #6 workflow gates"; **comment-only** in the DDL (two comment blocks), but +4 lines total, so every anchor above was re-grepped. No §11.24–§11.27 technical change. |
+
+Verification of the last claim: `diff` of the DDL between `87614bd` and `dfcb8e2` touches only two
+comment blocks (header lines 4–14 and the closing status note), and contains **zero** matches for
+`CREATE FUNCTION` / `CREATE TABLE` / `ALTER TABLE` / `GRANT` / `REVOKE` in the changed lines.
 
 ---
 
@@ -469,13 +503,15 @@ was switched to call them, or that any of tests 71–91 ran. PR #6 remains an un
 - **No AC is `VERIFIED`.** Every PG16 / API / E2E result in the design is NOT RUN or `SUBMITTER REPORTED`.
   The E.11 writer functions are design-only in PR #8; PR #6 carries only the grant-script predicate and
   the fixture.
-- The API still writes the membership tables directly as runtime at `f5d6c63`; the hardened ACL is only
-  correct **once the four E.11 functions are deployed** (AC-11). Deploying the grant script alone would
-  remove the write path.
+- The API still writes the membership tables directly as runtime at `9de9b201` (E.11 comment block in the
+  DDL says so explicitly); the hardened ACL is only correct **once the four E.11 functions are deployed**
+  (AC-11). Deploying the grant script alone would remove the write path.
 - The scanner worker/provider is still not runnable end to end (the design states this explicitly).
 - PR #8 and PR #10 remain Draft. Implementation stays **BLOCKED** until migrations, the E.11 functions,
   a real scanner worker, and PG16/E2E acceptance exist.
 - This spec is stacked on PR #8's design; it modifies neither `main` nor PR #8.
+- The PR #10 **description** is updated in the same push that carries this revision; it must not keep
+  `44cd17b` / `87614bd` / `f5d6c63` as the current baseline.
 
 ---
 
@@ -496,17 +532,22 @@ was switched to call them, or that any of tests 71–91 ran. PR #6 remains an un
 
 ## 10. Self-consistency check performed for this revision
 
-What was actually verified against `87614bd` (not copied from prose):
+What was actually verified against `dfcb8e2` (not copied from prose):
 
-1. Every AC anchor in §3 exists at the cited DDL line (grep-verified at `87614bd`: L697, L831, L1312,
-   L1314, L1607, L1651, L1684, L1713, L3289, L3306, L3311, L3380, L3450, L3509, L3679, L4106, L4431).
-2. The lock order in AC-02.5 matches §11.26 / §11.27 prose **and** the DDL comments; the previous
-   revision's order was removed everywhere, including in the test descriptions.
+1. Every AC anchor in §3 exists at the cited DDL line (grep-verified at `dfcb8e2`: L701, L835, L1316,
+   L1318, L1611, L1655, L1688, L1717, L3293, L3309, L3315, L3384, L3454, L3513, L3683, L4110, L4435).
+   The previous revision's numbers (L697, L831, L1312, L1314, L1607, L1651, L1684, L1713, L3289, L3306,
+   L3311, L3380, L3450, L3509, L3679, L4106, L4431) were all re-checked and none survives.
+2. The lock order in AC-02.5 matches §11.26 / §11.27 prose **and** the DDL comments at L1316, L1318,
+   L1688 and L3309; the revision-1 order appears nowhere except in the sentence that calls it wrong.
 3. OWN-022, OWN-024 and OWN-029 each have their **own** AC with their own test numbers; none is folded
    into AC-02/AC-03 where it could not be tested in isolation.
 4. Every status is one of the six vocabulary values; `VERIFIED` appears nowhere as a claim; every PG16
    statement taken from a submitter report is labelled `SUBMITTER REPORTED`.
-5. The PR #6 facts in §6 were read from `f5d6c63` files and check runs, not from the design document.
+5. The PR #6 facts in §6 were read from `9de9b201` files and check runs, not from the design document;
+   the `f5d6c63` run count is labelled a historical snapshot.
+6. The claim "the two upstream steps were comment-only" was checked with `diff` on both design files,
+   not inferred from the commit messages.
 
 What this revision does **not** claim: that the four E.11 functions work, that the API calls them, that
 any test passed, or that the design is complete.
