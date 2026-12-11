@@ -192,8 +192,9 @@ async def _get_visible_group(
                     FROM group_production_participant p
                     WHERE p.group_production_id = gp.id AND p.status = 'confirmed')
                     AS confirmed_quantity,
-                   gp.cutoff_at, gp.expected_delivery_date, gp.status, gp.notes,
-                   gp.created_by_account_id::text AS created_by_account_id,
+                   gp.cutoff_at, gp.expected_delivery_date, gp.status,
+                   CASE WHEN gp.enterprise_id = :enterprise_id
+                        THEN gp.notes ELSE NULL END AS notes,
                    gp.created_at, gp.updated_at,
                    EXISTS (
                        SELECT 1 FROM group_production_participant participant
@@ -348,7 +349,9 @@ async def list_group_productions(
                    gp.variant_id::text AS variant_id, gp.title, gp.product_name_snapshot,
                    gp.model_code_snapshot, gp.variant_name_snapshot, gp.target_quantity,
                    gp.minimum_quantity, gp.quantity_unit, gp.visibility_scope,
-                   gp.cutoff_at, gp.expected_delivery_date, gp.status, gp.notes,
+                   gp.cutoff_at, gp.expected_delivery_date, gp.status,
+                   CASE WHEN gp.enterprise_id = :enterprise_id
+                        THEN gp.notes ELSE NULL END AS notes,
                    gp.created_at, gp.updated_at,
                    (SELECT count(*) FROM group_production_participant p
                     WHERE p.group_production_id = gp.id AND p.status = 'confirmed')
@@ -478,13 +481,17 @@ async def get_group_production(
     progress = await session.execute(
         text(
             """
-            SELECT progress_code, quantity_completed, quantity_unit, note, created_at
-            FROM group_production_progress
-            WHERE group_production_id = :group_id
-            ORDER BY created_at
+            SELECT pr.progress_code, pr.quantity_completed, pr.quantity_unit,
+                   CASE WHEN gp.enterprise_id = :enterprise_id
+                        THEN pr.note ELSE NULL END AS note,
+                   pr.created_at
+            FROM group_production_progress pr
+            JOIN group_production gp ON gp.id = pr.group_production_id
+            WHERE pr.group_production_id = :group_id
+            ORDER BY pr.created_at
             """
         ),
-        {"group_id": group_id},
+        {"group_id": group_id, "enterprise_id": enterprise_id},
     )
     group["progress"] = [dict(row) for row in progress.mappings().all()]
     return group
@@ -1304,12 +1311,16 @@ async def list_group_progress(
     result = await session.execute(
         text(
             """
-            SELECT progress_code, quantity_completed, quantity_unit, note, created_at
-            FROM group_production_progress
-            WHERE group_production_id = :group_id
-            ORDER BY created_at
+            SELECT pr.progress_code, pr.quantity_completed, pr.quantity_unit,
+                   CASE WHEN gp.enterprise_id = :enterprise_id
+                        THEN pr.note ELSE NULL END AS note,
+                   pr.created_at
+            FROM group_production_progress pr
+            JOIN group_production gp ON gp.id = pr.group_production_id
+            WHERE pr.group_production_id = :group_id
+            ORDER BY pr.created_at
             """
         ),
-        {"group_id": group_id},
+        {"group_id": group_id, "enterprise_id": enterprise_id},
     )
     return {"items": [dict(row) for row in result.mappings().all()]}

@@ -1,0 +1,539 @@
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
+
+from app.core.config import get_settings
+from app.core.identity import VerifiedIdentity
+from app.main import create_app
+
+OWNER_NOTE = "OWNER INTERNAL GROUP NOTE"
+PROGRESS_NOTE = "OWNER INTERNAL PROGRESS NOTE"
+BUYER_NOTE = "BUYER PRIVATE PARTICIPATION NOTE"
+
+
+def _headers(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _list_items(client: TestClient, enterprise_id, headers) -> list[dict]:
+    response = client.get(
+        "/api/v1/workbench/group-productions",
+        params={"enterprise_id": str(enterprise_id)},
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["items"]
+
+
+def _find_group(items: list[dict], group_id: str) -> dict:
+    return next(item for item in items if item["group_production_id"] == group_id)
+
+
+def _detail(client: TestClient, group_id: str, enterprise_id, headers) -> dict:
+    response = client.get(
+        f"/api/v1/workbench/group-productions/{group_id}",
+        params={"enterprise_id": str(enterprise_id)},
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _progress(client: TestClient, group_id: str, enterprise_id, headers) -> list[dict]:
+    response = client.get(
+        f"/api/v1/workbench/group-productions/{group_id}/progress",
+        params={"enterprise_id": str(enterprise_id)},
+        headers=headers,
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["items"]
+
+
+def _assert_no_creator(payload: dict) -> None:
+    assert "created_by_account_id" not in payload
+
+
+def test_group_production_internal_field_disclosure(monkeypatch) -> None:
+    suffix = uuid4()
+    names = [
+        "owner",
+        "owner-viewer",
+        "buyer",
+        "buyer-viewer",
+        "reader",
+        "reader-viewer",
+        "outsider",
+    ]
+    tokens = {f"{name}-token": name for name in names}
+    subjects = {token: f"g5-{name}-{suffix}" for token, name in tokens.items()}
+
+    def fake_verify(token, _settings):
+        subject = subjects[token]
+        return VerifiedIdentity(
+            issuer="https://identity.example.test/",
+            subject=subject,
+            email=f"{subject}@example.test",
+            email_verified=True,
+            display_name=subject,
+        )
+
+    monkeypatch.setattr("app.core.auth.verify_identity_token", fake_verify)
+    engine = create_engine(get_settings().database_url.replace("+asyncpg", "+psycopg"))
+    enterprise_ids: list[str] = []
+    factory_id = None
+    product_id = None
+    group_id = None
+
+    try:
+        with TestClient(create_app()) as client:
+            accounts = {}
+            for token in tokens:
+                response = client.get("/api/v1/auth/me", headers=_headers(token))
+                assert response.status_code == 200, response.text
+                accounts[token] = response.json()
+
+            owner_headers = _headers("owner-token")
+            owner_viewer_headers = _headers("owner-viewer-token")
+            buyer_headers = _headers("buyer-token")
+            buyer_viewer_headers = _headers("buyer-viewer-token")
+            reader_headers = _headers("reader-token")
+            reader_viewer_headers = _headers("reader-viewer-token")
+            outsider_headers = _headers("outsider-token")
+
+            with engine.begin() as connection:
+                owner_enterprise = connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise (legal_name, country_code)
+                        VALUES ('G5 Owner Enterprise', 'CN')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                buyer_enterprise = connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise (legal_name, country_code)
+                        VALUES ('G5 Participant Enterprise', 'SG')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                reader_enterprise = connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise (legal_name, country_code)
+                        VALUES ('G5 Platform Reader Enterprise', 'JP')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                enterprise_ids.extend(
+                    [str(owner_enterprise), str(buyer_enterprise), str(reader_enterprise)]
+                )
+
+                memberships = [
+                    ("owner-token", owner_enterprise, "owner"),
+                    ("owner-viewer-token", owner_enterprise, "viewer"),
+                    ("buyer-token", buyer_enterprise, "owner"),
+                    ("buyer-viewer-token", buyer_enterprise, "viewer"),
+                    ("reader-token", reader_enterprise, "owner"),
+                    ("reader-viewer-token", reader_enterprise, "viewer"),
+                ]
+                for token, enterprise_id, role in memberships:
+                    connection.execute(
+                        text(
+                            """
+                            INSERT INTO enterprise_membership
+                                (user_account_id, enterprise_id, membership_role,
+                                 membership_status, joined_at)
+                            VALUES
+                                (CAST(:account_id AS uuid), :enterprise_id, :role,
+                                 'active', now())
+                            """
+                        ),
+                        {
+                            "account_id": accounts[token]["id"],
+                            "enterprise_id": enterprise_id,
+                            "role": role,
+                        },
+                    )
+
+                factory_id = connection.execute(
+                    text(
+                        """
+                        INSERT INTO factory_profile (profile_name)
+                        VALUES ('G5 Disclosure Factory')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_factory_relation
+                            (enterprise_id, factory_profile_id, relation_type)
+                        VALUES (:enterprise_id, :factory_id, 'owner')
+                        """
+                    ),
+                    {"enterprise_id": owner_enterprise, "factory_id": factory_id},
+                )
+                product_id = connection.execute(
+                    text(
+                        """
+                        INSERT INTO product (enterprise_id, product_name)
+                        VALUES (:enterprise_id, 'G5 Disclosure Product')
+                        RETURNING id
+                        """
+                    ),
+                    {"enterprise_id": owner_enterprise},
+                ).scalar_one()
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO product_factory_relation
+                            (product_id, factory_profile_id, production_relation_type,
+                             enterprise_id, enterprise_factory_relation_id)
+                        VALUES
+                            (:product_id, :factory_id, 'self_manufactured', :enterprise_id,
+                             (SELECT id FROM enterprise_factory_relation
+                              WHERE enterprise_id = :enterprise_id
+                                AND factory_profile_id = :factory_id
+                              ORDER BY created_at, id LIMIT 1))
+                        """
+                    ),
+                    {
+                        "product_id": product_id,
+                        "factory_id": factory_id,
+                        "enterprise_id": owner_enterprise,
+                    },
+                )
+
+            created = client.post(
+                "/api/v1/workbench/group-productions",
+                headers=owner_headers,
+                json={
+                    "enterprise_id": str(owner_enterprise),
+                    "factory_profile_id": str(factory_id),
+                    "product_id": str(product_id),
+                    "title": "G5 disclosure group production",
+                    "target_quantity": 100,
+                    "minimum_quantity": 50,
+                    "quantity_unit": "pieces",
+                    "visibility_scope": "platform",
+                    "notes": OWNER_NOTE,
+                },
+            )
+            assert created.status_code == 201, created.text
+            group_id = created.json()["group_production_id"]
+            assert created.json()["notes"] == OWNER_NOTE
+            _assert_no_creator(created.json())
+
+            published = client.post(
+                f"/api/v1/workbench/group-productions/{group_id}/publish",
+                params={"enterprise_id": str(owner_enterprise)},
+                headers=owner_headers,
+            )
+            assert published.status_code == 200, published.text
+
+            joined = client.post(
+                f"/api/v1/workbench/group-productions/{group_id}/participants",
+                params={"enterprise_id": str(buyer_enterprise)},
+                headers=buyer_headers,
+                json={
+                    "requested_quantity": 100,
+                    "quantity_unit": "pieces",
+                    "note": BUYER_NOTE,
+                },
+            )
+            assert joined.status_code == 201, joined.text
+            participant_id = joined.json()["participant_id"]
+
+            confirmed_participant = client.post(
+                f"/api/v1/workbench/group-productions/{group_id}/participants/{participant_id}/confirm",
+                params={"enterprise_id": str(owner_enterprise)},
+                headers=owner_headers,
+            )
+            assert confirmed_participant.status_code == 200, confirmed_participant.text
+
+            confirmed_group = client.post(
+                f"/api/v1/workbench/group-productions/{group_id}/confirm",
+                params={"enterprise_id": str(owner_enterprise)},
+                headers=owner_headers,
+            )
+            assert confirmed_group.status_code == 200, confirmed_group.text
+            assert confirmed_group.json()["status"] == "confirmed"
+
+            order = client.post(
+                f"/api/v1/workbench/group-productions/{group_id}/participants/{participant_id}/orders",
+                params={"enterprise_id": str(owner_enterprise)},
+                headers=owner_headers,
+                json={"order_quantity": 80},
+            )
+            assert order.status_code == 201, order.text
+            order_id = order.json()["order_id"]
+
+            progress_created = client.post(
+                f"/api/v1/workbench/group-productions/{group_id}/progress",
+                params={"enterprise_id": str(owner_enterprise)},
+                headers=owner_headers,
+                json={
+                    "progress_code": "production",
+                    "quantity_completed": 20,
+                    "quantity_unit": "pieces",
+                    "note": PROGRESS_NOTE,
+                },
+            )
+            assert progress_created.status_code == 201, progress_created.text
+
+            # --- List path ---
+            owner_list = _list_items(client, owner_enterprise, owner_headers)
+            owner_row = _find_group(owner_list, group_id)
+            assert owner_row["notes"] == OWNER_NOTE
+            _assert_no_creator(owner_row)
+
+            owner_viewer_list = _list_items(client, owner_enterprise, owner_viewer_headers)
+            assert _find_group(owner_viewer_list, group_id)["notes"] == OWNER_NOTE
+
+            buyer_list = _list_items(client, buyer_enterprise, buyer_headers)
+            buyer_row = _find_group(buyer_list, group_id)
+            assert buyer_row["notes"] is None
+            _assert_no_creator(buyer_row)
+            assert buyer_row["title"] == "G5 disclosure group production"
+
+            buyer_viewer_list = _list_items(client, buyer_enterprise, buyer_viewer_headers)
+            assert _find_group(buyer_viewer_list, group_id)["notes"] is None
+
+            reader_list = _list_items(client, reader_enterprise, reader_headers)
+            reader_row = _find_group(reader_list, group_id)
+            assert reader_row["notes"] is None
+            _assert_no_creator(reader_row)
+            assert float(reader_row["target_quantity"]) == 100
+
+            reader_viewer_list = _list_items(client, reader_enterprise, reader_viewer_headers)
+            assert _find_group(reader_viewer_list, group_id)["notes"] is None
+
+            # --- Detail path ---
+            owner_detail = _detail(client, group_id, owner_enterprise, owner_headers)
+            assert owner_detail["notes"] == OWNER_NOTE
+            assert owner_detail["progress"][0]["note"] == PROGRESS_NOTE
+            _assert_no_creator(owner_detail)
+
+            owner_viewer_detail = _detail(
+                client, group_id, owner_enterprise, owner_viewer_headers
+            )
+            assert owner_viewer_detail["notes"] == OWNER_NOTE
+            assert owner_viewer_detail["progress"][0]["note"] == PROGRESS_NOTE
+
+            buyer_detail = _detail(client, group_id, buyer_enterprise, buyer_headers)
+            assert buyer_detail["notes"] is None
+            assert buyer_detail["progress"][0]["note"] is None
+            assert buyer_detail["progress"][0]["progress_code"] == "production"
+            assert float(buyer_detail["progress"][0]["quantity_completed"]) == 20
+            assert buyer_detail["progress"][0]["quantity_unit"] == "pieces"
+            assert buyer_detail["my_participation"]["participant_id"] == participant_id
+            _assert_no_creator(buyer_detail)
+
+            buyer_viewer_detail = _detail(
+                client, group_id, buyer_enterprise, buyer_viewer_headers
+            )
+            assert buyer_viewer_detail["notes"] is None
+            assert buyer_viewer_detail["progress"][0]["note"] is None
+
+            reader_detail = _detail(client, group_id, reader_enterprise, reader_headers)
+            assert reader_detail["notes"] is None
+            assert reader_detail["progress"][0]["note"] is None
+            assert float(reader_detail["target_quantity"]) == 100
+            assert reader_detail["my_participation"] is None
+            _assert_no_creator(reader_detail)
+
+            reader_viewer_detail = _detail(
+                client, group_id, reader_enterprise, reader_viewer_headers
+            )
+            assert reader_viewer_detail["notes"] is None
+            assert reader_viewer_detail["progress"][0]["note"] is None
+
+            # --- Progress path ---
+            owner_progress = _progress(client, group_id, owner_enterprise, owner_headers)
+            assert owner_progress[0]["note"] == PROGRESS_NOTE
+
+            owner_viewer_progress = _progress(
+                client, group_id, owner_enterprise, owner_viewer_headers
+            )
+            assert owner_viewer_progress[0]["note"] == PROGRESS_NOTE
+
+            buyer_progress = _progress(client, group_id, buyer_enterprise, buyer_headers)
+            assert buyer_progress[0]["note"] is None
+            assert buyer_progress[0]["progress_code"] == "production"
+            assert float(buyer_progress[0]["quantity_completed"]) == 20
+            assert buyer_progress[0]["quantity_unit"] == "pieces"
+            assert buyer_progress[0]["created_at"]
+
+            buyer_viewer_progress = _progress(
+                client, group_id, buyer_enterprise, buyer_viewer_headers
+            )
+            assert buyer_viewer_progress[0]["note"] is None
+
+            reader_progress = _progress(client, group_id, reader_enterprise, reader_headers)
+            assert reader_progress[0]["note"] is None
+            reader_viewer_progress = _progress(
+                client, group_id, reader_enterprise, reader_viewer_headers
+            )
+            assert reader_viewer_progress[0]["note"] is None
+
+            # --- Participant notes and orders boundaries ---
+            owner_participants = client.get(
+                f"/api/v1/workbench/group-productions/{group_id}/participants",
+                params={"enterprise_id": str(owner_enterprise)},
+                headers=owner_headers,
+            )
+            assert owner_participants.status_code == 200, owner_participants.text
+            assert owner_participants.json()["items"][0]["note"] == BUYER_NOTE
+
+            for headers, enterprise_id in (
+                (buyer_headers, buyer_enterprise),
+                (reader_headers, reader_enterprise),
+            ):
+                forbidden_participants = client.get(
+                    f"/api/v1/workbench/group-productions/{group_id}/participants",
+                    params={"enterprise_id": str(enterprise_id)},
+                    headers=headers,
+                )
+                assert forbidden_participants.status_code == 404
+
+            owner_orders = client.get(
+                f"/api/v1/workbench/group-productions/{group_id}/orders",
+                params={"enterprise_id": str(owner_enterprise)},
+                headers=owner_headers,
+            )
+            assert owner_orders.status_code == 200
+            assert len(owner_orders.json()["items"]) == 1
+            assert owner_orders.json()["items"][0]["order_id"] == order_id
+
+            buyer_orders = client.get(
+                f"/api/v1/workbench/group-productions/{group_id}/orders",
+                params={"enterprise_id": str(buyer_enterprise)},
+                headers=buyer_headers,
+            )
+            assert buyer_orders.status_code == 200
+            assert len(buyer_orders.json()["items"]) == 1
+
+            reader_orders = client.get(
+                f"/api/v1/workbench/group-productions/{group_id}/orders",
+                params={"enterprise_id": str(reader_enterprise)},
+                headers=reader_headers,
+            )
+            assert reader_orders.status_code == 200
+            assert reader_orders.json()["items"] == []
+
+            # --- Viewer write denial ---
+            viewer_patch = client.patch(
+                f"/api/v1/workbench/group-productions/{group_id}",
+                params={"enterprise_id": str(owner_enterprise)},
+                headers=owner_viewer_headers,
+                json={"title": "viewer should not write"},
+            )
+            assert viewer_patch.status_code == 403
+
+            viewer_progress = client.post(
+                f"/api/v1/workbench/group-productions/{group_id}/progress",
+                params={"enterprise_id": str(buyer_enterprise)},
+                headers=buyer_viewer_headers,
+                json={"progress_code": "production", "quantity_completed": 1},
+            )
+            assert viewer_progress.status_code == 403
+
+            # --- Cross-tenant, no membership and anonymous ---
+            reader_cross_tenant = client.get(
+                "/api/v1/workbench/group-productions",
+                params={"enterprise_id": str(owner_enterprise)},
+                headers=reader_headers,
+            )
+            assert reader_cross_tenant.status_code == 403
+
+            outsider_list = client.get(
+                "/api/v1/workbench/group-productions",
+                params={"enterprise_id": str(owner_enterprise)},
+                headers=outsider_headers,
+            )
+            assert outsider_list.status_code == 403
+
+            for path in (
+                f"/api/v1/workbench/group-productions/{group_id}",
+                f"/api/v1/workbench/group-productions/{group_id}/progress",
+            ):
+                anonymous = client.get(
+                    path,
+                    params={"enterprise_id": str(owner_enterprise)},
+                )
+                assert anonymous.status_code == 401
+
+                outsider = client.get(
+                    path,
+                    params={"enterprise_id": str(owner_enterprise)},
+                    headers=outsider_headers,
+                )
+                assert outsider.status_code == 403
+    finally:
+        with engine.begin() as connection:
+            if group_id:
+                connection.execute(
+                    text(
+                        "DELETE FROM group_production_progress "
+                        "WHERE group_production_id = CAST(:id AS uuid)"
+                    ),
+                    {"id": group_id},
+                )
+                connection.execute(
+                    text(
+                        "DELETE FROM group_production_order "
+                        "WHERE group_production_id = CAST(:id AS uuid)"
+                    ),
+                    {"id": group_id},
+                )
+                connection.execute(
+                    text(
+                        "DELETE FROM group_production_participant "
+                        "WHERE group_production_id = CAST(:id AS uuid)"
+                    ),
+                    {"id": group_id},
+                )
+                connection.execute(
+                    text("DELETE FROM group_production WHERE id = CAST(:id AS uuid)"),
+                    {"id": group_id},
+                )
+            if product_id:
+                connection.execute(
+                    text("DELETE FROM product_factory_relation WHERE product_id = CAST(:id AS uuid)"),
+                    {"id": str(product_id)},
+                )
+                connection.execute(
+                    text("DELETE FROM product WHERE id = CAST(:id AS uuid)"),
+                    {"id": str(product_id)},
+                )
+            if factory_id:
+                connection.execute(
+                    text(
+                        "DELETE FROM enterprise_factory_relation "
+                        "WHERE factory_profile_id = CAST(:id AS uuid)"
+                    ),
+                    {"id": str(factory_id)},
+                )
+                connection.execute(
+                    text("DELETE FROM factory_profile WHERE id = CAST(:id AS uuid)"),
+                    {"id": str(factory_id)},
+                )
+            if enterprise_ids:
+                connection.execute(
+                    text(
+                        "DELETE FROM enterprise_membership "
+                        "WHERE enterprise_id = ANY(CAST(:ids AS uuid[]))"
+                    ),
+                    {"ids": enterprise_ids},
+                )
+                connection.execute(
+                    text("DELETE FROM enterprise WHERE id = ANY(CAST(:ids AS uuid[]))"),
+                    {"ids": enterprise_ids},
+                )
+        engine.dispose()
