@@ -298,3 +298,65 @@ jobs:
           fi
           psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 \
             -c 'REVOKE DELETE ON upload_session FROM nomi_runtime'
+
+      - name: Verify enterprise_membership ACL gate once controlled writers exist
+        env:
+          PGPASSWORD: nomi_schema_test_only
+        run: |
+          set -euo pipefail
+          # A stub with the controlled-writer signature flips the grant script
+          # into the hardened branch. This tests the ACL switch, not the
+          # function body (the real writers ship with PR #8 E.11).
+          psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE OR REPLACE FUNCTION public.nomi_invite_enterprise_member(
+              uuid, uuid, uuid, varchar
+          ) RETURNS uuid LANGUAGE sql AS 'SELECT NULL::uuid';
+          SQL
+          psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 \
+            -f backend/scripts/grant_runtime_role.sql
+          psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          BEGIN
+            IF NOT has_table_privilege('nomi_runtime', 'enterprise_membership', 'SELECT') THEN
+              RAISE EXCEPTION 'runtime lost enterprise_membership SELECT';
+            END IF;
+            IF has_table_privilege('nomi_runtime', 'enterprise_membership', 'INSERT')
+               OR has_table_privilege('nomi_runtime', 'enterprise_membership', 'UPDATE')
+               OR has_table_privilege('nomi_runtime', 'enterprise_membership', 'DELETE')
+               OR has_table_privilege('nomi_runtime', 'enterprise_membership', 'TRUNCATE')
+               OR has_any_column_privilege('nomi_runtime', 'enterprise_membership', 'INSERT')
+               OR has_any_column_privilege('nomi_runtime', 'enterprise_membership', 'UPDATE')
+            THEN
+              RAISE EXCEPTION 'runtime regained direct enterprise_membership DML';
+            END IF;
+            IF has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'INSERT')
+               OR has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'UPDATE')
+               OR has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'DELETE')
+               OR has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'TRUNCATE')
+               OR has_any_column_privilege('nomi_runtime', 'enterprise_membership_event', 'INSERT')
+               OR has_any_column_privilege('nomi_runtime', 'enterprise_membership_event', 'UPDATE')
+            THEN
+              RAISE EXCEPTION 'runtime can forge enterprise_membership_event rows';
+            END IF;
+          END $$;
+          SQL
+          # Negative proof: an over-grant applied after the script must be
+          # visible to the same fail-closed check.
+          psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 \
+            -c 'GRANT INSERT ON enterprise_membership TO nomi_runtime'
+          if psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          BEGIN
+            IF has_table_privilege('nomi_runtime', 'enterprise_membership', 'INSERT') THEN
+              RAISE EXCEPTION 'over-grant detected';
+            END IF;
+          END $$;
+          SQL
+          then
+            echo 'enterprise_membership ACL gate failed to detect an over-grant' >&2
+            exit 1
+          fi
+          psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 \
+            -c 'REVOKE INSERT ON enterprise_membership FROM nomi_runtime'
+          psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 \
+            -c 'DROP FUNCTION public.nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)'

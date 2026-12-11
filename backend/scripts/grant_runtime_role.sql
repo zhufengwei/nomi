@@ -68,6 +68,8 @@ BEGIN
         'supplier_application_attachment',
         'enterprise_upload_session',
         'upload_session',
+        'enterprise_membership',
+        'enterprise_membership_event',
         'scan_job_dispatch_proof',
         'maintenance_authorization',
         'maintenance_exception_approval'
@@ -81,6 +83,19 @@ BEGIN
            AND to_regclass('public.file_asset_version_scan_state') IS NULL
            AND to_regclass('public.enterprise_upload_session') IS NULL
            AND to_regclass('public.upload_session') IS NULL
+        THEN
+            CONTINUE;
+        END IF;
+        -- Enterprise membership is writer-function-only only once the
+        -- controlled writers (PR #8 E.11) exist. Until that release the API
+        -- still INSERTs/UPDATEs enterprise_membership directly as
+        -- nomi_runtime; revoking early would break invite/accept/role changes.
+        -- to_regprocedure (not to_regclass) is the relation-independent way to
+        -- detect the function signature.
+        IF protected_table IN ('enterprise_membership', 'enterprise_membership_event')
+           AND to_regprocedure(
+                   'public.nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)'
+               ) IS NULL
         THEN
             CONTINUE;
         END IF;
@@ -126,6 +141,16 @@ BEGIN
               'maintenance_authorization',
               'maintenance_exception_approval'
           ])
+          -- Conditional membership exclusion: keep legacy direct DML while the
+          -- controlled writers do not exist, stop it once they do. Adding the
+          -- tables to the static list would break the current API before the
+          -- PR #8 E.11 release.
+          AND NOT (
+              tablename IN ('enterprise_membership', 'enterprise_membership_event')
+              AND to_regprocedure(
+                      'public.nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)'
+                  ) IS NOT NULL
+          )
     LOOP
         EXECUTE format(
             'GRANT INSERT, UPDATE, DELETE ON TABLE public.%I TO nomi_runtime',
@@ -198,6 +223,24 @@ BEGIN
     IF to_regclass('public.upload_session') IS NOT NULL THEN
         EXECUTE 'GRANT SELECT, INSERT ON TABLE public.upload_session TO nomi_runtime';
         EXECUTE 'GRANT UPDATE (revoked_at) ON TABLE public.upload_session TO nomi_runtime';
+    END IF;
+
+    -- OWN-024 controlled membership writers (PR #8 E.11). Runtime keeps
+    -- SELECT for role/membership checks; every write goes through the
+    -- SECURITY DEFINER functions. Only applies once those functions exist.
+    IF to_regclass('public.enterprise_membership') IS NOT NULL
+       AND to_regprocedure(
+               'public.nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)'
+           ) IS NOT NULL
+    THEN
+        EXECUTE 'GRANT SELECT ON TABLE public.enterprise_membership TO nomi_runtime';
+    END IF;
+    IF to_regclass('public.enterprise_membership_event') IS NOT NULL
+       AND to_regprocedure(
+               'public.nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)'
+           ) IS NOT NULL
+    THEN
+        EXECUTE 'GRANT SELECT ON TABLE public.enterprise_membership_event TO nomi_runtime';
     END IF;
 END;
 $$;
@@ -363,6 +406,42 @@ BEGIN
         LIMIT 1;
         IF bad_column IS NOT NULL THEN
             RAISE EXCEPTION 'runtime can UPDATE upload_session.%', bad_column;
+        END IF;
+    END IF;
+
+    -- OWN-024: once the controlled membership writers exist runtime must be
+    -- read-only on the membership tables. This is the script-side counterpart
+    -- of PR #8 F.5b; both must pass before the API starts. The legacy window
+    -- (functions absent) intentionally keeps direct DML for the current API.
+    IF to_regprocedure(
+           'public.nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)'
+       ) IS NOT NULL
+    THEN
+        IF to_regclass('public.enterprise_membership') IS NOT NULL THEN
+            IF NOT has_table_privilege('nomi_runtime', 'enterprise_membership', 'SELECT')
+            THEN
+                RAISE EXCEPTION 'runtime lost enterprise_membership SELECT';
+            END IF;
+            IF has_table_privilege('nomi_runtime', 'enterprise_membership', 'INSERT')
+               OR has_table_privilege('nomi_runtime', 'enterprise_membership', 'UPDATE')
+               OR has_table_privilege('nomi_runtime', 'enterprise_membership', 'DELETE')
+               OR has_table_privilege('nomi_runtime', 'enterprise_membership', 'TRUNCATE')
+               OR has_any_column_privilege('nomi_runtime', 'enterprise_membership', 'INSERT')
+               OR has_any_column_privilege('nomi_runtime', 'enterprise_membership', 'UPDATE')
+            THEN
+                RAISE EXCEPTION 'runtime regained direct enterprise_membership DML';
+            END IF;
+        END IF;
+        IF to_regclass('public.enterprise_membership_event') IS NOT NULL THEN
+            IF has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'INSERT')
+               OR has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'UPDATE')
+               OR has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'DELETE')
+               OR has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'TRUNCATE')
+               OR has_any_column_privilege('nomi_runtime', 'enterprise_membership_event', 'INSERT')
+               OR has_any_column_privilege('nomi_runtime', 'enterprise_membership_event', 'UPDATE')
+            THEN
+                RAISE EXCEPTION 'runtime can forge enterprise_membership_event rows';
+            END IF;
         END IF;
     END IF;
 
