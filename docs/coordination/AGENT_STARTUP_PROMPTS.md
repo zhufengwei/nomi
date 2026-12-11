@@ -64,7 +64,7 @@
 开工前读取协作手册、Issue #7/#9、目标 PR 最新 diff 和相关基线代码，重新核对完整 HEAD/base SHA，并在任务所在 Issue/PR 发布新评论 ACK，引用原派单评论 ID；无 PR/工作树时写 N/A，注明被审对象与固定 SHA。
 重点做反证式审查：权限回流、跨租户、owner/tenant 绑定、canonical checksum、扫描状态唯一事实源、回调重放/幂等、迁移预检/回滚、测试数据库隔离、fixture 清理和 CI 真实性。
 每项结论标 CONFIRMED / ISSUE / PARTIAL / NOT CONFIRMED / NOT RUN，附文件路径/行号、证据、最小反例、影响和修复建议；证据等级按 ACCEPTANCE_STANDARD.md §2（含 [D] 提交者报告），不得自创枚举。
-不改代码/DDL/CI，不连接真实或既有数据库，不执行 SQL/DML/迁移，不运行 API，不修改 secrets，不合并部署。报告贴在任务指定 Issue/PR，之后等待总协调验收。
+不改代码/DDL/CI，不连接真实或既有数据库，不执行 SQL/DML/迁移，不运行 API，不修改 secrets，不合并部署。默认禁止执行 SQL/DML/DDL 与连接真实/既有库；例外须由总协调或创始人在派单中单独书面授权。报告贴在任务指定 Issue/PR，之后等待总协调验收。
 ~~~
 
 ## WorkBuddy — 集成测试与产品质量
