@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 from uuid import UUID, uuid4
 
+import db_guard
 import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
@@ -232,13 +233,14 @@ def test_group_order_identity_constraints_reject_mismatches() -> None:
             transaction.rollback()
 
 
-def test_group_order_migration_fails_closed_on_legacy_mismatch() -> None:
+def test_group_order_migration_fails_closed_on_legacy_mismatch(admin_database_url) -> None:
     settings = get_settings()
     url = make_url(settings.database_url.replace("+asyncpg", "+psycopg"))
-    admin_engine = create_engine(url.set(database="postgres"), isolation_level="AUTOCOMMIT")
+    admin_engine = create_engine(admin_database_url, isolation_level="AUTOCOMMIT")
     database_name = f"nomi_group_order_{uuid4().hex}"
     temporary_url = url.set(database=database_name)
     backend_root = Path(__file__).resolve().parents[1]
+    db_guard.authorize_subprocess_database_url(temporary_url)
 
     try:
         with admin_engine.connect() as connection:
