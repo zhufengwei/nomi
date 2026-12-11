@@ -5,6 +5,7 @@ import type { ColumnsType } from "antd/es/table";
 import { useEffect, useState } from "react";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
 import { useAuth } from "@/components/auth-provider";
+import { DirectoryDisclosureCard } from "@/components/directory-disclosure-card";
 
 interface MemberRow {
   membership_id: string;
@@ -187,7 +188,7 @@ export default function MembersPage() {
       <div className="page-heading">
         <div>
           <Typography.Title level={2}>组织成员</Typography.Title>
-          <Typography.Paragraph>管理企业成员邀请，查看成员角色和加入状态。</Typography.Paragraph>
+          <Typography.Paragraph>管理企业成员邀请与加入状态，并维护企业在平台搜索中的披露范围。</Typography.Paragraph>
         </div>
         {canInvite && <Button type="primary" onClick={() => setInviteOpen(true)}>邀请成员</Button>}
       </div>
@@ -196,6 +197,13 @@ export default function MembersPage() {
         <div className="panel-toolbar"><strong>成员列表</strong><span className="page-note">共 {items.length} 人</span></div>
         <Table rowKey="membership_id" columns={columns} dataSource={items} loading={loading} pagination={{ pageSize: 10 }} scroll={{ x: 760 }} />
       </div>
+      <DirectoryDisclosureCard
+        key={`${selectedEnterpriseId ?? ""}:${actorRole}`}
+        enterpriseId={selectedEnterpriseId}
+        legalName={currentOrganization?.legal_name}
+        businessTypes={currentOrganization?.business_types}
+        role={actorRole}
+      />
       <Modal
         title="邀请企业成员"
         open={inviteOpen}
