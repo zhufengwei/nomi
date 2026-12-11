@@ -101,9 +101,16 @@ def _require_test_database_url(environ: Mapping[str, str]) -> str:
     return raw
 
 
-def _database_key(url: str) -> tuple[str | None, int | None, str | None]:
+def _database_key(url: str) -> tuple[str | None, int | None, str | None, str | None]:
+    """Identity of the target database, including the connecting role.
+
+    The username is part of the key so the app URL and the test URL cannot
+    diverge by role while still matching on host/port/database. The password is
+    deliberately excluded: it is never compared, never reported, and never
+    appears in any guard error message.
+    """
     parsed = make_url(url)
-    return (parsed.host, parsed.port, parsed.database)
+    return (parsed.host, parsed.port, parsed.database, parsed.username)
 
 
 def _assert_database_match(app_url: str, test_url: str) -> None:
@@ -115,6 +122,23 @@ def _assert_database_match(app_url: str, test_url: str) -> None:
 
 def _assert_app_and_test_database_match(test_url: str) -> None:
     _assert_database_match(get_settings().database_url, test_url)
+
+
+def _assert_connected_database(connection, test_url: str) -> None:
+    """Recheck `current_database()` on a live connection before destructuring writes.
+
+    Every test in this module that connects directly to the database to insert
+    or delete rows must call this first, so a URL that points at some other
+    database cannot be modified even if the string-level checks passed.
+    """
+    current_database = connection.execute(
+        text("SELECT current_database()")
+    ).scalar_one()
+    expected_database = make_url(test_url).database
+    if current_database != expected_database:
+        raise RuntimeError(
+            "NOMI_TEST_DATABASE_URL does not point at the connected database"
+        )
 
 
 def _delete_test_accounts(connection, subjects: list[str], provider: str) -> int:
@@ -199,14 +223,70 @@ def test_app_and_test_database_mismatch_fails_closed(monkeypatch) -> None:
     monkeypatch.setattr(get_settings(), "database_url", test_url)
     _assert_app_and_test_database_match(test_url)
 
+    # The password is not part of the database identity; only host/port/database/role are.
+    _assert_database_match(
+        "postgresql+psycopg://u:different-password@localhost/nomi_backend_test",
+        test_url,
+    )
+
     for mismatched in (
         "postgresql+psycopg://u:p@otherhost/nomi_backend_test",
         "postgresql+psycopg://u:p@localhost:5433/nomi_backend_test",
         "postgresql+psycopg://u:p@localhost/nomi_app",
+        "postgresql+psycopg://other_role:p@localhost/nomi_backend_test",
     ):
         monkeypatch.setattr(get_settings(), "database_url", mismatched)
         with pytest.raises(RuntimeError, match="same test database"):
             _assert_app_and_test_database_match(test_url)
+
+
+class _FakeScalarResult:
+    def __init__(self, value: str) -> None:
+        self._value = value
+
+    def scalar_one(self) -> str:
+        return self._value
+
+
+class _FakeConnection:
+    """Minimal stand-in so the live-connection recheck is testable without a DB."""
+
+    def __init__(self, database: str) -> None:
+        self._database = database
+        self.executed: list[str] = []
+
+    def execute(self, statement) -> _FakeScalarResult:
+        self.executed.append(str(statement))
+        return _FakeScalarResult(self._database)
+
+
+def test_connected_database_recheck_fails_closed() -> None:
+    test_url = "postgresql+psycopg://u:p@localhost/nomi_backend_test"
+
+    accepted = _FakeConnection("nomi_backend_test")
+    assert _assert_connected_database(accepted, test_url) is None
+    assert len(accepted.executed) == 1
+    assert "current_database()" in accepted.executed[0]
+
+    for connected in ("nomI_backend_test", "nomi_app", "postgres"):
+        with pytest.raises(RuntimeError, match="does not point at the connected database"):
+            _assert_connected_database(_FakeConnection(connected), test_url)
+
+
+def test_guard_errors_never_echo_the_password(monkeypatch) -> None:
+    password = "do-not-leak-this-password"
+    url = f"postgresql+psycopg://u:{password}@localhost/nomi_backend_test"
+
+    with pytest.raises(RuntimeError) as opt_in_error:
+        _require_test_database_url({"NOMI_TEST_DATABASE_URL": url})
+    assert password not in str(opt_in_error.value)
+
+    monkeypatch.setattr(get_settings(), "database_url", url)
+    with pytest.raises(RuntimeError) as mismatch_error:
+        _assert_app_and_test_database_match(
+            "postgresql+psycopg://u:x@otherhost/nomi_backend_test"
+        )
+    assert password not in str(mismatch_error.value)
 
 
 def test_cleanup_removes_account_by_subject_and_provider_without_recorded_id() -> None:
@@ -225,6 +305,7 @@ def test_cleanup_removes_account_by_subject_and_provider_without_recorded_id() -
 
     try:
         with engine.begin() as connection:
+            _assert_connected_database(connection, test_url)
             before_accounts = connection.execute(
                 text("SELECT count(*) FROM user_account")
             ).scalar_one()
@@ -315,14 +396,7 @@ def test_group_production_internal_field_disclosure(monkeypatch) -> None:
 
     try:
         with engine.connect() as connection:
-            current_database = connection.execute(
-                text("SELECT current_database()")
-            ).scalar_one()
-            expected_database = make_url(test_url).database
-            if current_database != expected_database:
-                raise RuntimeError(
-                    "NOMI_TEST_DATABASE_URL does not point at the connected database"
-                )
+            _assert_connected_database(connection, test_url)
             before_accounts = connection.execute(
                 text("SELECT count(*) FROM user_account")
             ).scalar_one()
