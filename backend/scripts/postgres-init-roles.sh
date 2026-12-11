@@ -103,6 +103,14 @@ ALTER ROLE nomi_maintenance NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
 
 GRANT CONNECT ON DATABASE :"db" TO :"runtime_user", :"migration_user";
 GRANT USAGE, CREATE ON SCHEMA public TO :"migration_user";
+-- OWN-044: converge schema CREATE. A persistent volume can still carry the
+-- pre-PG15 default (CREATE on public to PUBLIC) or an explicit runtime grant;
+-- effective CREATE on a schema lets the API install objects in it. Migration
+-- keeps the explicit CREATE granted above. Other business schemas are not
+-- rewritten blindly: grant_runtime_role.sql fails closed if runtime still has
+-- effective CREATE on any non-system schema.
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+REVOKE CREATE ON SCHEMA public FROM :"runtime_user";
 GRANT USAGE ON SCHEMA public TO :"runtime_user";
 
 -- Objects created by future migrations remain reachable by the runtime role,

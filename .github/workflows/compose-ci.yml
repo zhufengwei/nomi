@@ -472,6 +472,37 @@ jobs:
           grep -q 'nomi_runtime inherits another role' /tmp/db-grants-inherited.log
           psql_super -c 'REVOKE nomi_ci_inherited FROM nomi_runtime'
           compose run --rm --no-deps db-grants
+          # OWN-044: converge a historical CREATE on public granted to PUBLIC
+          # or directly to runtime, then prove migration keeps CREATE.
+          psql_super -c 'GRANT CREATE ON SCHEMA public TO PUBLIC'
+          psql_super -c 'GRANT CREATE ON SCHEMA public TO nomi_runtime'
+          compose up --force-recreate --no-deps db-roles
+          psql_super <<'SQL'
+          DO $$
+          BEGIN
+            IF has_schema_privilege('nomi_runtime', 'public', 'CREATE') THEN
+              RAISE EXCEPTION 'runtime kept schema CREATE after bootstrap';
+            END IF;
+            IF NOT has_schema_privilege('nomi_migration', 'public', 'CREATE') THEN
+              RAISE EXCEPTION 'migration lost schema CREATE';
+            END IF;
+          END $$;
+          SQL
+          # A schema CREATE grant injected after the bootstrap must fail the
+          # grant precheck closed; the next bootstrap run converges it.
+          psql_super -c 'GRANT CREATE ON SCHEMA public TO PUBLIC'
+          set +e
+          compose run --rm --no-deps db-grants >/tmp/db-grants-schema.log 2>&1
+          schema_rc=$?
+          set -e
+          if [ "$schema_rc" -eq 0 ]; then
+            echo 'grant precheck accepted runtime schema CREATE' >&2
+            exit 1
+          fi
+          echo "schema-CREATE db-grants exit=$schema_rc (expected non-zero)"
+          grep -q 'nomi_runtime has CREATE on schema public' /tmp/db-grants-schema.log
+          compose up --force-recreate --no-deps db-roles
+          compose run --rm --no-deps db-grants
 
       - name: Stop test stack
         if: always()

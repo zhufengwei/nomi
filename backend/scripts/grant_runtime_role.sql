@@ -62,6 +62,7 @@
 DO $$
 DECLARE
     v_role record;
+    v_schema record;
 BEGIN
     IF (SELECT count(*) FROM pg_roles
         WHERE rolname IN ('nomi_runtime', 'nomi_migration')) <> 2 THEN
@@ -118,6 +119,21 @@ BEGIN
     THEN
         RAISE EXCEPTION 'nomi_runtime owns a schema, relation, function or database';
     END IF;
+
+    -- OWN-044: table ACLs are not the whole boundary. A persistent volume can
+    -- carry CREATE on public to PUBLIC or a direct runtime grant on any
+    -- business schema. Check the effective privilege (inheritance and PUBLIC
+    -- included) on every non-system schema and fail closed; the bootstrap
+    -- converges public, unknown schemas must be handled by the operator.
+    FOR v_schema IN
+        SELECT n.oid, n.nspname FROM pg_namespace n
+        WHERE n.nspname <> 'information_schema'
+          AND n.nspname NOT LIKE 'pg\_%'
+    LOOP
+        IF has_schema_privilege('nomi_runtime', v_schema.oid, 'CREATE') THEN
+            RAISE EXCEPTION 'nomi_runtime has CREATE on schema %', v_schema.nspname;
+        END IF;
+    END LOOP;
 END;
 $$;
 
