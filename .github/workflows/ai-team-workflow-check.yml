@@ -8,6 +8,8 @@ on:
       - ".github/workflows/ai-team-*.yml"
       - "scripts/ai-team-guard.cjs"
       - "scripts/ai-team-guard.test.cjs"
+      - "scripts/ai-team-reply.cjs"
+      - "scripts/ai-team-reply.test.cjs"
       - "scripts/check-ai-team-workflows.py"
       - "docs/ai-team-actions.md"
 
@@ -27,8 +29,10 @@ jobs:
         uses: actions/setup-node@39370e3970a6d050c480ffad4ff0ed4d3fdee5af # v4.1.0
         with:
           node-version: "20"
-      - name: Run guard unit tests
-        run: node --test scripts/ai-team-guard.test.cjs
+      - name: Run guard and reply unit tests
+        run: |
+          node --test scripts/ai-team-guard.test.cjs
+          node --test scripts/ai-team-reply.test.cjs
       - name: Run workflow policy checks
         run: |
           python -m pip install --quiet "pyyaml==6.0.2"

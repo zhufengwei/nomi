@@ -107,10 +107,8 @@ def assert_gpt_workflow(path: Path) -> None:
 
     if permissions(guard) != {"contents": "read", "pull-requests": "read"}:
         fail("guard job must request only contents: read and pull-requests: read")
-    if permissions(reply) != {"issues": "write"}:
-        fail("reply job must request only issues: write")
-    if "contents" in permissions(reply):
-        fail("reply job must not request contents permission")
+    if permissions(reply) != {"contents": "read", "issues": "write"}:
+        fail("reply job must request only contents: read and issues: write")
 
     guard_runs = "\n".join(
         str(step.get("run", "")) for step in guard.get("steps") or []
@@ -118,24 +116,39 @@ def assert_gpt_workflow(path: Path) -> None:
     if "scripts/ai-team-guard.cjs" not in guard_runs:
         fail("guard job must run scripts/ai-team-guard.cjs")
 
+    reply_runs = "\n".join(
+        str(step.get("run", "")) for step in reply.get("steps") or []
+    )
+    if "scripts/ai-team-reply.cjs" not in reply_runs:
+        fail("reply job must run scripts/ai-team-reply.cjs")
+
     if reply.get("needs") != "guard":
         fail("reply job must depend on the guard job")
     condition = str(reply.get("if", ""))
     if "needs.guard.outputs.allow == 'true'" not in condition:
         fail("reply job must run only when the guard output is allow=true")
 
-    text = path.read_text(encoding="utf-8")
+    concurrency = str(document.get("concurrency") or "")
+    if "github.event.comment.id" not in concurrency:
+        fail("concurrency must be keyed by the trigger comment id")
+
+    reply_script = ROOT / "scripts" / "ai-team-reply.cjs"
+    if not reply_script.exists():
+        fail("scripts/ai-team-reply.cjs is missing")
+    reply_text = reply_script.read_text(encoding="utf-8")
     for required in (
+        "direction: 'desc'",
+        "per_page",
         "untrusted_pr_content",
         "AbortSignal.timeout(",
         "x-request-id",
         "ai-team:gpt-reply:",
     ):
-        if required not in text:
-            fail(f"ai-team-gpt.yml is missing the required guard: {required}")
+        if required not in reply_text:
+            fail(f"ai-team-reply.cjs is missing the required guard: {required}")
     for forbidden in ("response.text()", "detail.slice"):
-        if forbidden in text:
-            fail(f"ai-team-gpt.yml must not log API response bodies ({forbidden})")
+        if forbidden in reply_text:
+            fail(f"ai-team-reply.cjs must not log API response bodies ({forbidden})")
 
 
 def assert_docs() -> None:

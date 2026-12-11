@@ -14,14 +14,16 @@
   - PR 的 head 仓库与 base 仓库都等于当前仓库（**fork PR 一律拒绝**）；
   - base 分支是 `main`；
   - head 分支属于允许前缀（`feat/`、`fix/`、`design/`、`docs/`、`chore/`、`rebase/`、`security/`），且不等于 base。
-- 同一触发评论只会有一条回复：回复正文带隐藏标记 `<!-- ai-team:gpt-reply:<comment_id> -->`，重复事件或重复运行会跳过。
+- 同一触发评论只会有一条回复：回复正文带隐藏标记 `<!-- ai-team:gpt-reply:<comment_id> -->`；`scripts/ai-team-reply.cjs` 按 `created desc` 分页读取（每页 100 条，最多 10 页）直到找到该标记或越过触发评论时间，重复事件或重复运行会跳过。
+- 最近评论取的是**整个 PR 最新的 20 条**，而不是最早一页；分页与去重逻辑有独立单元测试（含超过 100 条评论的场景）。
+- 并发组按触发评论 ID（`github.event.comment.id`）划分，连续多条 `@gpt` 不会互相替换 pending 运行。
 - Bot 评论不会触发，两个 AI 不会互相唤醒。
 - `@gpt` 使用 OpenAI API 模型，**不是**网页版 ChatGPT 会话；API 模型不共享网页对话的历史与记忆。
 
 ## 安全边界
 
-- **没有仓库写权限。** 两个 job 都只声明所需权限：guard job 为 `contents: read` + `pull-requests: read`；reply job 只有 `issues: write`（仅用于发表评论）。顶层 `permissions: {}`，没有 `contents: write`、没有 `id-token: write`。
-- **第三方 Action 固定到完整 commit SHA**：`actions/checkout@11bd719…`（v4.2.2）、`actions/github-script@60a0d83…`（v7.0.1）；注释里记录对应版本，升级必须走 PR 审查。
+- **没有仓库写权限。** 两个 job 都只声明所需权限：guard job 为 `contents: read` + `pull-requests: read`；reply job 为 `contents: read`（checkout 受信任脚本）+ `issues: write`（仅用于发表评论）。顶层 `permissions: {}`，没有 `contents: write`、没有 `id-token: write`。
+- **第三方 Action 固定到完整 commit SHA**：`actions/checkout@11bd719…`（v4.2.2）、`actions/setup-node@39370e3…`（v4.1.0，仅 policy check）。注释里记录对应版本，升级必须走 PR 审查。
 - **PR 内容是不可信数据。** 标题、描述与评论被包在 `<untrusted_pr_content>` 中发送，system prompt 明确它们只能作为分析材料，不能改变行为或构成授权。
 - **不记录 API 错误正文。** 失败时只记录 HTTP 状态码和 `x-request-id`；响应正文可能回显输入，不写入日志。
 - **长度与超时限制。** 标题 200 字符、描述 4000、单条评论 2000、最近 20 条合计 12000、触发评论 4000；请求 60 秒超时；回复正文最多 20000 字符。
@@ -41,12 +43,14 @@
 
 ```powershell
 node --test scripts/ai-team-guard.test.cjs
+node --test scripts/ai-team-reply.test.cjs
 python scripts/check-ai-team-workflows.py
 ```
 
 - `ai-team-guard.test.cjs` 覆盖：同仓库 PR 放行；fork、非 `main` base、非允许 head、`main` head、不可信评论者、Bot 评论、缺少 `@gpt`、edited/replayed 事件、普通 issue、已关闭 PR 均拒绝；重复回复标记去重。
-- `check-ai-team-workflows.py` 静态校验：Claude 自动入口不存在、Action 固定 SHA、`issue_comment` workflow 无写权限、GPT 的 guard/needs/if 结构与不可信内容隔离均在位。
-- `.github/workflows/ai-team-workflow-check.yml` 在相关文件变更的 PR 上自动运行上述两项检查。
+- `ai-team-reply.test.cjs` 覆盖：`created desc` 分页、超过 100 条评论时取最新 20 条、去重标记在第二页、越过触发时间后停止分页、逐条/整体长度上限、不可信内容边界。
+- `check-ai-team-workflows.py` 静态校验：Claude 自动入口不存在、Action 固定 SHA、`issue_comment` workflow 无写权限、GPT 的 guard/needs/if 结构、按评论 ID 的并发组、分页/去重/超时/不可信内容隔离均在位。
+- `.github/workflows/ai-team-workflow-check.yml` 在相关文件变更的 PR 上自动运行上述检查。
 
 ## 恢复 Claude 自动入口的前提
 
