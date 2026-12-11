@@ -51,7 +51,7 @@
     | `maintenance_exception_approval` | 无 |
 - 脚本先 REVOKE 保护表上的所有旧授权，再逐列 REVOKE 残余列级 ACL（`REVOKE ALL ON TABLE` 不会清除列级授权），最后按上表重授；重复执行不会恢复越权权限。
 - `upload_session` 是上传会话 bearer 能力表：runtime 只能 SELECT/INSERT 和单向撤销 `revoked_at`；DELETE、TRUNCATE 与其他列 UPDATE 都拒绝。脚本自检逐列检查有效权限（含继承与残留列级 ACL），任何不匹配立即失败，因此 `db-grants` 失败会阻断 `api` 启动。
-- `enterprise_membership` / `enterprise_membership_event` 是受控写表（OWN-024）：一旦 PR #8 E.11 的 `nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)` 存在，脚本把两表移出业务 DML 循环，撤销表级与列级写权限，只授 runtime `SELECT`；成员邀请/接受/撤销/角色变更只能走 SECURITY DEFINER 函数。函数尚不存在时保留 legacy 直写，避免在 API 切换前破坏成员管理功能。检测使用 `to_regprocedure`（`to_regclass` 只查关系，不能检测函数）。
+- `enterprise_membership` / `enterprise_membership_event` 是受控写表（OWN-024/OWN-027）：只有当 PR #8 E.11 的**四个**写函数全部存在且签名匹配时，脚本才把两表移出业务 DML 循环、撤销表级与列级写权限并只授 runtime `SELECT`；任一缺失或签名漂移都保持 legacy 直写，绝不部分切换。四个签名由脚本内的 `nomi_membership_writers_complete()` 统一判定，保护名单跳过、业务 DML 排除、最小 GRANT 与自检共用该判据（`to_regprocedure`，`to_regclass` 只查关系不能检测函数）。函数集合：`nomi_invite_enterprise_member(uuid,uuid,uuid,varchar)`、`nomi_respond_membership_invitation(uuid,uuid,boolean)`、`nomi_revoke_membership_invitation(uuid,uuid,uuid)`、`nomi_update_enterprise_member(uuid,uuid,uuid,varchar,varchar)`。成员邀请/接受/撤销/角色变更只能走这些 SECURITY DEFINER 函数。
 - 当 `file_asset_version_scan_state`、`enterprise_upload_session` 或 `upload_session` 存在（upload-lifecycle schema 已启用）时，脚本不再授予 scan job 的 INSERT/UPDATE；job 创建/领取/判定只走受控函数。
 - 对已存在的 bootstrap 表（如 schema-test 直接执行 SQL），同样运行 `grant_runtime_role.sql`。
 - runtime 不获得 `CREATE` on schema、`TRUNCATE`、DDL、角色管理或 `BYPASSRLS`。
@@ -73,7 +73,7 @@
 - `supplier_attachment_scan_job` 不能 DELETE/TRUNCATE；upload-lifecycle schema 出现后也不能 INSERT/UPDATE；
 - `file_asset_version_scan_state` / `enterprise_upload_session` / `upload_session` 在其存在时按上表授权；
 - `upload_session` 存在时：SELECT/INSERT 与 `UPDATE(revoked_at)` 允许；表级 UPDATE、DELETE、TRUNCATE 与除 `revoked_at` 外每个列的 UPDATE 都拒绝；有效权限检查覆盖 role 继承和残留列级 ACL；
-- 受控成员写函数（`nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)`）存在时：runtime 对 `enterprise_membership` / `enterprise_membership_event` 仅 SELECT；表级 INSERT/UPDATE/DELETE/TRUNCATE 与列级 INSERT/UPDATE 全部拒绝；函数不存在（legacy 窗口）时保留当前 API 所需直写；
+- 受控成员写函数**完整集合**存在时：runtime 对 `enterprise_membership` / `enterprise_membership_event` 仅 SELECT；表级 INSERT/UPDATE/DELETE/TRUNCATE 与列级 INSERT/UPDATE 全部拒绝；任一函数缺失或签名漂移时保留当前 API 所需直写（legacy 窗口），不得部分切换；
 - proof / maintenance authorization / exception approval 表对 runtime 完全不可见。
 
 CI：
@@ -81,7 +81,7 @@ CI：
 - `backend-ci` 通过 pytest 执行上述测试；
 - `database-schema` 在 bootstrap schema 上创建 runtime 角色，验证属性、owner、GRANT、保护表最小权限与 schema CREATE 权限；并用 `backend/scripts/upload_session_acl_fixture.sql`（PR #8 C.1 真实表结构的逐字副本）执行“建表 → 授权脚本 → 正反向断言”，其中反向场景先 `GRANT DELETE` 再证明门禁会失败；
 - `compose-ci` 验证 API 使用 `nomi_runtime`、migrate 使用 `nomi_migration`、`db-grants` 在 migrate 之后运行，且 API 不再使用 bootstrap 用户；同样执行 upload_session 门禁（建表 → 重跑授权脚本 → 有效权限正反向断言），任何失败阻断发布。
-- 两个 CI 工作流还执行 `enterprise_membership` 门禁：创建受控写函数签名的 stub（仅用于切换授权脚本分支）→ 重跑授权脚本 → 断言 runtime 仅 SELECT、无表级/列级写 → 注入 `GRANT INSERT` 证明门禁会失败 → 清理 stub。任何失败阻断发布。
+- 两个 CI 工作流还执行 `enterprise_membership` 门禁：创建四个受控写函数签名的 stub → 重跑授权脚本 → 断言 runtime 仅 SELECT、无表级/列级写 → 逐一删除任一函数（四个场景）验证仍为 legacy 直写 → 用一个签名漂移的函数验证仍为 legacy → 恢复完整集合后断言 hardened → 重跑幂等 → 注入 `GRANT INSERT` 证明门禁会失败 → 清理 stub。任何失败阻断发布。
 - 迁移或授权脚本每次变化后都必须重跑 `db-grants`；`db-grants` 失败时 `api` 不会启动。upload-lifecycle 迁移落地时，把 fixture 步骤替换为真实迁移，不得删除该 gate。
 
 ## 5. RLS 与后续

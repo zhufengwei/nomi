@@ -26,6 +26,13 @@
 --       upload_session                   SELECT + INSERT + UPDATE(revoked_at)
 --                                        (PR #8 revision 5 name; the former
 --                                        design name stays protected too)
+--       enterprise_membership            once the complete PR #8 E.11 writer
+--                                        set exists: SELECT only; before that
+--                                        the legacy API keeps INSERT/UPDATE/
+--                                        DELETE
+--       enterprise_membership_event      same switch: SELECT only once the
+--                                        complete writer set exists, legacy
+--                                        INSERT before
 --       scan_job_dispatch_proof          none
 --       maintenance_authorization        none
 --       maintenance_exception_approval   none
@@ -46,6 +53,34 @@ GRANT USAGE ON SCHEMA public TO nomi_runtime;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO nomi_runtime;
 REVOKE TRUNCATE ON ALL TABLES IN SCHEMA public FROM nomi_runtime;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO nomi_runtime;
+
+-- Single source of truth for the legacy -> hardened membership switch
+-- (OWN-027/OWN-029). The switch must require the COMPLETE E.11 writer set;
+-- checking only the invite function could revoke the legacy DML while accept,
+-- decline, invitation-revoke or member-update are still missing or have a
+-- drifted signature, breaking those paths after deployment. Every condition
+-- below (protected-list skip, business-DML exclusion, explicit SELECT and the
+-- self-check) calls this one predicate, so the branches cannot diverge.
+CREATE OR REPLACE FUNCTION public.nomi_membership_writers_complete()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SET search_path = pg_catalog, public
+AS $$
+    SELECT to_regprocedure(
+               'public.nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)'
+           ) IS NOT NULL
+       AND to_regprocedure(
+               'public.nomi_respond_membership_invitation(uuid, uuid, boolean)'
+           ) IS NOT NULL
+       AND to_regprocedure(
+               'public.nomi_revoke_membership_invitation(uuid, uuid, uuid)'
+           ) IS NOT NULL
+       AND to_regprocedure(
+               'public.nomi_update_enterprise_member(uuid, uuid, uuid, varchar, varchar)'
+           ) IS NOT NULL
+$$;
+REVOKE ALL ON FUNCTION public.nomi_membership_writers_complete() FROM PUBLIC;
 
 -- Remove every legacy grant on the protected surface before re-granting.
 -- REVOKE ALL ON TABLE removes table-level privileges only; a residual
@@ -86,16 +121,16 @@ BEGIN
         THEN
             CONTINUE;
         END IF;
-        -- Enterprise membership is writer-function-only only once the
-        -- controlled writers (PR #8 E.11) exist. Until that release the API
+        -- Enterprise membership becomes writer-function-only only once the
+        -- COMPLETE E.11 writer set exists (see
+        -- nomi_membership_writers_complete()). Until that release the API
         -- still INSERTs/UPDATEs enterprise_membership directly as
-        -- nomi_runtime; revoking early would break invite/accept/role changes.
-        -- to_regprocedure (not to_regclass) is the relation-independent way to
-        -- detect the function signature.
+        -- nomi_runtime; revoking early (for example with only the invite
+        -- function present) would break accept/decline/revoke/update. This is
+        -- the same predicate used by the business-DML exclusion, the explicit
+        -- SELECT grants and the self-check.
         IF protected_table IN ('enterprise_membership', 'enterprise_membership_event')
-           AND to_regprocedure(
-                   'public.nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)'
-               ) IS NULL
+           AND NOT nomi_membership_writers_complete()
         THEN
             CONTINUE;
         END IF;
@@ -147,9 +182,7 @@ BEGIN
           -- PR #8 E.11 release.
           AND NOT (
               tablename IN ('enterprise_membership', 'enterprise_membership_event')
-              AND to_regprocedure(
-                      'public.nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)'
-                  ) IS NOT NULL
+              AND nomi_membership_writers_complete()
           )
     LOOP
         EXECUTE format(
@@ -229,16 +262,12 @@ BEGIN
     -- SELECT for role/membership checks; every write goes through the
     -- SECURITY DEFINER functions. Only applies once those functions exist.
     IF to_regclass('public.enterprise_membership') IS NOT NULL
-       AND to_regprocedure(
-               'public.nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)'
-           ) IS NOT NULL
+       AND nomi_membership_writers_complete()
     THEN
         EXECUTE 'GRANT SELECT ON TABLE public.enterprise_membership TO nomi_runtime';
     END IF;
     IF to_regclass('public.enterprise_membership_event') IS NOT NULL
-       AND to_regprocedure(
-               'public.nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)'
-           ) IS NOT NULL
+       AND nomi_membership_writers_complete()
     THEN
         EXECUTE 'GRANT SELECT ON TABLE public.enterprise_membership_event TO nomi_runtime';
     END IF;
@@ -413,9 +442,7 @@ BEGIN
     -- read-only on the membership tables. This is the script-side counterpart
     -- of PR #8 F.5b; both must pass before the API starts. The legacy window
     -- (functions absent) intentionally keeps direct DML for the current API.
-    IF to_regprocedure(
-           'public.nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)'
-       ) IS NOT NULL
+    IF nomi_membership_writers_complete()
     THEN
         IF to_regclass('public.enterprise_membership') IS NOT NULL THEN
             IF NOT has_table_privilege('nomi_runtime', 'enterprise_membership', 'SELECT')
