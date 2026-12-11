@@ -2,13 +2,14 @@
 
 > **Status: DESIGN-LEVEL ACCEPTANCE SPECIFICATION — NOT IMPLEMENTED, NOT TESTED, NOT MIGRATED.**
 >
-> **Revision 7** — baselines: PR #8 head `2ac0611` (read-only backfill preview, §11.28) on PR #6
-> `71a1342` (OWN-044). Supersedes revision 6 (`d78d612`), revision 5 (`f5ae09e`), revision 4
-> (`c24b927`) and revision 3 (`1ceae75`). Revision 7 aligns AC-13 with the real preview contract
-> (there is no dry-run switch in the migration), makes tests 98–104 executable, narrows #115 to the
-> D.3 mapping table (two `error` source rows become `unknown`, not `error`), defines the F.5b anchor
-> as `IF` L4487 / `FOREACH` L4488 / comment L4473, and records the PR #8↔PR #6 dependency boundary
-> (merge-base `9de9b20`; no rebase performed).
+> **Revision 8** — baselines: PR #8 head `72bcfc2` (COORD-011 preview tightening, §11.28) on PR #6
+> `71a1342` (OWN-044). Supersedes revision 7 (`2cf916e`), revision 6 (`d78d612`), revision 5
+> (`f5ae09e`), revision 4 (`c24b927`) and revision 3 (`1ceae75`). Revision 8 incorporates
+> `CHATGPT-COORD-011`'s pre-submission review: the preview is declared and checked as pure SELECT/CTE
+> (no temp tables, no side-effecting functions, no lock), psql `ON_ERROR_STOP` exit behavior is
+> specified, the per-stage classes are mutually exclusive and partition their scope, #99 also asserts
+> `alembic_version` unchanged, #102 re-previews when data changed and claims equality only on a
+> quiescent database, and §7.1 states the explicit no-rebase deployment precondition.
 >
 > This document does **not** restate or replace the design. It converts the security requirements
 > already described in `ENTERPRISE_UPLOAD_LIFECYCLE_V1.md` (Revision 5 + OWN-029 addendum) and
@@ -16,22 +17,22 @@
 > criteria, and records what is **not** yet covered.
 >
 > **Verified baseline of this revision**
-> - Design head: **`2ac061178684a7fc3b6c4bc7910d33267465f433`**
->   (`design/enterprise-upload-lifecycle-v1`). Design doc **202,218 B**; DDL draft **222,883 B**;
->   read-only preview `ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql` **12,210 B** (all STATUS:
+> - Design head: **`72bcfc2fdf3d0f8088e3b1894e93b129855e5414`**
+>   (`design/enterprise-upload-lifecycle-v1`). Design doc **203,913 B**; DDL draft **222,883 B**;
+>   read-only preview `ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql` **12,506 B** (all STATUS:
 >   DESIGN ONLY / NOT EXECUTED)
 > - Parent baseline: PR #6 `fix/nomi-core-acceptance-v1` @ **`71a1342ac4e037726832fcb3749ec7626006d340`**
 >   (PR #8's recorded base is still the merge-base `9de9b20`; the branch tree intentionally does not
 >   vendor PR #6 implementation code — see §7.1)
 > - PR #2 head `4610327fa8f9c47b57696e0370f18be96603bfa2`
-> - Superseded baselines kept only in the delta log (§7): `d78d612`, `f5ae09e`, `c24b927`,
+> - Superseded baselines kept only in the delta log (§7): `2ac0611`, `d78d612`, `f5ae09e`, `c24b927`,
 >   `dfcb8e2`, `8dcc548`, `87614bd`, `3c0de0f`, `44cd17b`, `50e4e74`
 >
 > Scope: enterprise-owned uploads for product media and future enterprise file use cases.
 > References: Issue #7 (product-media decoupling), PR #8 (design proposal), Issue #9 (AUDIT-001).
-> Every § reference and line number below was read from `2ac0611`, not from an earlier commit.
-> Revision 6 → 7 baseline change is additive: PR #8 `381d3da` → `2ac0611` adds §11.28 and the preview
-> script and appends a DDL closing note (DDL 4,909 → 4,922 lines); no existing § or DDL anchor moved.
+> Every § reference and line number below was read from `72bcfc2`, not from an earlier commit.
+> Revision 7 → 8 baseline change is docs-only: PR #8 `2ac0611` → `72bcfc2` touches the design doc and
+> the preview script only (DDL unchanged at 4,922 lines); no existing § or DDL anchor moved.
 > PR #6 remains `71a1342`; the PR #6 file facts in §6 are unchanged.
 
 ---
@@ -107,6 +108,10 @@ Revision-7 change: replaces the non-existent "dry-run switch" assumption with th
 preview contract (tests 99/100/102 executable), narrows #115 to the D.3 mapping table (two `error`
 source rows map to `unknown`), defines the F.5b anchor (IF L4487 / FOREACH L4488 / comment L4473), and
 records the PR #8↔PR #6 dependency boundary. No design semantics changed; no test was run.
+Revision-8 change: applies COORD-011's pre-submission review — pure SELECT/CTE statement rule and psql
+exit behavior, mutually exclusive per-stage partitions, #99 `alembic_version` assertion, #102
+re-preview/quiescent-DB caveat, and the explicit no-rebase deployment precondition. No design semantics
+changed; no test was run.
 
 ---
 
@@ -322,7 +327,7 @@ upload_session; `SET ROLE` denied; membership DML denial per AC-10; schema CREAT
 
 **Status:** **PARTIAL.** Role attributes / membership / table ACL: `IMPLEMENTED (branch 71a1342)` +
 green CI, but not independently accepted. Schema CREATE: `CODE SUBMITTED — NOT ACCEPTED` on both PR #6
-`71a1342` and PR #8 `2ac0611` (AC-12); it must not be inferred from the table ACL matrix. **No AC here
+`71a1342` and PR #8 `72bcfc2` (AC-12); it must not be inferred from the table ACL matrix. **No AC here
 is `VERIFIED`**, and AC-06 as a whole must not be marked `VERIFIED` / `ACCEPTED` while AC-12 is
 unexecuted.
 
@@ -509,7 +514,7 @@ no such grant.
 is 5,896 B (5,366 B at `9de9b201`) — `REVOKE CREATE ON SCHEMA public FROM PUBLIC` **L112**,
 `… FROM :"runtime_user"` **L113**, `GRANT USAGE … TO runtime` **L114**; `grant_runtime_role.sql` is
 28,106 B (27,343 B at `9de9b201`) — effective-CREATE loop **L128–136**, raise at **L134**. PR #8
-`2ac0611` (unchanged from `381d3da`): F.4 gate **L3842–3860** (raise **L3853–3854**, migration assertion
+`72bcfc2` (unchanged from `381d3da`): F.4 gate **L3842–3860** (raise **L3853–3854**, migration assertion
 **L3858–3859**), F.5 gate **L4381–4395** (raise **L4388–4389**, migration assertion **L4393–4394**), PART H
 negative matrix **L4788–4799**. At `dfcb8e2` the DDL contains **zero** `has_schema_privilege` /
 `CREATE ON SCHEMA` / `REVOKE CREATE` occurrences.
@@ -534,12 +539,17 @@ is not a recovery test.
 - **AC-13.3** D.1–D.3 are deterministic and idempotent. Their **read-only preview** (design §11.28,
   `docs/architecture/ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql`) reports per-stage candidate,
   updatable, conflict, blocker and D.3 mapping-class counts without writing and without changing
-  migration state. It runs in a `REPEATABLE READ READ ONLY` transaction that ends in `ROLLBACK`; the
-  migration never calls it. Its output is a preflight snapshot, not a strong-consistency promise.
-  Rerunning the backfill writes no new rows and leaves identical values.
+  migration state. Every statement is a pure SELECT/CTE — no `CREATE TEMP TABLE`, no write to a
+  temporary or persistent table, no side-effecting function, no explicit lock. It runs in a
+  `REPEATABLE READ READ ONLY` transaction that ends in `ROLLBACK`; with `psql -v ON_ERROR_STOP=1` any
+  error exits non-zero and a successful run exits 0 after the rollback. The migration never calls it.
+  Its output is a preflight snapshot, not a strong-consistency promise. Rerunning the backfill writes
+  no new rows and leaves identical values.
 - **AC-13.4** Failure injection mid-backfill (constraint violation / injected exception) rolls back the
   whole backfill; after the cause is fixed, a fresh preview and the rerun succeed, and the rerun's
-  effects equal the preview's `updatable` / `would_insert` counts on a quiescent database.
+  effects equal the preview's `updatable` / `would_insert` counts on a quiescent database. If data
+  changed between the preview and the backfill, the preview must be rerun; this is not a concurrency
+  guarantee.
 - **AC-13.5** Recovery is forward repair only; no downgrade or destructive rollback is used, and a
   failed deploy cannot leave runtime with new privileges or partial canonical rows.
 - **AC-13.6** The deploy order is latest PR #6 role/grant gate → migration → F.4/F.5 → API; a failure in
@@ -555,6 +565,11 @@ precheck_zero_candidates, precheck_multiple_candidates, updatable, conflict, no_
 blockers_deleted_without_timestamp, classification, would_insert_classification, source_mapping}`.
 `source_mapping` exposes each legacy pair and its canonical result, including
 `error/pending_validation -> error/unavailable` and `error/rejected|deleted -> unknown/unavailable`.
+Each stage's classes are mutually exclusive and cover its scope: owner `scope_null_owner = updatable +
+conflict + no_candidate` (the `precheck_*` metrics are a separate B.1 view over all enterprise-owned
+rows); version metadata `scope_missing_metadata = updatable + conflict + no_candidate + partial_metadata`,
+where `conflict` counts only both-NULL rows; scan state `would_insert + would_skip_existing =
+total_versions`, and `classification` sums to `total_versions`.
 It is a preflight snapshot: equality with the backfill is asserted on a quiescent database; under
 concurrent writers only the classification counts are interpretable.
 
@@ -563,10 +578,10 @@ concurrent writers only the classification counts are interpretable.
 | # | Scenario | Expected |
 |---|---|---|
 | 98 | Apply the migration on the raw `0024` baseline | rc=0; expected tables/functions/constraints present |
-| 99 | Run the §11.28 preview twice into two files, then `diff` | identical output; transaction is READ ONLY (a write fails 25006); row counts of `file_asset`, `file_asset_version`, `file_asset_version_scan_state` unchanged; partitions hold: `owner.updatable+conflict+no_candidate = scope_null_owner`; `version_metadata.updatable+conflict+no_candidate+partial_metadata = scope_missing_metadata`; `scan_state.would_insert+would_skip_existing = total_versions`; `classification` sums to `total_versions` |
+| 99 | Statically confirm the preview is SELECT/CTE only, then run it twice into two files and `diff` | no `CREATE TEMP TABLE`/DML/DDL/side-effecting call in the script; identical output; transaction is READ ONLY (a write fails 25006); row counts of `file_asset`, `file_asset_version`, `file_asset_version_scan_state` and `alembic_version` unchanged; partitions hold: `owner.updatable+conflict+no_candidate = scope_null_owner`; `version_metadata.updatable+conflict+no_candidate+partial_metadata = scope_missing_metadata` (conflict is both-NULL only); `scan_state.would_insert+would_skip_existing = total_versions`; `classification` sums to `total_versions` |
 | 100 | Run the backfill twice, with the preview before/after | second run writes 0 rows; preview after shows `owner.updatable = 0`, `version_metadata.updatable = 0` for still-missing pairs, `scan_state.would_insert = 0`; values identical |
 | 101 | Inject a failure mid-backfill | transaction rolls back; migration version unchanged; no partial rows; the preview output is unchanged before/after |
-| 102 | Fix the injected cause, rerun the preview, then the backfill | backfill effects equal the preview: the drop in `file_asset` rows with NULL owner = `owner.updatable`; the drop in versions with both metadata fields NULL = `version_metadata.updatable`; new `file_asset_version_scan_state` rows = `scan_state.would_insert`; a second preview shows the same three counters at 0; rerun writes 0 |
+| 102 | Fix the injected cause, rerun the preview, then the backfill | on a quiescent database (re-preview if data changed), backfill effects equal the preview: the drop in `file_asset` rows with NULL owner = `owner.updatable`; the drop in versions with both metadata fields NULL = `version_metadata.updatable`; new `file_asset_version_scan_state` rows = `scan_state.would_insert`; a second preview shows the same three counters at 0; rerun writes 0; this is not a concurrency guarantee |
 | 103 | B.1–B.11 precheck failure | abort before any write; no schema change |
 | 104 | Simulate a failed deploy then forward repair | rerun is idempotent; no downgrade; runtime privileges unchanged |
 
@@ -575,7 +590,7 @@ has never been executed.
 
 ---
 
-## 3. AC → DDL anchor map (`2ac0611`)
+## 3. AC → DDL anchor map (`72bcfc2`)
 
 | AC | DDL anchor(s) |
 |---|---|
@@ -591,8 +606,8 @@ has never been executed.
 | AC-13 | L308 B.1, L560 B.8 prechecks; L1067 D.1, L1111 D.2, L1131 D.3 backfill; read-only preview §11.28 (`ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql`) |
 
 Design-document anchors: §11.24 L1311, §11.25 L1351, §11.26 L1392, §11.27 L1437; §11.28 L1502 —
-unchanged at `2ac0611` (§11.28 is appended, so §11.24–§11.27 did not move). All DDL anchors were
-re-grepped at `2ac0611`. The OWN-045 schema gate shifted the
+unchanged at `72bcfc2` (§11.28 edits are inside the appended section). All DDL anchors were
+re-grepped at `72bcfc2`. The OWN-045 schema gate shifted the
 **code anchors** F.4b L4115 → **L4137** (+22) and F.5b L4449 → **L4487** (+38; gate `IF` L4487,
 `FOREACH` L4488, comment L4473); the corresponding
 comment lines move L4110 → L4132 and L4435 → L4473. No other DDL anchor at or before L3683 moved.
@@ -682,10 +697,11 @@ taken from the design text:
 | PR #8 CI @ `8dcc548` (rebase push): Backend `48702651025`, database-schema `48702651018`, Compose `48702651027` — all `success` | The same PR #6 workflows, then at base `9de9b20` without OWN-044 | The design DDL is still never executed; a green run says nothing about §11.25–§11.27 behaviour |
 | PR #8 @ `381d3da` (OWN-045, revision 6 baseline) | **0 workflow runs** (checked via API) | Everything; the new F.4/F.5 schema gate has never executed |
 | PR #8 @ `2ac0611` (CLAUDE-DESIGN-005, docs-only preview design) | **0 workflow runs** (checked via API) | The §11.28 preview is a design artifact; nothing executes it |
+| PR #8 @ `72bcfc2` (COORD-011 tightening, docs-only) | **0 workflow runs** (checked via API) | The preview is still never executed by CI |
 | **PR #10 @ `1ceae75`** (revision 3, before this re-anchor) | **0 `pull_request`-event checks; 3 `push`-event workflow runs, all `success`** — Backend `48704101169`, database-schema `48704101204`, Compose `48704101318` | They ran PR #6 branch code; **not** the design DDL. The push compare (`9583dfd...1ceae75`) spanned a rebase and included `backend/scripts/*` and `.github/workflows/*`, which matched the `paths:` filters |
 | PR #10 @ `c24b927` (revision 4, superseded) | **0 workflow runs** (checked via API) | Everything |
 | PR #10 @ `f5ae09e` (revision 5, superseded by this revision) | **0 workflow runs** (checked via API) | Everything |
-| PR #10 @ the commit carrying revision 7 | **0 `pull_request` checks expected** — every workflow is `paths:`-filtered (`backend/**`, `frontend/**`, `prototype/**`, `docker-compose.yml`, …) and this PR touches only `docs/architecture/*.md`; the actual count is measured after the push and reported | Not a failure and **not** a pass |
+| PR #10 @ the commit carrying revision 8 | **0 `pull_request` checks expected** — every workflow is `paths:`-filtered (`backend/**`, `frontend/**`, `prototype/**`, `docker-compose.yml`, …) and this PR touches only `docs/architecture/*.md`; the actual count is measured after the push and reported | Not a failure and **not** a pass |
 
 **Historical snapshot (kept only as history, not current):** at `f5d6c63` the API reported 7 check runs,
 all `success`; at `9de9b201` it reported 6 (Backend `48701980586`, database-schema `48701980597` and
@@ -709,7 +725,8 @@ branch.
 | `8dcc548` | 196,516 B | 218,762 B | Rebase onto PR #6 `9de9b20`; comment-only baseline rewrite. Interim reading only (was never pushed as a spec revision). |
 | `dfcb8e2` | 196,417 B | 218,891 B | Docs-only "attribute CI evidence to the PR #6 workflow gates"; **comment-only** in the DDL (two comment blocks), but +4 lines total, so every anchor above was re-grepped. No §11.24–§11.27 technical change. |
 | **`381d3da`** | **196,623 B** | **221,991 B** | OWN-045: F.4/F.5 gain the schema CREATE effective-privilege gate (DDL +59 lines, 4,850 → 4,909: +22 before F.4b, +38 by F.5b, remainder in PART H); design doc gains §11.27 CI-attribution correction (OWN-041). No change to F.4b/F.5b logic or E.11. Revision 6 was verified here (superseded by `2ac0611`); PR #10 base moved from `dfcb8e2` to `381d3da`. |
-| **`2ac0611`** | **202,218 B** | **222,883 B** | CLAUDE-DESIGN-005: §11.28 (read-only backfill preview contract) and `ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql` (12,210 B); DDL +13 lines appended (4,909 → 4,922) and the PART D pointer edited in place. No existing § or DDL anchor moved. Revision 7 is verified here; PR #10 base moves to `2ac0611`. |
+| **`2ac0611`** | **202,218 B** | **222,883 B** | CLAUDE-DESIGN-005: §11.28 (read-only backfill preview contract) and `ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql` (12,210 B); DDL +13 lines appended (4,909 → 4,922) and the PART D pointer edited in place. No existing § or DDL anchor moved. Revision 7 was verified here (superseded by `72bcfc2`); PR #10 base moved to `2ac0611`. |
+| **`72bcfc2`** | **203,913 B** | **222,883 B** | COORD-011 tightening: pure SELECT/CTE statement rule + psql exit behavior, disjoint version-metadata classes, #99 `alembic_version`, #102 re-preview. Design doc §11.28 and preview only (2 files, +26/−16); DDL byte-identical; no § or DDL anchor moved. Revision 8 is verified here; PR #10 base moves to `72bcfc2`. |
 
 Verification of the `dfcb8e2` claim: `diff` of the DDL between `87614bd` and `dfcb8e2` touches only two
 comment blocks (header lines 4–14 and the closing status note), and contains **zero** matches for
@@ -727,9 +744,14 @@ anchor is unchanged (spot-checked L1311/L1351/L1392/L1437/L1502 and L3847/L4137/
 The preview file is `REPEATABLE READ READ ONLY` + `ROLLBACK`, contains no DDL/DML, and is not referenced
 by the migration.
 
+Verification of the `72bcfc2` claim (revision 8): `git diff --stat 2ac0611 72bcfc2` is 2 files / +26 / −16
+(design doc §11.28 and the preview script only). The DDL is byte-identical between the two commits, and
+every cited § and DDL anchor is unchanged. The preview change restricts `version_metadata.conflict` to
+both-NULL rows, making the four classes disjoint, and adds the pure-SELECT and exit-behavior statements.
+
 ### 7.1 PR #8 ↔ PR #6 dependency boundary (CLAUDE-DESIGN-005, COORD-009)
 
-- `git merge-base 2ac0611 71a1342` = **`9de9b20`**. PR #8's recorded base is therefore the merge-base,
+- `git merge-base 72bcfc2 71a1342` = **`9de9b20`**. PR #8's recorded base is therefore the merge-base,
   not the live PR #6 tip.
 - Missing commit between the merge-base and PR #6 HEAD: **`71a1342`** (OWN-044), touching 5 files —
   `backend/scripts/postgres-init-roles.sh`, `backend/scripts/grant_runtime_role.sql`,
@@ -739,6 +761,11 @@ by the migration.
   PR #6 implementation code. Its factual dependency is the PR #6 behavior documented in §6 at
   `71a1342` (bootstrap convergence, effective-CREATE precheck, predicate/switch lines). The design's own
   F.4/F.5 schema gates are independent of the PR #6 tree.
+- **No-rebase deployment precondition:** because the PR #8 tree does not carry the PR #6 scripts,
+  deployment must run the **latest PR #6 `71a1342` role bootstrap** (including `REVOKE CREATE ON SCHEMA
+  public` convergence) and the grant precheck **before** the migration/F.4/F.5. If this is skipped,
+  F.4/F.5 still fail closed on effective runtime schema CREATE, but the database is not a valid
+  deployment baseline. This is an explicit dependency, not a claim that the chain is synchronized.
 - **No rebase performed.** The affected paths are disjoint from PR #8's `docs/architecture/**` changes,
   so a future rebase is expected to be conflict-free, but it would rewrite every PR #8 commit SHA, move
   PR #10's base again, and chase an OWN-044 commit that is still `CODE SUBMITTED — NOT ACCEPTED`.
@@ -759,12 +786,13 @@ by the migration.
 - The API still writes the membership tables directly as runtime at PR #6 `71a1342` (E.11 comment block
   in the DDL says so explicitly); the hardened ACL is only correct **once the four E.11 functions are
   deployed** (AC-11). Deploying the grant script alone would remove the write path.
-- The new AC-12 schema CREATE gates have never executed: F.4/F.5 at `2ac0611` are design DDL, and PR #6
+- The new AC-12 schema CREATE gates have never executed: F.4/F.5 at `72bcfc2` are design DDL, and PR #6
   OWN-044's green CI validates only the PR #6 bootstrap/precheck. No deployment has yet proven that a
   persistent volume converges.
 - AC-13 is defined against a migration that does not exist: no Alembic revision past
   `0024_file_visibility_shared` has been written. Tests 98–104 are NOT RUN. The §11.28 preview is
-  defined and read-only, but has never been executed; it cannot make the missing migration exist.
+  defined, pure SELECT/CTE and read-only, but has never been executed; it cannot make the missing
+  migration exist.
 - The PR #8 branch is not rebased onto the live PR #6 tip: merge-base `9de9b20`, missing `71a1342`
   (OWN-044). The boundary and the future rebase plan are in §7.1; no rebase was performed.
 - The scanner worker/provider is still not runnable end to end (the design states this explicitly).
@@ -772,7 +800,8 @@ by the migration.
   a real scanner worker, and PG16/E2E acceptance exist.
 - This spec is stacked on PR #8's design; it modifies neither `main` nor PR #8.
 - The PR #10 **description** is updated in the same push that carries this revision; base is now PR #8
-  `2ac0611`, and it must not keep `d78d612` / `381d3da` / `dfcb8e2` / `f5d6c63` as the current baseline.
+  `72bcfc2`, and it must not keep `2cf916e` / `2ac0611` / `d78d612` / `381d3da` / `dfcb8e2` as the
+  current baseline.
 
 ---
 
@@ -800,9 +829,9 @@ by the migration.
 
 ## 10. Self-consistency check performed for this revision
 
-What was actually verified against `2ac0611` (not copied from prose):
+What was actually verified against `72bcfc2` (not copied from prose):
 
-1. Every AC anchor in §3 exists at the cited DDL line (grep-verified at `2ac0611`: L701, L835, L1316,
+1. Every AC anchor in §3 exists at the cited DDL line (grep-verified at `72bcfc2`: L701, L835, L1316,
    L1318, L1611, L1655, L1688, L1717, L3293, L3309, L3315, L3384, L3454, L3513, L3683, L4137, L4487,
    L4488; schema gate L3847/L3854/L3859 and L4382/L4389/L4394; B/D sections L308, L560, L1067, L1111,
    L1131; §11.28 at L1502). The previous revision's numbers (L697, L831, L1312, L1314, L1607, L1651,
@@ -820,10 +849,13 @@ What was actually verified against `2ac0611` (not copied from prose):
 6. The claim "the two upstream steps were comment-only" was checked with `diff` on both design files,
    not inferred from the commit messages; the `381d3da` claim was checked against the two new
    `has_schema_privilege` blocks and the §11.27 doc change; the `2ac0611` claim was checked with
-   `diff --stat 381d3da 2ac0611` (3 files, +363/−1) and by confirming §11.28 is appended after §11.27.
-7. The `381d3da`, `2ac0611` and `c24b927` heads report **0 workflow runs** (checked via the Actions
-   API); `1ceae75` reports 0 `pull_request` checks and 3 `push` runs (`48704101169`, `48704101204`,
-   `48704101318`), all success. The spec attributes them to PR #6 code only, never to the design DDL.
+   `diff --stat 381d3da 2ac0611` (3 files, +363/−1) and by confirming §11.28 is appended after §11.27;
+   the `72bcfc2` amendment was checked with `diff --stat 2ac0611 72bcfc2` (2 files, +26/−16; DDL
+   byte-identical).
+7. The `381d3da`, `2ac0611`, `72bcfc2` and `c24b927` heads report **0 workflow runs** (checked via the
+   Actions API); `1ceae75` reports 0 `pull_request` checks and 3 `push` runs (`48704101169`,
+   `48704101204`, `48704101318`), all success. The spec attributes them to PR #6 code only, never to the
+   design DDL.
 8. Revision 4's AC-12 wording, Rule 5, AC-06 narrowing and CI correction were read from `c24b927`
    directly before being folded in; its comment-line drift figures (L4110→L4132, L4435→L4473) were
    reconciled with this revision's code anchors (L4115→L4137, L4449→L4487; +22 and +38 lines).
@@ -839,7 +871,7 @@ What was actually verified against `2ac0611` (not copied from prose):
    (L1067–L1101), D.2 (L1111–L1129) and D.3 (L1131–L1223); its mapping table reproduces the two
    `error` → `unknown` rows at D.3 L1187/L1190 and the `error`+`pending_validation` → `error` row at
    L1181. No "dry-run switch" claim remains anywhere in AC-13 or tests 98–104.
-12. Revision 7: the dependency boundary was computed, not assumed — `git merge-base 2ac0611 71a1342` =
+12. Revision 7: the dependency boundary was computed, not assumed — `git merge-base 72bcfc2 71a1342` =
    `9de9b20`; the only missing commit is `71a1342` (5 files, +108/−4) and its paths are disjoint from
    `docs/architecture/**`. No rebase was performed. The fixture `SOURCE_SHA` check is explained in §6:
    `d945733` is the pinned provenance of C.1, and the checker verifies C.1 at that SHA and at the
@@ -848,6 +880,14 @@ What was actually verified against `2ac0611` (not copied from prose):
    `381d3da`, PR #10 `d78d612`); PR #8 was then advanced by our own docs-only commit to `2ac0611` and
    re-read, and PR #10 was replayed onto it. No commit that had not been read was overwritten; the
    PR #10 push uses the measured tip as its lease.
+14. Revision 8: the preview was re-read at `72bcfc2` — every statement is a pure SELECT/CTE, with no
+   temp table, no side-effecting function and no explicit lock; `version_metadata.conflict` now counts
+   only both-NULL rows, so the four version-metadata classes are disjoint; psql `ON_ERROR_STOP`
+   non-zero exit and ROLLBACK exit 0 are stated. The DDL is byte-identical to `2ac0611`.
+15. Revision 8: COORD-011 items were mapped to the files — #99 now asserts `alembic_version` unchanged
+   and a static SELECT-only check; #102 re-previews when data changed and claims equality only on a
+   quiescent database; §7.1 states the no-rebase deployment precondition (run the PR #6 `71a1342`
+   bootstrap/grant gate before migration/F.4/F.5). No SQL or database was executed.
 
 What this revision does **not** claim: that the four E.11 functions work, that the API calls them, that
 the schema CREATE gates have executed, that the migration exists, that the §11.28 preview has ever been
