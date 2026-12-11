@@ -1,7 +1,7 @@
 # Enterprise Upload Lifecycle — Architecture Proposal v1
 
 > Status: proposed design; not implementation approval.
-> Revision 5 (2026-12-11) — REV7 cross-module repair (tasks `CLAUDE-PR8-REV6-P1-P2-REPAIR-004`, `CLAUDE-PR8-REV7-F5-ACL-GATE-FIX-001`, `CLAUDE-PR8-UPLOAD-TOKEN-CAPABILITY-FIX-001`, `CLAUDE-PR8-UPLOAD-MEMBERSHIP-REVOCATION-RACE-FIX-001`): closes OWN-014 P1-1/P1-2/P2, OWN-013 INT-3, OWN-017, OWN-018 and OWN-019. The relation type set now includes the shipped `product_image`, a database relation-target/owner guard was added, and the upload session was generalized so the generic supplier application attachment path has a controlled completion function (enterprise-owned and applicant-owned). F.5 gained the upload_session post-grant gate and F.4b now covers column SELECT/INSERT/UPDATE/REFERENCES and PUBLIC table/column ACLs. The completion function takes the raw client token (hashed in-function), so the stored `token_hash` is no longer a bearer; exact replay returns the original `scan_job_id`. Completion and replay now lock the session's membership and enterprise rows `FOR SHARE` in a documented order, so revocation/downgrade/suspension and completion are linearizable, and replay is not a capability that survives revocation (§11.26). Baseline refreshed to PR #6 HEAD `21554b08aa5b84b33dc4cfa6bd01d0fc3456f0d4` (`67a7c51` + `21554b0` upload_session/attachment ACL hardening); PR #6 base / PR #2 HEAD `a58d424637d867a5e0cc77ff6b8e08c51d610390`. `backend/app`, `backend/alembic` and `backend/tests` are byte-identical between `569ea27` and `93bf5e6`, so the evidence line numbers below remain valid; only the role scripts, CI and deployment docs changed. See §11.24, §11.25 and §11.26.
+> Revision 5 (2026-12-11) — REV7 cross-module repair (tasks `CLAUDE-PR8-REV6-P1-P2-REPAIR-004`, `CLAUDE-PR8-REV7-F5-ACL-GATE-FIX-001`, `CLAUDE-PR8-UPLOAD-TOKEN-CAPABILITY-FIX-001`, `CLAUDE-PR8-UPLOAD-MEMBERSHIP-REVOCATION-RACE-FIX-001`, `CLAUDE-PR8-REPLAY-AND-MEMBERSHIP-ACL-HARDENING-001`): closes OWN-014 P1-1/P1-2/P2, OWN-013 INT-3, OWN-017, OWN-018, OWN-019, OWN-022 and OWN-024. The relation type set now includes the shipped `product_image`, a database relation-target/owner guard was added, and the upload session was generalized so the generic supplier application attachment path has a controlled completion function (enterprise-owned and applicant-owned). F.5 gained the upload_session post-grant gate and F.4b now covers column SELECT/INSERT/UPDATE/REFERENCES and PUBLIC table/column ACLs. The completion function takes the raw client token (hashed in-function), so the stored `token_hash` is no longer a bearer; exact replay returns the original `scan_job_id`. Completion and replay now lock the session's membership and enterprise rows `FOR SHARE` in a documented order, so revocation/downgrade/suspension and completion are linearizable, and replay is not a capability that survives revocation (§11.26). Baseline refreshed to PR #6 HEAD `21554b08aa5b84b33dc4cfa6bd01d0fc3456f0d4` (`67a7c51` + `21554b0` upload_session/attachment ACL hardening); PR #6 base / PR #2 HEAD `a58d424637d867a5e0cc77ff6b8e08c51d610390`. `backend/app`, `backend/alembic` and `backend/tests` are byte-identical between `569ea27` and `93bf5e6`, so the evidence line numbers below remain valid; only the role scripts, CI and deployment docs changed. See §11.24, §11.25, §11.26 and §11.27.
 > Revision 4 (2026-12-11) closes the CHATGPT-PR8-REV3-REVIEW-001 P1-A…P1-D / P2-E/F blockers and the DB-REVIEW-002 M2/M4/N3 findings. Section 11 supersedes conflicting statements in §2–§10. The companion DDL draft was rewritten as one ordered, self-consistent document (revision 4). Revision 4 was rebased onto PR #6 HEAD `569ea27a267a26bc0af42a4d52124cdba8fc2c9a`; evidence line numbers below refer to that SHA.
 > Revision 3 rebases this design onto PR #6 HEAD `8fcb02e9f3d392f3f47344421dda32b779ca540e` (base PR #2 `2e40d6261fa408ab2f6070c1145cb94410404a4b`, migrations `0022_group_order_integrity` → `0023_product_config_version` → `0024_file_visibility_shared`) and resolves the PR #6 integration review findings: application-coupled file center, shared historical version access, canonical version metadata, content immutability, and the scanner-worker boundary. Section 10 supersedes conflicting statements in earlier sections.
 > Revision 2 adds the canonical owner, version scan-state ownership, relation uniqueness, caller matrix, migration reconciliation and test plan required by PR #8 review comments #7587910583 and #7587921453.
@@ -712,7 +712,7 @@ Design evidence only: no application code, DDL, migration or database was create
 1. Validate the raw token format, compute `sha256(raw_token)` inside the function, and `SELECT ... FROM upload_session WHERE token_hash = <digest> FOR UPDATE` — one session, one consumption. The stored digest is never accepted as the token.
 2. Reject missing, revoked and expired sessions. A consumed session returns the original ids only for the exact same account, raw token and content fingerprint (replay), **and only while the session is not revoked/expired and the uploader still passes the authorization gate**; anything else aborts. Replay is not a capability that survives revocation (§11.26).
 3. Compare the caller's `object_sha256`, `storage_key`, `byte_size`, `detected_mime_type` and `original_name` against the session intent; a mismatch aborts. The presenter must be the intent creator; `p_account_id` is an application-layer assertion, not DB-authenticated identity (§11.18/§11.25).
-4. For an enterprise owner, lock the session's exact membership row (`created_by_membership_id`, `FOR SHARE`) and the enterprise row (`FOR SHARE`), then require an active `owner`/`admin`/`editor` membership and an active enterprise under that lock. A revocation/downgrade/suspension committed first is visible and rejects the call; one that arrives while completion holds the share lock waits for it. An applicant owner is proven by account equality (E.3a already checked it at creation). Lock order is documented in E.3a (§11.26).
+4. For an enterprise owner, lock the enterprise row (`FOR SHARE`) and then the session's exact membership row (`created_by_membership_id`, `FOR SHARE`), then require an active `owner`/`admin`/`editor` membership and an active enterprise under those locks. A revocation/downgrade/suspension committed first is visible and rejects the call; one that arrives while completion holds the share lock waits for it. An applicant owner is proven by account equality (E.3a already checked it at creation). Lock order is documented in E.3a and §11.26/§11.27.
 5. Re-validate the immutable target at consumption: purpose-specific MIME; product belongs to the owner enterprise, model belongs to the product, variant belongs to the model; or the application still exists, matches the owner and is still editable (the session FKs and E.3a already prove this at insertion; the re-read gives a stable error if a target changed).
 6. Lock an existing asset (`FOR UPDATE`) when appending a version for `product_image`; otherwise insert `file_asset` with the enterprise as canonical owner, or with `owner_enterprise_id = NULL` and `ownership_scope='applicant_owned'`.
 7. Insert the immutable `file_asset_version`, `pending/unavailable` canonical state and one queued job whose idempotency key is version-based. For `supplier_application_attachment`, also insert the attachment projection (revision unbound, `pending_validation/pending`) before the job so the job carries the attachment id.
@@ -1394,22 +1394,24 @@ Uploader identity: the completion function requires the raw-token presenter to e
 
 **Policy.**
 
-1. **Creation (E.3a)** locks the exact membership row recorded in the new session (`created_by_membership_id`, `FOR SHARE`) and the enterprise row (`FOR SHARE`), then validates status/role under the lock. A revocation that committed earlier is visible and rejects the session; one that arrives while the insert transaction holds the share lock waits for the (short) creation transaction. The application status read in E.3a stays unlocked and advisory; E.4's `FOR SHARE` application re-read is authoritative.
-2. **Completion (E.4)** locks the session row `FOR UPDATE` first, then the same membership row and enterprise row `FOR SHARE`, then re-validates. If completion gets the share lock first, a concurrent revocation waits until completion commits; if the revocation gets the exclusive lock first, completion's locked re-read sees `revoked`/`viewer`/suspended and raises. There is no unlocked path.
+1. **Creation (E.3a)** locks the enterprise row (`FOR SHARE`) and then the exact membership row recorded in the new session (`created_by_membership_id`, `FOR SHARE`), then validates status/role under the locks. A revocation that committed earlier is visible and rejects the session; one that arrives while the insert transaction holds the share lock waits for the (short) creation transaction. The application status read in E.3a stays unlocked and advisory; E.4's `FOR SHARE` application re-read is authoritative.
+2. **Completion (E.4)** locks the session row `FOR UPDATE` first, then the enterprise row and the membership row `FOR SHARE`, then re-validates. If completion gets the share lock first, a concurrent revocation waits until completion commits; if the revocation gets the exclusive lock first, completion's locked re-read sees `revoked`/`viewer`/suspended and raises. There is no unlocked path. (Enterprise before membership since OWN-024; see §11.27.)
 3. **Replay is not a revocation-proof capability.** The consumed branch runs only after the same authorization gate: account equality, session not revoked, not expired, membership still an active writer, enterprise still active. Revoking the session or the membership after a successful upload therefore stops further replay of the ids; it does not roll back the completed asset/version/job, and the design does not claim to. The database enforces this in the SECURITY DEFINER function itself (no trigger or grant is needed because there is no other read path that returns the consumed ids).
 4. **Consumed sessions remain revocable** (`NULL -> timestamp` one-way). We do not choose "consumption makes revocation impossible"; that would need a trigger and would remove the only way to stop replay.
 5. **Enterprise record status and application status.** Enterprise suspension is locked `FOR SHARE` for the same reason as membership (completion must not succeed after a committed suspension). `supplier_application` stays `FOR SHARE` at completion, as before; the application's editability gate is unchanged. Other mutable reference data (product/model/variant) is re-read without locking: the canonical target guard and FKs are the authority there, and losing that race produces a stable error, not an authorization bypass.
 
 **Lock order and deadlock analysis.**
 
-Canonical order: `upload_session` -> `enterprise_membership` -> `enterprise` -> `supplier_application` -> `file_asset`.
+Canonical order: `upload_session` -> `enterprise` -> `enterprise_membership` -> `supplier_application` -> `file_asset`.
 
-- Completion: session `FOR UPDATE` -> membership `FOR SHARE` -> enterprise `FOR SHARE` -> application `FOR SHARE` -> asset `FOR UPDATE`.
-- Creation: membership `FOR SHARE` -> enterprise `FOR SHARE` (no existing session row; the inserted row is new).
+- Completion: session `FOR UPDATE` -> enterprise `FOR SHARE` -> membership `FOR SHARE` -> application `FOR SHARE` -> asset `FOR UPDATE`.
+- Creation: enterprise `FOR SHARE` -> membership `FOR SHARE` (no existing session row; the inserted row is new).
+- Controlled membership writers (E.11): enterprise `FOR UPDATE` -> actor membership `FOR SHARE` -> target membership `FOR UPDATE`; the deferred `nomi_assert_enterprise_owner` trigger also locks the enterprise row at commit.
 - Pure revocation: one membership row `UPDATE`; no session, enterprise or application lock. It cannot cycle with completion.
 - Enterprise suspension: one enterprise row `UPDATE`; no other locks.
 - Application submit: one application row `UPDATE`; no other locks.
 - Two completions: different sessions take compatible share locks on the same membership; the same session serializes on `FOR UPDATE`.
+- Enterprise before membership is mandatory: membership writers and the deferred owner guard lock the enterprise row first. Taking membership first in completion would let a demotion hold the enterprise row while waiting for a membership row that completion holds, and vice versa.
 - Only a bulk job that updates a membership row *and* session rows in one transaction can invert the order. Such a job must lock session rows first (the canonical order), or accept that PostgreSQL aborts one side of a detected deadlock. Documented as an operational rule.
 
 **Replay test matrix (design, NOT RUN in the original revision).**
@@ -1430,4 +1432,61 @@ Canonical order: `upload_session` -> `enterprise_membership` -> `enterprise` -> 
 **PG16 evidence.** See the task report `CLAUDE-PR8-UPLOAD-MEMBERSHIP-REVOCATION-RACE-FIX-001`: two-session probes were executed on a disposable PostgreSQL 16 instance with the real DDL, and the raw outputs are recorded there. The status line below is updated only from that run.
 
 **Status:** design addressed; PG16 two-session probe results are recorded in the task report. HTTP/API/E2E, the full migration chain and production deployment remain NOT RUN.
+
+### 11.27 Replay application gate and membership write ACL (OWN-022 / OWN-024)
+
+**P2-A — application authorization before replay (OWN-022).** Revision 5 ran the application re-read (`FOR SHARE`, editable status, applicant/enterprise binding) only on the first-completion path; the consumed branch returned the original ids earlier. An applicant-owned session has no membership, so after success a caller holding the raw token could replay ids after the application was submitted or its owner binding changed. Fix: E.4 now performs the application gate for every `supplier_application_attachment` session — applicant- and enterprise-owned alike — before the consumed branch, under the canonical lock order. Policy: once the application leaves `draft`/`supplement_required`, exact replay returns `application is no longer editable` rather than ids. The upload step's idempotency window ends with the application's editable state; this is intentionally stricter than "return ids because HTTP retries", because the review requires that a store that can no longer change the application not keep handing back attachment/asset/application identifiers. Callers that need idempotency across submission must use the submit/revision API, not upload replay. Product-image replay is unchanged (no application binding); it still requires the session's account, enterprise and membership gate.
+
+**P2-B — runtime could write enterprise_membership directly (OWN-024).** The PR #6 `grant_runtime_role.sql` protected-list and the business-DML exclusion list did not contain `enterprise_membership`/`enterprise_membership_event`, so the loop granted runtime INSERT/UPDATE/DELETE on both. The API's member-management endpoints execute those statements directly as runtime. The E.3a/E.4 `FOR SHARE` model is therefore not a boundary: any SQL running as runtime can change roles/statuses and bypass the API's validation, including self-promotion and last-owner removal. F.4b/F.5 did not check the table.
+
+**Write-path inventory (current HEAD `44cd17b`, PR #6 base `21554b0`).**
+
+| Path | Operation | Role today | Notes |
+|---|---|---|---|
+| `backend/app/api/workbench_members.py:261` | INSERT membership (invite) | nomi_runtime | owner/admin check in API, enterprise `FOR UPDATE` retry |
+| `backend/app/api/workbench_members.py:328` | UPDATE invitation to revoked | nomi_runtime | manager check, target `FOR UPDATE` |
+| `backend/app/api/workbench_members.py:387` | UPDATE invitation accept (`invited → active`) | nomi_runtime | invitee account equality |
+| `backend/app/api/workbench_members.py:428` | UPDATE invitation decline (`invited → revoked`) | nomi_runtime | invitee account equality |
+| `backend/app/api/workbench_members.py:531` | UPDATE role/status (incl. revoke, suspend, restore) | nomi_runtime | owner/admin, self-change, last-owner checks |
+| `backend/app/api/workbench_members.py:61` | INSERT `enterprise_membership_event` | nomi_runtime | audit row for each operation above |
+| `backend/alembic/versions/0018_membership_lifecycle.py:106` | UPDATE backfill | nomi_migration | migration role; not an application path |
+| `backend/tests/**` | fixtures | test role | not a production path |
+| `backend/scripts/audit_membership_lifecycle.sql` | SELECT only | operator read-only | no write |
+
+No ORM model or hidden writer exists: `grep` finds no other INSERT/UPDATE/DELETE on either table outside tests and the migration. `enterprise_membership_event` is append-only (trigger rejects UPDATE/DELETE except maintenance DELETE).
+
+**Controlled writer contract (DDL E.11).** Runtime keeps `SELECT` on both tables and receives EXECUTE on four SECURITY DEFINER functions owned by `nomi_migration`:
+
+- `nomi_invite_enterprise_member(enterprise, actor, invitee, role)` — actor active owner/admin (admin cannot invite admin), invitee active account, no active/invited duplicate, `enterprise FOR UPDATE`, event `invited`.
+- `nomi_respond_membership_invitation(membership, account, accept)` — invitee only, `enterprise FOR UPDATE`, membership `FOR UPDATE`, event `accepted`/`declined`.
+- `nomi_revoke_membership_invitation(membership, enterprise, actor)` — owner/admin, admin cannot revoke owner/admin invite, event `revoked`.
+- `nomi_update_enterprise_member(membership, enterprise, actor, role, status)` — owner/admin, self-change restricted to owner, admin cannot manage owner/admin, owner-only promotion, invited/revoked transitions rejected, last-active-owner invariant under the enterprise lock, events `role_changed`/`status_changed`.
+
+All four treat `p_actor_account_id` as an application-layer assertion, not authentication (same boundary as E.4/§11.18), and prove tenant binding from `p_enterprise_id`/membership id. Lock order is enterprise first, then memberships, matching E.3a/E.4 and the deferred owner guard.
+
+**Privilege changes in PR #8.** F.1b revokes runtime/scanner/operator INSERT/UPDATE/DELETE/TRUNCATE plus residual column ACLs on both tables and grants runtime SELECT; maintenance keeps its documented DELETE cleanup grant. F.4b adds both tables to the table/column/PUBLIC matrix and the four functions to the EXECUTE matrix. F.5b fails the deployment gate if runtime regains DML or PUBLIC can write membership.
+
+**PR #6 dependency (NOT APPLIED; approval required).** `grant_runtime_role.sql` must add both tables to the protected list and business-DML exclusion list; because the current API still writes directly, the exclusion must be conditional on the controlled functions existing (`to_regprocedure('public.nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)') IS NOT NULL` — `to_regclass` looks up relations, not functions) for the legacy window, with explicit `GRANT SELECT` and a fail-closed self-check for runtime DML/column UPDATE. The same conditional rule applies to the business-DML loop. Modifying PR #6 changes its frozen head `21554b0`, so the scope/dependency request is posted on Issue #7 and the change is submitted only after the coordinator approves the new baseline. PR #8's F.5b intentionally fails against the unmodified PR #6 script; that is the gate that blocks deployment until the script lands.
+
+**Tests (design, NOT RUN unless stated).**
+
+| # | Test | Expected |
+|---|---|---|
+| 71 | runtime direct INSERT into enterprise_membership | 42501 |
+| 72 | runtime direct UPDATE role/status | 42501 |
+| 73 | runtime direct DELETE | 42501 |
+| 74 | runtime column-level INSERT/UPDATE | 42501 |
+| 75 | admin calls update to promote self/other to owner, or invites admin | rejected by function |
+| 76 | actor/target in another enterprise | rejected; no rows |
+| 77 | controlled invite/accept/decline/revoke/update via E.11 | success; event row written in the same transaction |
+| 78 | demote/revoke last active owner via function | rejected; owner retained |
+| 79 | E.3a/E.4 share locks vs controlled writer (double session) | writer waits, no deadlock, canonical order |
+| 80 | old PR #6 grant script rerun after hardening | F.5b fails |
+| 81 | applicant-owned session: complete, submit application, exact replay | rejected `application is no longer editable`; ids not returned |
+| 82 | enterprise-owned application session: same sequence | same rejection |
+| 83 | application applicant/enterprise binding changed after completion (where allowed) | replay rejected; no ids |
+| 84 | product_image replay after success, membership/enterprise unchanged | same ids (control case, unchanged behavior) |
+
+**Status:** design addressed. PG16 evidence for the new E.11 writers, the replay gate and the ACL gate is recorded in the `CLAUDE-PR8-REPLAY-AND-MEMBERSHIP-ACL-HARDENING-001` report; HTTP/API/E2E and the PR #6 grant-script change are NOT RUN (PR #6 change awaits approval).
+
 
