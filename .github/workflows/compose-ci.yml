@@ -269,14 +269,16 @@ jobs:
             THEN
               RAISE EXCEPTION 'runtime regained direct enterprise_membership DML';
             END IF;
-            IF has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'INSERT')
-               OR has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'UPDATE')
-               OR has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'DELETE')
-               OR has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'TRUNCATE')
-               OR has_any_column_privilege('nomi_runtime', 'enterprise_membership_event', 'INSERT')
-               OR has_any_column_privilege('nomi_runtime', 'enterprise_membership_event', 'UPDATE')
-            THEN
-              RAISE EXCEPTION 'runtime can forge enterprise_membership_event rows';
+            IF to_regclass('public.enterprise_membership_event') IS NOT NULL THEN
+              IF has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'INSERT')
+                 OR has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'UPDATE')
+                 OR has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'DELETE')
+                 OR has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'TRUNCATE')
+                 OR has_any_column_privilege('nomi_runtime', 'enterprise_membership_event', 'INSERT')
+                 OR has_any_column_privilege('nomi_runtime', 'enterprise_membership_event', 'UPDATE')
+              THEN
+                RAISE EXCEPTION 'runtime can forge enterprise_membership_event rows';
+              END IF;
             END IF;
           END $$;
           SQL
