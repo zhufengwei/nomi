@@ -35,6 +35,7 @@ jobs:
         working-directory: backend
     env:
       DATABASE_URL: postgresql+psycopg://nomi_test:nomi_test_only@localhost:5432/nomi_backend_test
+      NOMI_TEST_DATABASE_URL: postgresql+psycopg://nomi_test:nomi_test_only@localhost:5432/nomi_backend_test
       PSQL_URL: postgresql://nomi_test:nomi_test_only@localhost:5432/nomi_backend_test
     steps:
       - uses: actions/checkout@v4

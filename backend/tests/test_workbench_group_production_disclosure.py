@@ -1,7 +1,11 @@
+import os
+from collections.abc import Mapping
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
 
 from app.core.config import get_settings
 from app.core.identity import VerifiedIdentity
@@ -54,7 +58,50 @@ def _assert_no_creator(payload: dict) -> None:
     assert "created_by_account_id" not in payload
 
 
+def _require_test_database_url(environ: Mapping[str, str]) -> str:
+    raw = environ.get("NOMI_TEST_DATABASE_URL", "").strip()
+    if not raw:
+        raise RuntimeError(
+            "NOMI_TEST_DATABASE_URL must be set to an explicit disposable test database"
+        )
+    parsed = make_url(raw)
+    if parsed.get_backend_name() != "postgresql":
+        raise RuntimeError("NOMI_TEST_DATABASE_URL must be a PostgreSQL URL")
+    if not parsed.database or not parsed.database.endswith("_test"):
+        raise RuntimeError(
+            "NOMI_TEST_DATABASE_URL must name a database ending in _test"
+        )
+    return raw
+
+
+def _database_key(url: str) -> tuple[str | None, int | None, str | None]:
+    parsed = make_url(url)
+    return (parsed.host, parsed.port, parsed.database)
+
+
+def _assert_app_and_test_database_match(test_url: str) -> None:
+    if _database_key(get_settings().database_url) != _database_key(test_url):
+        raise RuntimeError(
+            "DATABASE_URL and NOMI_TEST_DATABASE_URL must target the same test database"
+        )
+
+
+def test_test_database_guard_fails_closed() -> None:
+    with pytest.raises(RuntimeError, match="NOMI_TEST_DATABASE_URL"):
+        _require_test_database_url({})
+    with pytest.raises(RuntimeError, match="ending in _test"):
+        _require_test_database_url(
+            {"NOMI_TEST_DATABASE_URL": "postgresql+psycopg://u:p@localhost/gnb"}
+        )
+    accepted = _require_test_database_url(
+        {"NOMI_TEST_DATABASE_URL": "postgresql+psycopg://u:p@localhost/nomi_backend_test"}
+    )
+    assert accepted.endswith("/nomi_backend_test")
+
+
 def test_group_production_internal_field_disclosure(monkeypatch) -> None:
+    test_url = _require_test_database_url(os.environ)
+    _assert_app_and_test_database_match(test_url)
     suffix = uuid4()
     names = [
         "owner",
@@ -79,19 +126,55 @@ def test_group_production_internal_field_disclosure(monkeypatch) -> None:
         )
 
     monkeypatch.setattr("app.core.auth.verify_identity_token", fake_verify)
-    engine = create_engine(get_settings().database_url.replace("+asyncpg", "+psycopg"))
+    engine = create_engine(test_url)
     enterprise_ids: list[str] = []
+    test_subjects = list(subjects.values())
+    account_ids: list[str] = []
     factory_id = None
     product_id = None
     group_id = None
+    before_accounts = None
+    before_enterprises = None
 
     try:
+        with engine.connect() as connection:
+            current_database = connection.execute(
+                text("SELECT current_database()")
+            ).scalar_one()
+            expected_database = make_url(test_url).database
+            if current_database != expected_database:
+                raise RuntimeError(
+                    "NOMI_TEST_DATABASE_URL does not point at the connected database"
+                )
+            before_accounts = connection.execute(
+                text("SELECT count(*) FROM user_account")
+            ).scalar_one()
+            before_enterprises = connection.execute(
+                text("SELECT count(*) FROM enterprise")
+            ).scalar_one()
+            colliding_subjects = connection.execute(
+                text(
+                    """
+                    SELECT count(*) FROM user_account
+                    WHERE identity_provider = :provider
+                      AND subject_id = ANY(CAST(:subjects AS text[]))
+                    """
+                ),
+                {
+                    "provider": get_settings().oidc_provider_id,
+                    "subjects": test_subjects,
+                },
+            ).scalar_one()
+            if colliding_subjects:
+                raise RuntimeError("Test subjects already exist; refusing to delete them")
+
         with TestClient(create_app()) as client:
             accounts = {}
             for token in tokens:
                 response = client.get("/api/v1/auth/me", headers=_headers(token))
                 assert response.status_code == 200, response.text
                 accounts[token] = response.json()
+                account_ids.append(response.json()["id"])
 
             owner_headers = _headers("owner-token")
             owner_viewer_headers = _headers("owner-viewer-token")
@@ -536,4 +619,28 @@ def test_group_production_internal_field_disclosure(monkeypatch) -> None:
                     text("DELETE FROM enterprise WHERE id = ANY(CAST(:ids AS uuid[]))"),
                     {"ids": enterprise_ids},
                 )
+            connection.execute(
+                text(
+                    """
+                    DELETE FROM user_account
+                    WHERE id = ANY(CAST(:ids AS uuid[]))
+                      AND subject_id = ANY(CAST(:subjects AS text[]))
+                      AND identity_provider = :provider
+                    """
+                ),
+                {
+                    "ids": account_ids,
+                    "subjects": test_subjects,
+                    "provider": get_settings().oidc_provider_id,
+                },
+            )
+            if before_accounts is not None:
+                after_accounts = connection.execute(
+                    text("SELECT count(*) FROM user_account")
+                ).scalar_one()
+                after_enterprises = connection.execute(
+                    text("SELECT count(*) FROM enterprise")
+                ).scalar_one()
+                assert after_accounts == before_accounts
+                assert after_enterprises == before_enterprises
         engine.dispose()
