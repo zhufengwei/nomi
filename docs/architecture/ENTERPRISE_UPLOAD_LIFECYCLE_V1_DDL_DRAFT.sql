@@ -1,10 +1,13 @@
 -- Enterprise Upload Lifecycle V1 — DDL DRAFT
 --
 -- STATUS: DESIGN ONLY. NOT EXECUTED. NOT ALEMBIC-MANAGED. DO NOT RUN.
--- Revision 5 (REV7, 2026-12-11). Baseline: PR #8 branch at PR #6 HEAD 21554b0
--- (ACL hardening, includes 67a7c51); PR #6 base / PR #2 HEAD a58d424; migration
--- chain ends at 0024_file_visibility_shared. backend/app, backend/alembic and
--- backend/tests are byte-identical between 569ea27 and 93bf5e6, so the line
+-- Revision 5 (REV7, 2026-12-11; OWN-029 update same day). Current baseline:
+-- PR #8 HEAD 3c0de0f (base PR #6 HEAD f5d6c63); PR #6 base / PR #2 HEAD
+-- a58d424; migration chain ends at 0024_file_visibility_shared. Historical
+-- pre-rebase baseline: PR #8 d945733 on PR #6 21554b0, with 44cd17b as the
+-- pre-rebase E.11 head; superseded by the OWN-029 rebase and kept only as
+-- history, not as a current declaration. backend/app, backend/alembic and
+-- backend/tests are byte-identical between 569ea27 and f5d6c63, so the line
 -- evidence in the companion design document remains valid.
 -- REV7 OWN-019 repair (CLAUDE-PR8-UPLOAD-MEMBERSHIP-REVOCATION-RACE-FIX-001):
 -- E.3a and E.4 now lock the session's enterprise_membership and enterprise rows
@@ -4741,7 +4744,8 @@ ORDER BY r.file_asset_id, r.relation_type;
 -- and instruct a reviewed forward repair; no destructive rollback deletes rows.
 --
 -- The required PG16 tests are listed in the design document §11.10, §11.19
--- and §11.21. All are NOT RUN. In particular:
+-- and §11.21. Except for the submitter-reported checks noted at the end of this
+-- section, they are NOT RUN. In particular:
 --   * raw, unmodified DDL on the real 0024 / 104-table baseline runs with
 --     ON_ERROR_STOP=1; C.5a must not re-add the 0008 columns or CHECKs;
 --   * claim works on stock PG16 without pgcrypto (core UUID nonce);
@@ -4830,3 +4834,11 @@ ORDER BY r.file_asset_id, r.relation_type;
 --     serialize in the canonical order without deadlock (#79);
 --   * re-running the old PR #6 grant script re-opens runtime DML and F.5b
 --     fails closed; the updated script passes and does not flow back (#80).
+--
+-- Submitter-reported evidence (NOT independent review): the OWN-029 report
+-- records a PostgreSQL 16 run that applied this DDL as nomi_migration on the
+-- 0024 baseline (rc=0) and exercised the F.4b/F.5b completeness matrix
+-- (#85-#91). That evidence was produced by the implementer (Claude) and has
+-- not been independently reproduced by ChatGPT or another reviewer. PR #8 CI
+-- does not execute this DDL; the PR #8 workflow runs cover only the PR #6
+-- fixture drift gate and the upload_session/membership ACL gates.
