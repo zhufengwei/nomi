@@ -31,8 +31,9 @@
 -- backfill (test 102) is asserted on a quiescent test database; with
 -- concurrent writers, only the classification counts are interpretable.
 --
--- Parity rule: every candidate/update predicate below is copied from D.1–D.3.
--- If D.1–D.3 change, this file must change in the same commit.
+-- Parity rule: every candidate/update predicate below is copied from D.1–D.3;
+-- precheck_multiple_pairs mirrors the B.2 global blocker predicate instead.
+-- If D.1–D.3 or B.2 change, this file must change in the same commit.
 -- ===========================================================================
 
 BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;
@@ -243,6 +244,18 @@ FROM version_scoped WHERE both_null AND COALESCE(pair_count, 0) = 0
 UNION ALL
 SELECT 'version_metadata', 'partial_metadata', NULL, count(*)::bigint
 FROM version_scoped WHERE NOT both_null
+-- B.2 global blocker observation (mirrors B.2, NOT part of the D.2 partition):
+-- distinct versions with more than one distinct legacy (file_name, mime) pair,
+-- regardless of the version's own metadata nullability. It may overlap
+-- partial_metadata on purpose and is never added to the partition above.
+UNION ALL
+SELECT 'version_metadata', 'precheck_multiple_pairs', NULL, count(*)::bigint
+FROM (
+    SELECT file_asset_version_id
+    FROM version_counted
+    WHERE pair_count > 1
+    GROUP BY file_asset_version_id
+) multi_pair
 
 -- ---------------------------------------------------------------------------
 -- Scan-state metrics (D.3)

@@ -1499,7 +1499,7 @@ All four treat `p_actor_account_id` as an application-layer assertion, not authe
 
 **Status:** design addressed. PG16 evidence for the new E.11 writers, the replay gate and the ACL gate is recorded in the submitter report `CLAUDE-PR8-REPLAY-AND-MEMBERSHIP-ACL-HARDENING-001`; the OWN-029 completeness matrix is recorded in the submitter report `CLAUDE-PR8-OWN029-COMPLETE-SET-GATE-001`. Both reports were produced by the implementer (Claude); ChatGPT has not independently reproduced them. PR #6 CI validates its fixture drift and upload_session/membership ACL gates; the PR #8 design DDL itself has no execution or CI evidence. After the rebase push, the PR #6 workflows also ran on this branch and passed, but they do not execute the design DDL. F.4/F.5 also assert that `nomi_runtime` has no effective CREATE on any non-system schema (OWN-045), paired with the PR #6 OWN-044 bootstrap convergence and precheck; that matrix is design-only and NOT RUN. HTTP/API/E2E remain NOT RUN.
 
-### 11.28 Backfill preview contract (read-only; CLAUDE-DESIGN-005)
+### 11.28 Backfill preview contract (read-only; CLAUDE-DESIGN-005/006)
 
 **Status: DESIGN DEFINED — NOT RUN.** PART D (D.1–D.3) writes directly; it has no dry-run switch. Tests 99/102 must use the read-only preflight defined here instead of assuming a migration feature that does not exist.
 
@@ -1528,6 +1528,7 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 | version_metadata | `conflict` | NULL | both NULL and >1 distinct pair (D.2 skips; disjoint from `partial_metadata`) |
 | version_metadata | `no_candidate` | NULL | both NULL and zero pairs |
 | version_metadata | `partial_metadata` | NULL | exactly one of the two fields is NULL (D.2 intentionally skips) |
+| version_metadata | `precheck_multiple_pairs` | NULL | B.2 global blocker: distinct versions with >1 distinct legacy pair, over **all** versions; outside the D.2 partition and may overlap `partial_metadata` |
 | scan_state | `total_versions` | NULL | all versions considered by D.3 |
 | scan_state | `would_insert` / `would_skip_existing` | NULL | D.3 insert vs ON CONFLICT skip |
 | scan_state | `blockers_conflicting_pairs` | NULL | versions with >1 distinct legacy pair |
@@ -1538,9 +1539,10 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 
 **D.3 mapping is authoritative.** The preview reproduces the mapping table, including: `pending`+`pending_validation` → `pending/unavailable`; `error`+`pending_validation` → `error/unavailable`; `error`+`rejected` and `error`+`deleted` → `unknown/unavailable`; `infected`+any recognized projection → `infected/quarantined`; unrecognized pairs → `unknown/unavailable`; NULL digest → `not_scanned`; conflicting pairs → `unknown`; no attachment with a live job → `pending`; no attachment without one → `not_scanned`. `source_mapping` makes the two error→unknown rows observable; no test may claim that every legacy `error` row becomes canonical `error`.
 
-**Parity and partitions.** The candidate/update predicates above are copied from D.1–D.3. D.1–D.3 and the preview must change in the same commit; the preview is not an independent algorithm and may not diverge. Each stage's classes are mutually exclusive and cover its scope:
+**Parity and partitions.** The candidate/update predicates above are copied from D.1–D.3; `precheck_multiple_pairs` mirrors the B.2 blocker predicate. D.1–D.3 (and B.2) and the preview must change in the same commit; the preview is not an independent algorithm and may not diverge. Each stage's classes are mutually exclusive and cover its scope:
 - `owner.scope_null_owner = owner.updatable + owner.conflict + owner.no_candidate`; `owner.precheck_*` is a separate B.1 view over **all** enterprise-owned rows and does not overlap that partition.
 - `version_metadata.scope_missing_metadata = version_metadata.updatable + version_metadata.conflict + version_metadata.no_candidate + version_metadata.partial_metadata`. `conflict` counts only rows where both fields are NULL, so it cannot overlap `partial_metadata`.
+- `version_metadata.precheck_multiple_pairs` is a separate B.2 view over **all** versions (distinct `file_asset_version_id` with more than one distinct legacy `(file_name, detected_mime_type)` pair, `deleted_at IS NULL`), mirroring the B.2 blocker. It is deliberately outside the D.2 partition: a version with exactly one NULL metadata field **and** multiple pairs is counted in both `partial_metadata` and `precheck_multiple_pairs`. That overlap is the point — the partition answers "what does D.2 touch", while this metric answers "what will B.2 block". It is not added to any partition equation, and existing `conflict` semantics are unchanged.
 - `scan_state.would_insert + scan_state.would_skip_existing = scan_state.total_versions`, and the `classification` rows sum to `total_versions`.
 
 **Test 99 — deterministic, zero-write preview.**
@@ -1549,6 +1551,8 @@ psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
 3. The transaction is READ ONLY; assert a write attempt in the same transaction fails (25006).
 4. Assert row counts of `file_asset`, `file_asset_version` and `file_asset_version_scan_state` are unchanged before/after, and `alembic_version` is unchanged.
 5. Assert the partitions: `owner.updatable + owner.conflict + owner.no_candidate = owner.scope_null_owner`; `version_metadata.updatable + conflict + no_candidate + partial_metadata = scope_missing_metadata`; `scan_state.would_insert + would_skip_existing = total_versions`; the `classification` rows sum to `total_versions`.
+6. Assert the B.2 observation independently: `version_metadata.precheck_multiple_pairs` equals the B.2 count (`SELECT count(*) FROM (SELECT file_asset_version_id FROM (SELECT DISTINCT file_asset_version_id, file_name, detected_mime_type FROM supplier_application_attachment WHERE file_asset_version_id IS NOT NULL AND deleted_at IS NULL) p GROUP BY file_asset_version_id HAVING count(*) > 1) b`).
+7. Fixture for the deliberate overlap: inject one version with exactly one NULL metadata field and two distinct legacy pairs. Then `partial_metadata` increases by 1 **and** `precheck_multiple_pairs` increases by 1; the D.2 partition equation is unchanged and no other class moves. This proves the metric is a global blocker view, not a fourth partition class.
 
 **Test 102 — after fixing the injected cause, preview and backfill agree.**
 1. Run the preview and record `owner.updatable`, `version_metadata.updatable` and `scan_state.would_insert`.
