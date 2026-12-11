@@ -1,0 +1,5 @@
+# Shell and SQL scripts must keep LF on every platform. With core.autocrlf=true
+# (a common Windows default) a CRLF checkout turns `set -eu` into `set -eu\r`,
+# which fails as `set: line N: illegal option -`; psql error locations also drift.
+*.sh text eol=lf
+*.sql text eol=lf
