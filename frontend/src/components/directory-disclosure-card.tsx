@@ -21,6 +21,7 @@ import {
   DIRECTORY_FIELDS,
   DIRECTORY_FIELDS_LABEL,
   DIRECTORY_FIELD_LABELS,
+  DIRECTORY_NOTE_COLOR,
   DIRECTORY_PREVIEW_TITLE,
   DIRECTORY_VISIBILITY_LABEL,
   type DirectoryApi,
@@ -65,8 +66,11 @@ interface DirectoryDisclosureCardProps {
   role: string | null | undefined;
 }
 
+const NOTE_STYLE = { color: DIRECTORY_NOTE_COLOR } as const;
+const DESCRIPTION_STYLES = { label: { color: DIRECTORY_NOTE_COLOR } };
+
 function fieldTags(fields: readonly DirectoryField[]) {
-  if (!fields.length) return <Typography.Text type="secondary">未选择</Typography.Text>;
+  if (!fields.length) return <Typography.Text style={NOTE_STYLE}>未选择</Typography.Text>;
   return (
     <Space size={[4, 4]} wrap>
       {fields.map((field) => (
@@ -143,10 +147,10 @@ export function DirectoryDisclosureCard({
 
   function readOnlySummary() {
     if (!confirmedDraft) {
-      return <Typography.Text type="secondary">尚无已保存的披露设置。</Typography.Text>;
+      return <Typography.Text style={NOTE_STYLE}>尚无已保存的披露设置。</Typography.Text>;
     }
     return (
-      <Descriptions column={1} size="small">
+      <Descriptions column={1} size="small" styles={DESCRIPTION_STYLES}>
         <Descriptions.Item label={DIRECTORY_VISIBILITY_LABEL}>
           {confirmedDraft.visibility_scope === "platform" ? "平台企业搜索可见" : "仅本企业可见"}
         </Descriptions.Item>
@@ -193,7 +197,7 @@ export function DirectoryDisclosureCard({
         <Alert
           type="warning"
           showIcon
-          message="当前账号没有查看或修改企业披露的权限。"
+          message="当前账号不能修改企业披露设置，但仍可查看最近一次服务端确认的披露设置。"
           description={state.error || undefined}
         />
         {hasUnsavedDraft && (
@@ -249,7 +253,7 @@ export function DirectoryDisclosureCard({
               { value: "platform", label: "平台企业搜索可见" },
             ]}
           />
-          <Typography.Text type="secondary" id="directory-visibility-help">
+          <Typography.Text style={NOTE_STYLE} id="directory-visibility-help">
             {state.draft.visibility_scope === "platform"
               ? "平台内其他企业可在企业搜索中找到本企业，并且只能看到下方勾选的字段。"
               : "私有状态下，平台搜索不会展示本企业；下方勾选的字段也不会对外披露。"}
@@ -275,7 +279,7 @@ export function DirectoryDisclosureCard({
               label: DIRECTORY_FIELD_LABELS[field],
             }))}
           />
-          <Typography.Text type="secondary" id="directory-fields-help">
+          <Typography.Text style={NOTE_STYLE} id="directory-fields-help">
             平台可见时必须包含企业名称；所在地区、业务类型、产品目录由用户逐项选择，默认不新增勾选。
           </Typography.Text>
         </div>
@@ -293,7 +297,7 @@ export function DirectoryDisclosureCard({
             保存披露设置
           </Button>
           {state.profile?.updated_at && (
-            <Typography.Text type="secondary">
+            <Typography.Text style={NOTE_STYLE}>
               最近更新：{new Date(state.profile.updated_at).toLocaleString()}
             </Typography.Text>
           )}
@@ -303,23 +307,23 @@ export function DirectoryDisclosureCard({
           <Flex vertical gap="small" style={{ width: "100%" }}>
             <Typography.Text strong>{DIRECTORY_PREVIEW_TITLE}</Typography.Text>
             {state.draft.visibility_scope === "private" ? (
-              <Typography.Text type="secondary">
+              <Typography.Text style={NOTE_STYLE}>
                 当前为私有，平台企业搜索不会展示本企业。
               </Typography.Text>
             ) : previewRows.length ? (
-              <Descriptions column={1} size="small">
+              <Descriptions column={1} size="small" styles={DESCRIPTION_STYLES}>
                 {previewRows.map((row) => (
                   <Descriptions.Item key={row.field} label={row.label}>
-                    <Typography.Text type={row.available ? undefined : "secondary"}>
+                    <Typography.Text style={row.available ? undefined : NOTE_STYLE}>
                       {row.value}
                     </Typography.Text>
                   </Descriptions.Item>
                 ))}
               </Descriptions>
             ) : (
-              <Typography.Text type="secondary">尚未选择任何可披露字段。</Typography.Text>
+              <Typography.Text style={NOTE_STYLE}>尚未选择任何可披露字段。</Typography.Text>
             )}
-            <Typography.Text className="page-note">
+            <Typography.Text className="page-note" style={NOTE_STYLE}>
               具体内容以平台企业记录为准；不会披露成员、文件、联系方式、内部备注，以及未勾选的字段。
             </Typography.Text>
           </Flex>
@@ -346,7 +350,7 @@ export function DirectoryDisclosureCard({
           保存后，平台内其他企业在搜索本企业时可看到以下字段：
         </Typography.Paragraph>
         {fieldTags(state.draft.searchable_fields)}
-        <Typography.Paragraph className="page-note">
+        <Typography.Paragraph className="page-note" style={NOTE_STYLE}>
           成员、文件、联系方式、内部备注不会披露；撤回为私有时可直接保存。
         </Typography.Paragraph>
       </Modal>

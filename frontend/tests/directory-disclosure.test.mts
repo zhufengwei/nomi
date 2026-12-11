@@ -5,6 +5,7 @@ import test from "node:test";
 import { ApiError } from "../src/lib/api.ts";
 import {
   DIRECTORY_FIELDS_LABEL,
+  DIRECTORY_NOTE_COLOR,
   DIRECTORY_PREVIEW_TITLE,
   DIRECTORY_VISIBILITY_LABEL,
   applyDirectoryProfile,
@@ -434,4 +435,42 @@ test("card marks unsaved drafts and labels both field groups accessibly", () => 
   assert.match(source, /具体内容以平台企业记录为准/);
   assert.doesNotMatch(source, /平台内其他企业会看到/);
   assert.doesNotMatch(source, /state\.draft\.visibility_scope === "platform" \? "平台企业搜索可见"/);
+});
+
+function relativeLuminance(hex: string): number {
+  const match = /^#([0-9a-f]{6})$/i.exec(hex);
+  assert.ok(match, `expected a 6-digit hex colour, got ${hex}`);
+  const channels = [1, 3, 5].map((index) => {
+    const value = Number.parseInt(match[1].slice(index - 1, index + 1), 16) / 255;
+    return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+}
+
+function contrastRatio(foreground: string, background: string): number {
+  const lighter = Math.max(relativeLuminance(foreground), relativeLuminance(background));
+  const darker = Math.min(relativeLuminance(foreground), relativeLuminance(background));
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+test("directory note colour meets WCAG AA normal-text contrast on white", () => {
+  assert.equal(DIRECTORY_NOTE_COLOR, "#595959");
+  assert.ok(contrastRatio(DIRECTORY_NOTE_COLOR, "#ffffff") >= 4.5);
+});
+
+test("card notes use the AA colour and the 403 copy describes read-only access", () => {
+  const source = readFileSync(
+    new URL("../src/components/directory-disclosure-card.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.doesNotMatch(source, /type="secondary"/);
+  assert.match(source, /style=\{NOTE_STYLE\} id="directory-visibility-help"/);
+  assert.match(source, /style=\{NOTE_STYLE\} id="directory-fields-help"/);
+  assert.match(source, /className="page-note" style=\{NOTE_STYLE\}/);
+  assert.equal(source.match(/styles=\{DESCRIPTION_STYLES\}/g)?.length, 2);
+  assert.match(
+    source,
+    /当前账号不能修改企业披露设置，但仍可查看最近一次服务端确认的披露设置。/,
+  );
+  assert.doesNotMatch(source, /没有查看或修改企业披露的权限/);
 });

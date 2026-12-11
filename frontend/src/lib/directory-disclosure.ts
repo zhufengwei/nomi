@@ -66,6 +66,7 @@ export const DEFAULT_DIRECTORY_DRAFT: DirectoryDraft = {
 export const DIRECTORY_VISIBILITY_LABEL = "可见范围";
 export const DIRECTORY_FIELDS_LABEL = "可披露字段";
 export const DIRECTORY_PREVIEW_TITLE = "将披露以下字段";
+export const DIRECTORY_NOTE_COLOR = "#595959";
 
 export function canEditDirectoryProfile(role: string | null | undefined): boolean {
   return Boolean(role && WRITER_ROLES.has(role));
