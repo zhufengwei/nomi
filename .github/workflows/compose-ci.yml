@@ -454,6 +454,18 @@ jobs:
           fi
           # The grant script's catalog precheck must accept the converged roles.
           compose up --force-recreate --no-deps db-grants
+          # OWN-033-R2: pre-existing role membership is a privilege path even
+          # with INHERIT FALSE / SET FALSE; the precheck must fail closed.
+          psql_super -c 'CREATE ROLE nomi_ci_inherited NOLOGIN'
+          psql_super -c 'GRANT nomi_ci_inherited TO nomi_runtime WITH INHERIT FALSE, SET FALSE'
+          if compose up --force-recreate --no-deps db-grants \
+              >/tmp/db-grants-inherited.log 2>&1; then
+            echo 'grant precheck accepted a runtime role with an inherited role' >&2
+            exit 1
+          fi
+          grep -q 'nomi_runtime inherits another role' /tmp/db-grants-inherited.log
+          psql_super -c 'REVOKE nomi_ci_inherited FROM nomi_runtime'
+          compose up --force-recreate --no-deps db-grants
 
       - name: Stop test stack
         if: always()

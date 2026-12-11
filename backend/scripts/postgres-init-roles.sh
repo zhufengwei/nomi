@@ -10,6 +10,11 @@
 # does not rotate credentials. Their safety attributes are converged on every
 # run (OWN-033), so a pre-existing hostile role cannot keep SUPERUSER,
 # CREATEROLE or BYPASSRLS.
+#
+# Role names must be distinct. The grant script that runs after migrations
+# (grant_runtime_role.sql) is fixed to nomi_runtime / nomi_migration; alternate
+# names are accepted only with NOMI_ROLE_BOOTSTRAP_ONLY=1 for isolated
+# bootstrap tests.
 set -eu
 
 : "${POSTGRES_DB:?POSTGRES_DB is required}"
@@ -30,6 +35,29 @@ for name in "$RUNTIME_USER" "$MIGRATION_USER"; do
         exit 1
     fi
 done
+
+# The three principals must stay distinct. If they collide, the ALTER ROLE
+# convergence below would fight itself and could even leave the API runtime as
+# NOLOGIN (for example runtime = nomi_maintenance).
+if [ "$RUNTIME_USER" = "$MIGRATION_USER" ] \
+   || [ "$RUNTIME_USER" = "nomi_maintenance" ] \
+   || [ "$MIGRATION_USER" = "nomi_maintenance" ]; then
+    echo "runtime, migration and maintenance roles must have distinct names" >&2
+    exit 1
+fi
+
+# grant_runtime_role.sql grants the fixed nomi_runtime / nomi_migration names.
+# Custom names are only a bootstrap test facility (the CI fresh-cluster case);
+# require an explicit opt-in so a real deployment cannot create principals that
+# the grant script would never authorize.
+if [ "$RUNTIME_USER" != "nomi_runtime" ] \
+   || [ "$MIGRATION_USER" != "nomi_migration" ]; then
+    if [ "${NOMI_ROLE_BOOTSTRAP_ONLY:-}" != "1" ]; then
+        echo "custom runtime/migration role names are only supported for isolated bootstrap tests;" >&2
+        echo "grant_runtime_role.sql is fixed to nomi_runtime and nomi_migration." >&2
+        exit 1
+    fi
+fi
 
 psql -v ON_ERROR_STOP=1 \
     --username "$POSTGRES_USER" \

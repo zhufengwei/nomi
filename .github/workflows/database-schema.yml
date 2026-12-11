@@ -227,8 +227,39 @@ jobs:
           END $$;
           SQL
           }
+          expect_rejected_with() {
+            local reason="$1"; shift
+            local output
+            if output="$("$@" 2>&1)"; then
+              echo "bootstrap accepted an invalid role-name configuration" >&2
+              exit 1
+            fi
+            printf '%s' "$output" | grep -q "$reason"
+          }
+          # 0) Principal-name collisions and non-default names without the
+          # explicit bootstrap-test opt-in must fail before SQL runs, otherwise
+          # the ALTER statements would overwrite each other (or the API runtime
+          # could end up NOLOGIN because it collided with nomi_maintenance).
+          expect_rejected_with 'distinct names' \
+            env NOMI_RUNTIME_USER=nomi_migration NOMI_MIGRATION_USER=nomi_migration \
+            NOMI_RUNTIME_PASSWORD=x NOMI_MIGRATION_PASSWORD=y \
+            sh backend/scripts/postgres-init-roles.sh
+          expect_rejected_with 'distinct names' \
+            env NOMI_RUNTIME_USER=nomi_maintenance \
+            NOMI_RUNTIME_PASSWORD=x NOMI_MIGRATION_PASSWORD=y \
+            sh backend/scripts/postgres-init-roles.sh
+          expect_rejected_with 'distinct names' \
+            env NOMI_MIGRATION_USER=nomi_maintenance \
+            NOMI_RUNTIME_PASSWORD=x NOMI_MIGRATION_PASSWORD=y \
+            sh backend/scripts/postgres-init-roles.sh
+          expect_rejected_with 'NOMI_ROLE_BOOTSTRAP_ONLY' \
+            env NOMI_RUNTIME_USER=nomi_runtime_alt \
+            NOMI_RUNTIME_PASSWORD=x NOMI_MIGRATION_PASSWORD=y \
+            sh backend/scripts/postgres-init-roles.sh
           # 1) Fresh cluster: alternate names keep the fixed names free for the
-          # hostile scenario below.
+          # hostile scenario below. Alternate names are accepted only for this
+          # isolated bootstrap test; the grant script is fixed to the defaults.
+          NOMI_ROLE_BOOTSTRAP_ONLY=1 \
           NOMI_RUNTIME_USER=nomi_runtime_fresh \
           NOMI_MIGRATION_USER=nomi_migration_fresh \
           NOMI_RUNTIME_PASSWORD=fresh_runtime_pw \
@@ -295,8 +326,28 @@ jobs:
           PGPASSWORD: nomi_schema_test_only
         run: |
           set -euo pipefail
-          psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 \
-            -f backend/scripts/grant_runtime_role.sql
+          psql_cli() {
+            psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 "$@"
+          }
+          # OWN-033-R2: a pre-existing role membership is a privilege path even
+          # with INHERIT FALSE / SET FALSE, so the grant precheck must fail
+          # closed before granting anything. pg_has_role(..., 'MEMBER') reports
+          # true for any membership; 'USAGE' would be false here.
+          psql_cli -c 'CREATE ROLE nomi_ci_inherited NOLOGIN'
+          psql_cli -c 'GRANT nomi_ci_inherited TO nomi_runtime WITH INHERIT FALSE, SET FALSE'
+          psql_cli -tAc "SELECT pg_has_role('nomi_runtime', 'nomi_ci_inherited', 'MEMBER')" \
+            | grep -qx t
+          set +e
+          grant_output="$(psql_cli -f backend/scripts/grant_runtime_role.sql 2>&1)"
+          grant_rc=$?
+          set -e
+          if [ "$grant_rc" -eq 0 ]; then
+            echo 'grant precheck accepted a runtime role with an inherited role' >&2
+            exit 1
+          fi
+          printf '%s' "$grant_output" | grep -q 'nomi_runtime inherits another role'
+          psql_cli -c 'REVOKE nomi_ci_inherited FROM nomi_runtime'
+          psql_cli -f backend/scripts/grant_runtime_role.sql
           psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 <<'SQL'
           DO $$
           DECLARE
