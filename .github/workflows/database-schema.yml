@@ -239,6 +239,7 @@ jobs:
               printf '%s\n' "$output" >&2
               exit 1
             fi
+            echo "bootstrap rejected as expected: $reason"
           }
           # 0) Principal-name collisions and non-default names without the
           # explicit bootstrap-test opt-in must fail before SQL runs, otherwise
@@ -349,6 +350,7 @@ jobs:
             echo 'grant precheck accepted a runtime role with an inherited role' >&2
             exit 1
           fi
+          echo "inherited-role grant precheck exit=$grant_rc (expected non-zero)"
           printf '%s' "$grant_output" | grep -q 'nomi_runtime inherits another role'
           psql_cli -c 'REVOKE nomi_ci_inherited FROM nomi_runtime'
           psql_cli -f backend/scripts/grant_runtime_role.sql

@@ -460,11 +460,15 @@ jobs:
           # use `compose run` (which propagates the container exit code).
           psql_super -c 'CREATE ROLE nomi_ci_inherited NOLOGIN'
           psql_super -c 'GRANT nomi_ci_inherited TO nomi_runtime WITH INHERIT FALSE, SET FALSE'
-          if compose run --rm --no-deps db-grants \
-              >/tmp/db-grants-inherited.log 2>&1; then
+          set +e
+          compose run --rm --no-deps db-grants >/tmp/db-grants-inherited.log 2>&1
+          forbidden_rc=$?
+          set -e
+          if [ "$forbidden_rc" -eq 0 ]; then
             echo 'grant precheck accepted a runtime role with an inherited role' >&2
             exit 1
           fi
+          echo "inherited-role db-grants exit=$forbidden_rc (expected non-zero)"
           grep -q 'nomi_runtime inherits another role' /tmp/db-grants-inherited.log
           psql_super -c 'REVOKE nomi_ci_inherited FROM nomi_runtime'
           compose run --rm --no-deps db-grants
