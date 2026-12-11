@@ -11,6 +11,12 @@
 -- FOR SHARE in a documented order, and the consumed-session replay branch runs
 -- behind the same authorization gate (account, revocation, expiry, active
 -- writer membership, active enterprise) instead of returning ids first.
+-- REV7 OWN-022/OWN-024 repair (CLAUDE-PR8-REPLAY-AND-MEMBERSHIP-ACL-HARDENING-001):
+-- the application gate (FOR SHARE, editable status, owner binding) now also runs
+-- before replay for both applicant- and enterprise-owned sessions, and E.11
+-- adds the controlled membership writers so F.1b can revoke runtime direct DML
+-- on enterprise_membership / enterprise_membership_event. The canonical lock
+-- order is now session -> enterprise -> membership -> application -> asset.
 -- Previous revision-4 head before the first rebase: 23d32a1 (backup ref
 -- backup/pr8-before-rev4-rebase-23d32a1).
 --
@@ -1300,19 +1306,22 @@ CREATE TRIGGER trg_file_asset_version_immutable
 --     of the application's enterprise for an existing application; and the
 --     application is still editable (draft / supplement_required).
 --
--- Lock policy (OWN-019). Creation, completion and replay must linearize with
--- membership revocation, membership downgrade and enterprise suspension. The
--- canonical order is:
---   upload_session row -> enterprise_membership row -> enterprise row ->
+-- Lock policy (OWN-019/OWN-024). Creation, completion and replay must
+-- linearize with membership revocation, membership downgrade and enterprise
+-- suspension. The canonical order is:
+--   upload_session row -> enterprise row -> enterprise_membership row ->
 --   supplier_application row -> file_asset row
--- E.3a takes the membership row (and the enterprise row) FOR SHARE before the
--- insert commits, so a revocation either waits for this short creation
+-- E.3a takes the enterprise row and then the membership row FOR SHARE before
+-- the insert commits, so a revocation either waits for this short creation
 -- transaction or is already visible and rejects the insert. E.4 takes the same
--- locks in the same order. Any other transaction that touches both an
--- upload_session row and a membership row must use this order too (revoke
--- session rows first, then the membership row) to avoid lock inversion; a
--- pure membership revocation only locks the membership row and therefore
--- cannot deadlock with completion.
+-- locks in the same order. Enterprise before membership is required because
+-- the controlled membership writers (E.11) and the deferred
+-- nomi_assert_enterprise_owner trigger lock the enterprise row first; taking
+-- membership first here would invert that order and deadlock with an
+-- invitation/accept/role-change transaction. Any other transaction that
+-- touches both an upload_session row and membership state must use this order
+-- too; a pure membership revocation only locks the membership row and
+-- therefore cannot deadlock with completion.
 CREATE OR REPLACE FUNCTION nomi_guard_upload_session()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -1387,12 +1396,21 @@ BEGIN
         IF NEW.detected_mime_type NOT IN ('image/jpeg', 'image/png') THEN
             RAISE EXCEPTION 'product_image session requires an image MIME type';
         END IF;
-        -- Lock the exact membership row recorded in the session. A concurrent
-        -- revocation/downgrade UPDATE waits for this share lock and, if it
-        -- already committed, the re-read below sees the new status/role and
-        -- rejects the session. Selecting by the immutable id avoids ambiguity
-        -- with history rows (a membership pair may have revoked rows plus one
-        -- active row; only the session's own row is authoritative).
+        -- Canonical order: enterprise first, then the exact membership row
+        -- recorded in the session. A concurrent revocation/downgrade UPDATE
+        -- waits for this share lock and, if it already committed, the re-read
+        -- below sees the new status/role and rejects the session. Selecting by
+        -- the immutable id avoids ambiguity with history rows (a membership
+        -- pair may have revoked rows plus one active row; only the session's
+        -- own row is authoritative).
+        SELECT e.record_status
+        INTO v_enterprise_status
+        FROM enterprise e
+        WHERE e.id = NEW.owner_enterprise_id
+        FOR SHARE;
+        IF NOT FOUND OR v_enterprise_status <> 'active' THEN
+            RAISE EXCEPTION 'upload session enterprise must be active';
+        END IF;
         SELECT m.membership_status, m.membership_role
         INTO v_membership_status, v_membership_role
         FROM enterprise_membership m
@@ -1406,14 +1424,6 @@ BEGIN
         THEN
             RAISE EXCEPTION
                 'upload session requires an active writer membership for the session enterprise';
-        END IF;
-        SELECT e.record_status
-        INTO v_enterprise_status
-        FROM enterprise e
-        WHERE e.id = NEW.owner_enterprise_id
-        FOR SHARE;
-        IF NOT FOUND OR v_enterprise_status <> 'active' THEN
-            RAISE EXCEPTION 'upload session enterprise must be active';
         END IF;
         IF NEW.product_id IS NULL OR NOT EXISTS (
             SELECT 1
@@ -1463,6 +1473,16 @@ BEGIN
         RAISE EXCEPTION
             'application attachment session must use the application enterprise';
     END IF;
+    -- Canonical order: enterprise, then membership (E.11 writers and the
+    -- deferred owner-guard trigger lock enterprise first).
+    SELECT e.record_status
+    INTO v_enterprise_status
+    FROM enterprise e
+    WHERE e.id = NEW.owner_enterprise_id
+    FOR SHARE;
+    IF NOT FOUND OR v_enterprise_status <> 'active' THEN
+        RAISE EXCEPTION 'upload session enterprise must be active';
+    END IF;
     SELECT m.membership_status, m.membership_role
     INTO v_membership_status, v_membership_role
     FROM enterprise_membership m
@@ -1476,14 +1496,6 @@ BEGIN
     THEN
         RAISE EXCEPTION
             'upload session requires an active writer membership for the application enterprise';
-    END IF;
-    SELECT e.record_status
-    INTO v_enterprise_status
-    FROM enterprise e
-    WHERE e.id = NEW.owner_enterprise_id
-    FOR SHARE;
-    IF NOT FOUND OR v_enterprise_status <> 'active' THEN
-        RAISE EXCEPTION 'upload session enterprise must be active';
     END IF;
     RETURN NEW;
 END;
@@ -1563,13 +1575,17 @@ CREATE TRIGGER trg_scan_job_version_digest
 -- intent replay contract); any other post-consumption call is rejected. Replay
 -- is not a capability that survives revocation: the consumed branch is reached
 -- only after the same authorization gate as first completion — the session is
--- not revoked, has not expired, and (for enterprise sessions) its recorded
--- membership row is still an active writer and the enterprise is still active.
--- Revoking a consumed session or the uploader's membership therefore stops
--- further replays while leaving the already-created asset/version/job intact.
+-- not revoked, has not expired, (for enterprise sessions) its recorded
+-- membership row is still an active writer and the enterprise is still active,
+-- and (for application-bound sessions, applicant-owned included) the
+-- application still exists, is still editable and is still bound to the same
+-- applicant/enterprise. Revoking a consumed session or the uploader's
+-- membership therefore stops further replays while leaving the already-created
+-- asset/version/job intact; submitting the application ends the replay window
+-- and returns an error instead of ids.
 --
 -- Concurrency (OWN-019): the session row is locked FOR UPDATE, then the
--- membership row and the enterprise row are locked FOR SHARE (canonical order,
+-- enterprise row and the membership row are locked FOR SHARE (canonical order,
 -- see E.3a). A membership revocation or downgrade committed before completion
 -- is visible to the locked re-read and rejects the call; a revocation that
 -- arrives while completion holds the share lock waits for the completion
@@ -1662,12 +1678,20 @@ BEGIN
         RAISE EXCEPTION 'upload session expired';
     END IF;
 
-    -- Lock order: upload_session -> enterprise_membership -> enterprise ->
+    -- Lock order: upload_session -> enterprise -> enterprise_membership ->
     -- supplier_application -> file_asset (see E.3a). The locked re-read is the
     -- linearization point against membership revocation/downgrade and
     -- enterprise suspension: a committed exclusive update is visible here and
     -- rejects the call, while an uncommitted one waits for this transaction.
     IF v_session.owner_kind = 'enterprise' THEN
+        SELECT e.record_status
+        INTO v_enterprise_status
+        FROM enterprise e
+        WHERE e.id = v_session.owner_enterprise_id
+        FOR SHARE;
+        IF NOT FOUND OR v_enterprise_status <> 'active' THEN
+            RAISE EXCEPTION 'session enterprise is no longer active';
+        END IF;
         SELECT m.membership_status, m.membership_role
         INTO v_membership_status, v_membership_role
         FROM enterprise_membership m
@@ -1681,13 +1705,40 @@ BEGIN
         THEN
             RAISE EXCEPTION 'active writer membership required for the session enterprise';
         END IF;
-        SELECT e.record_status
-        INTO v_enterprise_status
-        FROM enterprise e
-        WHERE e.id = v_session.owner_enterprise_id
+    END IF;
+
+    -- OWN-022: application-bound sessions, applicant-owned included, run the
+    -- same authoritative application gate before first completion AND replay.
+    -- A consumed session must not become a way to keep returning attachment
+    -- and application identifiers after the application left the editable
+    -- state, or after its owner binding changed. The lock keeps the canonical
+    -- order (application after enterprise/membership). Policy: once the
+    -- application is submitted, exact replay returns an error, not ids; the
+    -- upload step's idempotency window ends with the application's draft /
+    -- supplement_required state.
+    IF v_session.purpose = 'supplier_application_attachment' THEN
+        SELECT * INTO v_application
+        FROM supplier_application sa
+        WHERE sa.id = v_session.application_id
         FOR SHARE;
-        IF NOT FOUND OR v_enterprise_status <> 'active' THEN
-            RAISE EXCEPTION 'session enterprise is no longer active';
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'upload session application no longer exists';
+        END IF;
+        IF v_application.status NOT IN ('draft', 'supplement_required') THEN
+            RAISE EXCEPTION 'application is no longer editable';
+        END IF;
+        IF v_application.enterprise_id IS NULL THEN
+            IF v_session.owner_kind <> 'applicant'
+               OR v_session.created_by_account_id <> v_application.applicant_account_id
+            THEN
+                RAISE EXCEPTION 'application owner no longer matches the session';
+            END IF;
+        ELSE
+            IF v_session.owner_kind <> 'enterprise'
+               OR v_session.owner_enterprise_id <> v_application.enterprise_id
+            THEN
+                RAISE EXCEPTION 'application enterprise no longer matches the session';
+            END IF;
         END IF;
     END IF;
 
@@ -1756,33 +1807,11 @@ BEGIN
             END IF;
         END IF;
     ELSE
-        -- supplier_application_attachment: re-read the application and prove it
-        -- is still editable and bound to the same owner.
+        -- supplier_application_attachment: the application rows were locked
+        -- and re-validated above (before first completion and replay alike);
+        -- only the purpose-specific MIME gate remains here.
         IF p_detected_mime_type NOT IN ('application/pdf', 'image/jpeg', 'image/png') THEN
             RAISE EXCEPTION 'application attachment requires pdf/jpeg/png';
-        END IF;
-        SELECT * INTO v_application
-        FROM supplier_application sa
-        WHERE sa.id = v_session.application_id
-        FOR SHARE;
-        IF NOT FOUND THEN
-            RAISE EXCEPTION 'upload session application no longer exists';
-        END IF;
-        IF v_application.status NOT IN ('draft', 'supplement_required') THEN
-            RAISE EXCEPTION 'application is no longer editable';
-        END IF;
-        IF v_application.enterprise_id IS NULL THEN
-            IF v_session.owner_kind <> 'applicant'
-               OR v_session.created_by_account_id <> v_application.applicant_account_id
-            THEN
-                RAISE EXCEPTION 'application owner no longer matches the session';
-            END IF;
-        ELSE
-            IF v_session.owner_kind <> 'enterprise'
-               OR v_session.owner_enterprise_id <> v_application.enterprise_id
-            THEN
-                RAISE EXCEPTION 'application enterprise no longer matches the session';
-            END IF;
         END IF;
     END IF;
 
@@ -3254,6 +3283,353 @@ CREATE TRIGGER trg_validate_file_asset_relation_target
     FOR EACH ROW
     EXECUTE FUNCTION nomi_validate_file_asset_relation_target();
 
+-- E.11 controlled enterprise-membership writers (OWN-024). Today the API
+-- (backend/app/api/workbench_members.py) writes enterprise_membership and
+-- enterprise_membership_event directly as nomi_runtime: invite (INSERT),
+-- accept/decline (UPDATE), invitation revoke (UPDATE) and member update
+-- (UPDATE). That makes the runtime principal able to change roles, statuses and
+-- memberships without the authorization path the API implements, and it makes
+-- the E.3a/E.4 FOR SHARE model unenforceable (a direct UPDATE bypasses every
+-- rule). Once these functions exist, runtime keeps SELECT only and every write
+-- goes through them in the same transaction as the audit event.
+--
+-- Actor boundary: p_actor_account_id is an application-layer assertion, not
+-- database authentication (same boundary as E.4's p_account_id and §11.18).
+-- These functions prove tenant binding, actor role, self-change restrictions
+-- and the last-active-owner invariant; they do not prove that the HTTP caller
+-- is that account.
+--
+-- Lock order: enterprise FOR UPDATE first, then membership rows. This matches
+-- E.3a/E.4 (upload_session -> enterprise -> enterprise_membership ->
+-- supplier_application -> file_asset) and the deferred
+-- nomi_assert_enterprise_owner trigger, which also locks the enterprise row at
+-- commit. A membership writer can therefore never hold a membership row while
+-- waiting for the enterprise row that an upload completion holds FOR SHARE.
+CREATE OR REPLACE FUNCTION nomi_invite_enterprise_member(
+    p_enterprise_id uuid,
+    p_actor_account_id uuid,
+    p_invitee_account_id uuid,
+    p_role varchar
+) RETURNS uuid
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+    v_actor_role text;
+    v_membership_id uuid;
+BEGIN
+    IF p_role NOT IN ('admin', 'editor', 'viewer') THEN
+        RAISE EXCEPTION 'invalid membership role: %', p_role;
+    END IF;
+    IF p_actor_account_id = p_invitee_account_id THEN
+        RAISE EXCEPTION 'cannot invite the acting account';
+    END IF;
+    PERFORM 1 FROM enterprise WHERE id = p_enterprise_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'enterprise not found';
+    END IF;
+    SELECT m.membership_role INTO v_actor_role
+    FROM enterprise_membership m
+    WHERE m.user_account_id = p_actor_account_id
+      AND m.enterprise_id = p_enterprise_id
+      AND m.membership_status = 'active'
+    FOR SHARE;
+    IF v_actor_role IS NULL OR v_actor_role NOT IN ('owner', 'admin') THEN
+        RAISE EXCEPTION 'enterprise owner or admin required';
+    END IF;
+    IF v_actor_role = 'admin' AND p_role = 'admin' THEN
+        RAISE EXCEPTION 'only an owner may invite an admin';
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM user_account
+        WHERE id = p_invitee_account_id AND account_status = 'active'
+    ) THEN
+        RAISE EXCEPTION 'invitee must have an active account';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM enterprise_membership
+        WHERE enterprise_id = p_enterprise_id
+          AND user_account_id = p_invitee_account_id
+          AND membership_status IN ('active', 'invited')
+    ) THEN
+        RAISE EXCEPTION 'membership is already active or invited';
+    END IF;
+    INSERT INTO enterprise_membership
+        (user_account_id, enterprise_id, membership_role, membership_status, invited_by)
+    VALUES
+        (p_invitee_account_id, p_enterprise_id, p_role, 'invited', p_actor_account_id)
+    RETURNING id INTO v_membership_id;
+    INSERT INTO enterprise_membership_event
+        (enterprise_id, membership_id, target_account_id, actor_account_id,
+         action, old_role, new_role, old_status, new_status)
+    VALUES
+        (p_enterprise_id, v_membership_id, p_invitee_account_id, p_actor_account_id,
+         'invited', NULL, p_role, NULL, 'invited');
+    RETURN v_membership_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION nomi_invite_enterprise_member(uuid, uuid, uuid, varchar) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)
+    TO nomi_runtime;
+
+CREATE OR REPLACE FUNCTION nomi_respond_membership_invitation(
+    p_membership_id uuid,
+    p_account_id uuid,
+    p_accept boolean
+) RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+    v_enterprise_id uuid;
+    v_role text;
+    v_status text;
+BEGIN
+    SELECT m.enterprise_id, m.membership_role, m.membership_status
+    INTO v_enterprise_id, v_role, v_status
+    FROM enterprise_membership m
+    WHERE m.id = p_membership_id
+      AND m.user_account_id = p_account_id;
+    IF NOT FOUND OR v_status <> 'invited' THEN
+        RAISE EXCEPTION 'pending invitation not found';
+    END IF;
+    PERFORM 1 FROM enterprise WHERE id = v_enterprise_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'enterprise not found';
+    END IF;
+    SELECT m.membership_role, m.membership_status
+    INTO v_role, v_status
+    FROM enterprise_membership m
+    WHERE m.id = p_membership_id
+      AND m.user_account_id = p_account_id
+    FOR UPDATE;
+    IF NOT FOUND OR v_status <> 'invited' THEN
+        RAISE EXCEPTION 'pending invitation not found';
+    END IF;
+    IF p_accept THEN
+        UPDATE enterprise_membership
+        SET membership_status = 'active',
+            joined_at = now(),
+            ended_at = NULL,
+            suspended_at = NULL,
+            revoked_at = NULL
+        WHERE id = p_membership_id;
+        INSERT INTO enterprise_membership_event
+            (enterprise_id, membership_id, target_account_id, actor_account_id,
+             action, old_role, new_role, old_status, new_status)
+        VALUES
+            (v_enterprise_id, p_membership_id, p_account_id, p_account_id,
+             'accepted', v_role, v_role, 'invited', 'active');
+        RETURN 'active';
+    END IF;
+    UPDATE enterprise_membership
+    SET membership_status = 'revoked',
+        ended_at = now(),
+        revoked_at = now()
+    WHERE id = p_membership_id;
+    INSERT INTO enterprise_membership_event
+        (enterprise_id, membership_id, target_account_id, actor_account_id,
+         action, old_role, new_role, old_status, new_status)
+    VALUES
+        (v_enterprise_id, p_membership_id, p_account_id, p_account_id,
+         'declined', v_role, v_role, 'invited', 'revoked');
+    RETURN 'revoked';
+END;
+$$;
+
+REVOKE ALL ON FUNCTION nomi_respond_membership_invitation(uuid, uuid, boolean) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION nomi_respond_membership_invitation(uuid, uuid, boolean)
+    TO nomi_runtime;
+
+CREATE OR REPLACE FUNCTION nomi_revoke_membership_invitation(
+    p_membership_id uuid,
+    p_enterprise_id uuid,
+    p_actor_account_id uuid
+) RETURNS uuid
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+    v_actor_role text;
+    v_role text;
+    v_status text;
+BEGIN
+    PERFORM 1 FROM enterprise WHERE id = p_enterprise_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'enterprise not found';
+    END IF;
+    SELECT m.membership_role INTO v_actor_role
+    FROM enterprise_membership m
+    WHERE m.user_account_id = p_actor_account_id
+      AND m.enterprise_id = p_enterprise_id
+      AND m.membership_status = 'active'
+    FOR SHARE;
+    IF v_actor_role IS NULL OR v_actor_role NOT IN ('owner', 'admin') THEN
+        RAISE EXCEPTION 'enterprise owner or admin required';
+    END IF;
+    SELECT m.membership_role, m.membership_status
+    INTO v_role, v_status
+    FROM enterprise_membership m
+    WHERE m.id = p_membership_id
+      AND m.enterprise_id = p_enterprise_id
+    FOR UPDATE;
+    IF NOT FOUND OR v_status <> 'invited' THEN
+        RAISE EXCEPTION 'pending invitation not found';
+    END IF;
+    IF v_actor_role = 'admin' AND v_role IN ('owner', 'admin') THEN
+        RAISE EXCEPTION 'only an owner may revoke an admin invitation';
+    END IF;
+    UPDATE enterprise_membership
+    SET membership_status = 'revoked',
+        ended_at = now(),
+        revoked_at = now()
+    WHERE id = p_membership_id;
+    INSERT INTO enterprise_membership_event
+        (enterprise_id, membership_id, target_account_id, actor_account_id,
+         action, old_role, new_role, old_status, new_status)
+    SELECT p_enterprise_id, p_membership_id, m.user_account_id, p_actor_account_id,
+           'revoked', v_role, v_role, 'invited', 'revoked'
+    FROM enterprise_membership m
+    WHERE m.id = p_membership_id;
+    RETURN p_membership_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION nomi_revoke_membership_invitation(uuid, uuid, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION nomi_revoke_membership_invitation(uuid, uuid, uuid)
+    TO nomi_runtime;
+
+CREATE OR REPLACE FUNCTION nomi_update_enterprise_member(
+    p_membership_id uuid,
+    p_enterprise_id uuid,
+    p_actor_account_id uuid,
+    p_role varchar DEFAULT NULL,
+    p_status varchar DEFAULT NULL
+) RETURNS uuid
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+    v_actor_role text;
+    v_target_account uuid;
+    v_old_role text;
+    v_old_status text;
+    v_role text;
+    v_status text;
+    v_other_owners integer;
+BEGIN
+    PERFORM 1 FROM enterprise WHERE id = p_enterprise_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'enterprise not found';
+    END IF;
+    SELECT m.membership_role INTO v_actor_role
+    FROM enterprise_membership m
+    WHERE m.user_account_id = p_actor_account_id
+      AND m.enterprise_id = p_enterprise_id
+      AND m.membership_status = 'active'
+    FOR SHARE;
+    IF v_actor_role IS NULL OR v_actor_role NOT IN ('owner', 'admin') THEN
+        RAISE EXCEPTION 'enterprise owner or admin required';
+    END IF;
+    SELECT m.user_account_id, m.membership_role, m.membership_status
+    INTO v_target_account, v_old_role, v_old_status
+    FROM enterprise_membership m
+    WHERE m.id = p_membership_id
+      AND m.enterprise_id = p_enterprise_id
+    FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'enterprise member not found';
+    END IF;
+    v_role := COALESCE(p_role, v_old_role);
+    v_status := COALESCE(p_status, v_old_status);
+    IF v_role NOT IN ('owner', 'admin', 'editor', 'viewer') THEN
+        RAISE EXCEPTION 'invalid membership role: %', v_role;
+    END IF;
+    IF v_status NOT IN ('active', 'suspended', 'revoked') THEN
+        RAISE EXCEPTION 'invalid membership status: %', v_status;
+    END IF;
+    IF v_target_account = p_actor_account_id AND v_actor_role <> 'owner' THEN
+        RAISE EXCEPTION 'admins cannot change their own membership';
+    END IF;
+    IF v_actor_role = 'admin'
+       AND (v_old_role IN ('owner', 'admin') OR v_role IN ('owner', 'admin'))
+    THEN
+        RAISE EXCEPTION 'only an owner may manage owner/admin members';
+    END IF;
+    IF v_role = 'owner' AND v_actor_role <> 'owner' THEN
+        RAISE EXCEPTION 'only an owner may assign the owner role';
+    END IF;
+    IF v_old_status = 'invited' THEN
+        RAISE EXCEPTION 'pending invitations must be accepted or declined';
+    END IF;
+    IF v_old_status = 'revoked' AND v_status <> 'revoked' THEN
+        RAISE EXCEPTION 'revoked members must be invited again';
+    END IF;
+    IF v_old_role = 'owner'
+       AND (v_role <> 'owner' OR v_status <> 'active')
+    THEN
+        SELECT count(*) INTO v_other_owners
+        FROM enterprise_membership m
+        WHERE m.enterprise_id = p_enterprise_id
+          AND m.membership_role = 'owner'
+          AND m.membership_status = 'active'
+          AND m.id <> p_membership_id;
+        IF v_other_owners = 0 THEN
+            RAISE EXCEPTION 'the last active owner cannot be removed or demoted';
+        END IF;
+    END IF;
+    UPDATE enterprise_membership
+    SET membership_role = v_role,
+        membership_status = v_status,
+        joined_at = CASE
+            WHEN v_status = 'active' THEN COALESCE(joined_at, now())
+            ELSE joined_at
+        END,
+        ended_at = CASE
+            WHEN v_status IN ('active', 'suspended') THEN NULL
+            WHEN v_status = 'revoked' THEN COALESCE(ended_at, now())
+            ELSE ended_at
+        END,
+        suspended_at = CASE
+            WHEN v_status = 'active' THEN NULL
+            WHEN v_status = 'suspended' THEN COALESCE(suspended_at, now())
+            ELSE suspended_at
+        END,
+        revoked_at = CASE
+            WHEN v_status IN ('active', 'suspended') THEN NULL
+            WHEN v_status = 'revoked' THEN COALESCE(revoked_at, now())
+            ELSE revoked_at
+        END
+    WHERE id = p_membership_id;
+    IF v_role <> v_old_role THEN
+        INSERT INTO enterprise_membership_event
+            (enterprise_id, membership_id, target_account_id, actor_account_id,
+             action, old_role, new_role, old_status, new_status)
+        VALUES
+            (p_enterprise_id, p_membership_id, v_target_account, p_actor_account_id,
+             'role_changed', v_old_role, v_role, v_old_status, v_status);
+    END IF;
+    IF v_status <> v_old_status THEN
+        INSERT INTO enterprise_membership_event
+            (enterprise_id, membership_id, target_account_id, actor_account_id,
+             action, old_role, new_role, old_status, new_status)
+        VALUES
+            (p_enterprise_id, p_membership_id, v_target_account, p_actor_account_id,
+             'status_changed', v_old_role, v_role, v_old_status, v_status);
+    END IF;
+    RETURN p_membership_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION nomi_update_enterprise_member(uuid, uuid, uuid, varchar, varchar) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION nomi_update_enterprise_member(uuid, uuid, uuid, varchar, varchar)
+    TO nomi_runtime;
+
 -- ===========================================================================
 -- PART F — Privileges and rollout ordering
 -- ===========================================================================
@@ -3296,6 +3672,47 @@ GRANT SELECT ON file_asset_version_scan_state TO nomi_runtime;
 -- triggers repeat the denial if a grant is ever restored.
 REVOKE ALL ON supplier_attachment_scan_job FROM nomi_runtime;
 GRANT SELECT ON supplier_attachment_scan_job TO nomi_runtime;
+
+-- F.1b Enterprise membership tables are writer-function-only (OWN-024). The
+-- API's current direct INSERT/UPDATE calls move to the E.11 SECURITY DEFINER
+-- functions in the same stage-3 release, so this revoke is safe only with that
+-- cutover (same staging rule as F.1a). Table REVOKE does not clear column ACLs,
+-- hence the explicit per-column revoke. Maintenance keeps its documented
+-- DELETE cleanup grant and is not touched here. Runtime keeps SELECT for
+-- membership/role checks.
+DO $$
+DECLARE
+    protected_table text;
+    protected_column text;
+BEGIN
+    FOREACH protected_table IN ARRAY ARRAY[
+        'enterprise_membership',
+        'enterprise_membership_event'
+    ]
+    LOOP
+        CONTINUE WHEN to_regclass('public.' || protected_table) IS NULL;
+        EXECUTE format(
+            'REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER '
+            'ON TABLE public.%I FROM nomi_runtime, nomi_scanner, nomi_operator',
+            protected_table);
+        FOR protected_column IN
+            SELECT c.column_name
+            FROM information_schema.columns c
+            WHERE c.table_schema = 'public'
+              AND c.table_name = protected_table
+        LOOP
+            EXECUTE format(
+                'REVOKE SELECT (%1$I), INSERT (%1$I), UPDATE (%1$I), '
+                'REFERENCES (%1$I) ON TABLE public.%2$I '
+                'FROM nomi_runtime, nomi_scanner, nomi_operator',
+                protected_column, protected_table);
+        END LOOP;
+        EXECUTE format(
+            'GRANT SELECT ON TABLE public.%I TO nomi_runtime',
+            protected_table);
+    END LOOP;
+END;
+$$;
 
 -- Proof material is never readable by runtime. Only the definer claim/verdict
 -- functions touch it.
@@ -3365,6 +3782,22 @@ GRANT EXECUTE ON FUNCTION nomi_complete_upload_session(text, uuid, text, text, b
     TO nomi_runtime;
 GRANT EXECUTE ON FUNCTION nomi_enqueue_scan_job(uuid, uuid, text, uuid, integer)
     TO nomi_runtime;
+GRANT EXECUTE ON FUNCTION nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)
+    TO nomi_runtime;
+GRANT EXECUTE ON FUNCTION nomi_respond_membership_invitation(uuid, uuid, boolean)
+    TO nomi_runtime;
+GRANT EXECUTE ON FUNCTION nomi_revoke_membership_invitation(uuid, uuid, uuid)
+    TO nomi_runtime;
+GRANT EXECUTE ON FUNCTION nomi_update_enterprise_member(uuid, uuid, uuid, varchar, varchar)
+    TO nomi_runtime;
+-- The deferred owner-guard constraint trigger on enterprise_membership runs at
+-- COMMIT as the session user (nomi_runtime), even when the row was written
+-- inside a SECURITY DEFINER function. F.3a revoked PUBLIC EXECUTE from every
+-- nomi_* function, so the pair must be granted explicitly or every membership
+-- write fails with "permission denied for function". Trigger functions cannot
+-- be invoked as ordinary functions, so EXECUTE confers no callable capability.
+GRANT EXECUTE ON FUNCTION nomi_guard_enterprise_owner() TO nomi_runtime;
+GRANT EXECUTE ON FUNCTION nomi_assert_enterprise_owner(uuid) TO nomi_runtime;
 GRANT EXECUTE ON FUNCTION nomi_apply_scan_verdict(uuid, text, text, text, text, text, text, bigint, text)
     TO nomi_scanner;
 GRANT EXECUTE ON FUNCTION nomi_claim_scan_jobs(integer) TO nomi_scanner;
@@ -3656,6 +4089,8 @@ DECLARE
         'supplier_application_attachment',
         'platform_audit_event',
         'upload_session',
+        'enterprise_membership',
+        'enterprise_membership_event',
         'scan_job_dispatch_proof',
         'maintenance_authorization',
         'maintenance_exception_approval'
@@ -3677,7 +4112,9 @@ BEGIN
                          'supplier_attachment_scan_job',
                          'supplier_application_attachment',
                          'platform_audit_event',
-                         'upload_session'))
+                         'upload_session',
+                         'enterprise_membership',
+                         'enterprise_membership_event'))
                     OR (role_name = 'nomi_runtime'
                         AND privilege_name = 'INSERT'
                         AND protected_table IN (
@@ -3687,7 +4124,12 @@ BEGIN
                         AND protected_table IN (
                             'file_asset', 'file_asset_version',
                             'file_asset_version_scan_state',
-                            'supplier_application_attachment'));
+                            'supplier_application_attachment'))
+                    OR (role_name = 'nomi_maintenance'
+                        AND privilege_name = 'DELETE'
+                        AND protected_table IN (
+                            'enterprise_membership',
+                            'enterprise_membership_event'));
                 table_expected := table_expected || expected;
 
                 IF has_table_privilege(
@@ -3733,7 +4175,11 @@ BEGIN
     END LOOP;
 
     -- Function EXECUTE matrix. Trigger and helper functions are executable by
-    -- no application role; only the listed controlled functions are granted.
+    -- no application role, except the owner-guard trigger pair: the deferred
+    -- constraint trigger runs at COMMIT as the session user, so runtime needs
+    -- EXECUTE on nomi_guard_enterprise_owner/nomi_assert_enterprise_owner.
+    -- Trigger functions cannot be called as ordinary functions. Only the
+    -- listed controlled functions are granted.
     FOR fn IN
         SELECT p.oid, p.proname
         FROM pg_proc p
@@ -3743,7 +4189,13 @@ BEGIN
     LOOP
         FOREACH role_name IN ARRAY roles LOOP
             expected :=
-                (fn.proname IN ('nomi_complete_upload_session', 'nomi_enqueue_scan_job')
+                (fn.proname IN ('nomi_complete_upload_session', 'nomi_enqueue_scan_job',
+                                'nomi_invite_enterprise_member',
+                                'nomi_respond_membership_invitation',
+                                'nomi_revoke_membership_invitation',
+                                'nomi_update_enterprise_member',
+                                'nomi_guard_enterprise_owner',
+                                'nomi_assert_enterprise_owner')
                  AND role_name = 'nomi_runtime')
                 OR (fn.proname IN ('nomi_claim_scan_jobs', 'nomi_apply_scan_verdict',
                                    'nomi_fail_scan_dispatch')
@@ -3896,6 +4348,62 @@ BEGIN
        OR has_any_column_privilege('nomi_maintenance', 'file_asset_version_scan_state', 'UPDATE')
     THEN
         RAISE EXCEPTION 'F.5: maintenance regained direct repair DML';
+    END IF;
+    -- F.5b enterprise membership (OWN-024). Once the controlled writers E.11
+    -- exist, runtime must not hold INSERT/UPDATE/DELETE/TRUNCATE or any column
+    -- INSERT/UPDATE on the membership tables; every write must pass the actor,
+    -- tenant and last-owner checks in those SECURITY DEFINER functions, in the
+    -- same transaction as the audit event. A legacy grant script that keeps
+    -- enterprise_membership in its business-DML loop re-opens the table and
+    -- this gate fails. Maintenance keeps its explicit DELETE repair privilege;
+    -- scanner/operator/PUBLIC hold nothing (F.4b checks the full matrix).
+    IF to_regprocedure(
+           'public.nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)'
+       ) IS NOT NULL
+       AND to_regclass('public.enterprise_membership') IS NOT NULL
+    THEN
+        IF NOT has_table_privilege('nomi_runtime', 'enterprise_membership', 'SELECT')
+        THEN
+            RAISE EXCEPTION 'F.5: runtime lost enterprise_membership SELECT';
+        END IF;
+        IF has_table_privilege('nomi_runtime', 'enterprise_membership', 'INSERT')
+           OR has_table_privilege('nomi_runtime', 'enterprise_membership', 'UPDATE')
+           OR has_table_privilege('nomi_runtime', 'enterprise_membership', 'DELETE')
+           OR has_table_privilege('nomi_runtime', 'enterprise_membership', 'TRUNCATE')
+           OR has_any_column_privilege('nomi_runtime', 'enterprise_membership', 'INSERT')
+           OR has_any_column_privilege('nomi_runtime', 'enterprise_membership', 'UPDATE')
+        THEN
+            RAISE EXCEPTION 'F.5: runtime regained direct enterprise_membership DML';
+        END IF;
+        IF has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'INSERT')
+           OR has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'UPDATE')
+           OR has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'DELETE')
+           OR has_table_privilege('nomi_runtime', 'enterprise_membership_event', 'TRUNCATE')
+           OR has_any_column_privilege('nomi_runtime', 'enterprise_membership_event', 'INSERT')
+           OR has_any_column_privilege('nomi_runtime', 'enterprise_membership_event', 'UPDATE')
+        THEN
+            RAISE EXCEPTION 'F.5: runtime can forge enterprise_membership_event rows';
+        END IF;
+        IF EXISTS (
+            SELECT 1
+            FROM pg_class t
+            CROSS JOIN LATERAL aclexplode(t.relacl) a
+            WHERE t.oid = 'public.enterprise_membership'::regclass
+              AND a.grantee = 0
+              AND a.privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE')
+        ) OR EXISTS (
+            SELECT 1
+            FROM pg_attribute c
+            CROSS JOIN LATERAL aclexplode(c.attacl) a
+            WHERE c.attrelid = 'public.enterprise_membership'::regclass
+              AND c.attnum > 0
+              AND NOT c.attisdropped
+              AND a.grantee = 0
+              AND a.privilege_type IN ('INSERT', 'UPDATE')
+        )
+        THEN
+            RAISE EXCEPTION 'F.5: PUBLIC can write enterprise_membership';
+        END IF;
     END IF;
     IF EXISTS (
         SELECT 1
@@ -4168,4 +4676,16 @@ ORDER BY r.file_asset_id, r.relation_type;
 --     expiry is rejected (#67);
 --   * two concurrent completions of the same session produce at most one row
 --     set and both callers observe the same ids (second waits on FOR UPDATE and
---     then replays) (#68).
+--     then replays) (#68);
+--   * application-bound sessions, applicant- and enterprise-owned, re-run the
+--     application gate (FOR SHARE, editable status, applicant/enterprise
+--     binding) before replay; submitting the application ends the replay window
+--     (#81-#83); product-image replay is unchanged (#84);
+--   * runtime has no direct INSERT/UPDATE/DELETE or column write on
+--     enterprise_membership / enterprise_membership_event after F.1b, and the
+--     controlled E.11 functions still perform invite/accept/decline/revoke/
+--     update with tenant, actor, self-change and last-owner checks (#71-#78);
+--   * completion/creation share locks and a controlled membership writer
+--     serialize in the canonical order without deadlock (#79);
+--   * re-running the old PR #6 grant script re-opens runtime DML and F.5b
+--     fails closed; the updated script passes and does not flow back (#80).
