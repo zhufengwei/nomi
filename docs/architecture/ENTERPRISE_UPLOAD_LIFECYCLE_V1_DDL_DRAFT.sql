@@ -669,6 +669,14 @@ $$;
 -- that presents the token at completion. The composite product FK proves
 -- product ownership; model/variant FKs prove the hierarchy. For application
 -- attachments the target is the application + step, validated by E.3a.
+--
+-- token_hash is a digest, NOT a bearer capability. nomi_complete_upload_session
+-- receives the raw high-entropy token from the client, computes SHA-256 inside
+-- the function and compares it with this column. Reading upload_session.token_hash
+-- (runtime has SELECT) therefore does not let the reader consume the session:
+-- passing the hash as the token hashes it a second time and matches nothing.
+-- The raw token is never stored, never returned by any function and must never
+-- be logged.
 CREATE TABLE upload_session (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     owner_kind VARCHAR(16) NOT NULL,
@@ -696,6 +704,7 @@ CREATE TABLE upload_session (
     consumed_asset_id UUID REFERENCES file_asset(id) ON DELETE RESTRICT,
     consumed_version_id UUID REFERENCES file_asset_version(id) ON DELETE RESTRICT,
     consumed_attachment_id UUID REFERENCES supplier_application_attachment(id) ON DELETE RESTRICT,
+    consumed_scan_job_id UUID REFERENCES supplier_attachment_scan_job(id) ON DELETE RESTRICT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT ck_upload_session_token_hash CHECK (token_hash ~ '^[0-9a-f]{64}$'),
     CONSTRAINT ck_upload_session_digest CHECK (object_sha256 ~ '^[0-9a-f]{64}$'),
@@ -749,9 +758,10 @@ CREATE TABLE upload_session (
     CONSTRAINT ck_upload_session_expiry CHECK (expires_at > created_at),
     CONSTRAINT ck_upload_session_consumed CHECK (
         (consumed_at IS NULL AND consumed_asset_id IS NULL
-         AND consumed_version_id IS NULL AND consumed_attachment_id IS NULL)
+         AND consumed_version_id IS NULL AND consumed_attachment_id IS NULL
+         AND consumed_scan_job_id IS NULL)
         OR (consumed_at IS NOT NULL AND consumed_asset_id IS NOT NULL
-            AND consumed_version_id IS NOT NULL
+            AND consumed_version_id IS NOT NULL AND consumed_scan_job_id IS NOT NULL
             AND ((purpose = 'product_image' AND consumed_attachment_id IS NULL)
                  OR (purpose = 'supplier_application_attachment'
                      AND consumed_attachment_id IS NOT NULL)))
@@ -1318,6 +1328,7 @@ BEGIN
                OR NEW.consumed_asset_id IS DISTINCT FROM OLD.consumed_asset_id
                OR NEW.consumed_version_id IS DISTINCT FROM OLD.consumed_version_id
                OR NEW.consumed_attachment_id IS DISTINCT FROM OLD.consumed_attachment_id
+               OR NEW.consumed_scan_job_id IS DISTINCT FROM OLD.consumed_scan_job_id
             THEN
                 RAISE EXCEPTION 'upload session intent is immutable after creation';
             END IF;
@@ -1511,10 +1522,19 @@ CREATE TRIGGER trg_scan_job_version_digest
 --     (attachment_status pending_validation, scan_status pending) + scan job
 --     bound to the attachment and version.
 -- Replay: a consumed session returns the same ids when the caller presents the
--- exact same account and content fingerprint (matching the legacy intent
--- replay contract); any other post-consumption call is rejected.
+-- exact same account, content fingerprint and raw token (matching the legacy
+-- intent replay contract); any other post-consumption call is rejected.
+--
+-- Token capability: the client passes the raw high-entropy token; the function
+-- computes SHA-256 with the core `sha256`/`convert_to` functions and compares
+-- the digest with token_hash. The stored hash is never accepted as the token,
+-- so a runtime that SELECTs it cannot consume the session. The raw token is
+-- not persisted, not returned and must never be logged. `p_account_id` is an
+-- assertion about the application-layer principal, not proof of identity: the
+-- shared nomi_runtime login cannot authenticate an end user at the database
+-- layer (§11.18, §11.25).
 CREATE OR REPLACE FUNCTION nomi_complete_upload_session(
-    p_token_hash text,
+    p_raw_token text,
     p_account_id uuid,
     p_object_sha256 text,
     p_storage_key text,
@@ -1543,16 +1563,21 @@ DECLARE
     v_version_id uuid;
     v_job_id uuid;
     v_attachment_id uuid;
+    v_token_hash char(64);
     v_attempt integer := 1;
     v_idempotency_key char(64);
 BEGIN
-    IF p_token_hash !~ '^[0-9a-f]{64}$' OR p_object_sha256 !~ '^[0-9a-f]{64}$' THEN
-        RAISE EXCEPTION 'invalid session token hash or object digest';
+    IF p_raw_token IS NULL
+       OR p_raw_token !~ '^[A-Za-z0-9_-]{20,200}$'
+       OR p_object_sha256 !~ '^[0-9a-f]{64}$'
+    THEN
+        RAISE EXCEPTION 'invalid upload token or object digest';
     END IF;
+    v_token_hash := encode(sha256(convert_to(p_raw_token, 'UTF8')), 'hex');
 
     SELECT * INTO v_session
     FROM upload_session s
-    WHERE s.token_hash = p_token_hash
+    WHERE s.token_hash = v_token_hash
     FOR UPDATE;
 
     IF NOT FOUND THEN
@@ -1569,7 +1594,7 @@ BEGIN
         THEN
             RETURN QUERY SELECT
                 v_session.consumed_asset_id, v_session.consumed_version_id,
-                NULL::uuid, v_session.consumed_attachment_id,
+                v_session.consumed_scan_job_id, v_session.consumed_attachment_id,
                 v_session.purpose::text, v_session.product_id,
                 v_session.model_id, v_session.variant_id, v_session.application_id;
             RETURN;
@@ -1766,7 +1791,8 @@ BEGIN
     SET consumed_at = now(),
         consumed_asset_id = v_asset_id,
         consumed_version_id = v_version_id,
-        consumed_attachment_id = v_attachment_id
+        consumed_attachment_id = v_attachment_id,
+        consumed_scan_job_id = v_job_id
     WHERE id = v_session.id;
 
     RETURN QUERY SELECT
@@ -1778,10 +1804,12 @@ $$;
 
 ALTER FUNCTION nomi_complete_upload_session(text, uuid, text, text, bigint, text, text)
     OWNER TO nomi_migration;
--- The revision-4 draft returned seven columns; revision 5 adds attachment_id
--- and application_id. No draft has been executed. If a disposable dev database
--- ever applied the earlier shape, DROP the function before applying this one,
--- because CREATE OR REPLACE cannot change the OUT column list.
+-- The revision-4 draft returned seven columns and took the token hash; revision
+-- 5 adds attachment_id, application_id, the raw-token parameter (hashed inside
+-- the function) and consumed_scan_job_id. No draft has been executed. If a
+-- disposable dev database ever applied the earlier shape, DROP the function
+-- before applying this one, because CREATE OR REPLACE cannot change the OUT
+-- column list (and the argument name change is cosmetic for the signature).
 REVOKE ALL ON FUNCTION nomi_complete_upload_session(text, uuid, text, text, bigint, text, text)
     FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION nomi_complete_upload_session(text, uuid, text, text, bigint, text, text)
@@ -3532,19 +3560,30 @@ BEGIN
 END;
 $$;
 
--- F.4b exhaustive protected-object matrix. Every protected table is checked
--- for every role against SELECT/INSERT/UPDATE/DELETE/TRUNCATE/REFERENCES/
--- TRIGGER, plus every column UPDATE grant; every nomi_* function is checked for
--- EXECUTE per role, and PUBLIC EXECUTE is checked directly. This is the machine
--- form of §11.17, so a future grant cannot pass on a partial spot-check.
+-- F.4b protected-object matrix. Coverage is explicit so a future revision can
+-- extend it rather than claim a broader guarantee:
+--   * every protected table × every application role ×
+--     {SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER};
+--   * every table column × every application role ×
+--     {SELECT, INSERT, UPDATE, REFERENCES} (the column-level privilege set);
+--   * every nomi_* function × every application role EXECUTE;
+--   * PUBLIC table ACLs and PUBLIC column ACLs on every protected table
+--     (grantee 0 in relacl/attacl), plus PUBLIC EXECUTE on every nomi_* function.
+-- has_*_privilege reports effective privileges, including inheritance and
+-- default-ACL flow-back. This is the machine form of §11.17. It does not
+-- enumerate owner-implicit rights (the owner is not an application role), and
+-- it cannot detect a grant held through a role that is not in `roles`; adding
+-- an application role requires adding it here.
 DO $$
 DECLARE
     protected_table text;
     role_name text;
     privilege_name text;
     column_name text;
+    privilege_index integer;
     fn record;
     expected boolean;
+    table_expected boolean[] := ARRAY[]::boolean[];
     roles text[] := ARRAY['nomi_runtime', 'nomi_scanner', 'nomi_maintenance', 'nomi_operator'];
     tables text[] := ARRAY[
         'file_asset',
@@ -3559,10 +3598,12 @@ DECLARE
         'maintenance_exception_approval'
     ];
     privileges text[] := ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'];
+    column_privileges text[] := ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES'];
 BEGIN
     FOREACH protected_table IN ARRAY tables LOOP
         CONTINUE WHEN to_regclass('public.' || protected_table) IS NULL;
         FOREACH role_name IN ARRAY roles LOOP
+            table_expected := ARRAY[]::boolean[];
             FOREACH privilege_name IN ARRAY privileges LOOP
                 expected :=
                     (role_name = 'nomi_runtime'
@@ -3584,6 +3625,7 @@ BEGIN
                             'file_asset', 'file_asset_version',
                             'file_asset_version_scan_state',
                             'supplier_application_attachment'));
+                table_expected := table_expected || expected;
 
                 IF has_table_privilege(
                        role_name, 'public.' || protected_table, privilege_name
@@ -3601,25 +3643,28 @@ BEGIN
                 WHERE c.table_schema = 'public'
                   AND c.table_name = protected_table
             LOOP
-                expected :=
-                    (role_name = 'nomi_runtime'
-                     AND protected_table = 'file_asset'
-                     AND column_name = 'visibility')
-                    OR (role_name = 'nomi_runtime'
-                        AND protected_table = 'upload_session'
-                        AND column_name = 'revoked_at')
-                    OR (role_name = 'nomi_runtime'
-                        AND protected_table = 'supplier_application_attachment'
-                        AND column_name = 'revision_id');
-                IF has_column_privilege(
-                       role_name, 'public.' || protected_table,
-                       column_name, 'UPDATE'
-                   ) <> expected
-                THEN
-                    RAISE EXCEPTION
-                        'ACL column mismatch: role=% table=%.% expected=%',
-                        role_name, protected_table, column_name, expected;
-                END IF;
+                FOR privilege_index IN 1..array_length(column_privileges, 1) LOOP
+                    privilege_name := column_privileges[privilege_index];
+                    expected := table_expected[array_position(privileges, privilege_name)]
+                        OR (role_name = 'nomi_runtime'
+                            AND privilege_name = 'UPDATE'
+                            AND ((protected_table = 'file_asset'
+                                  AND column_name = 'visibility')
+                                 OR (protected_table = 'upload_session'
+                                     AND column_name = 'revoked_at')
+                                 OR (protected_table = 'supplier_application_attachment'
+                                     AND column_name = 'revision_id')));
+                    IF has_column_privilege(
+                           role_name, 'public.' || protected_table,
+                           column_name, privilege_name
+                       ) <> expected
+                    THEN
+                        RAISE EXCEPTION
+                            'ACL column mismatch: role=% table=%.% privilege=% expected=%',
+                            role_name, protected_table, column_name,
+                            privilege_name, expected;
+                    END IF;
+                END LOOP;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -3665,14 +3710,51 @@ BEGIN
     ) THEN
         RAISE EXCEPTION 'PUBLIC can execute a nomi_* function';
     END IF;
+
+    -- PUBLIC must hold no table or column privilege on a protected object.
+    -- Table ACLs live in pg_class.relacl; column ACLs live in
+    -- pg_attribute.attacl and are not visible through relacl. Checking both
+    -- prevents a legacy `GRANT ... TO PUBLIC` from surviving a table-level
+    -- REVOKE that never touched the column ACL.
+    IF EXISTS (
+        SELECT 1
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        CROSS JOIN LATERAL aclexplode(
+            COALESCE(c.relacl, acldefault('r', c.relowner))) a
+        WHERE n.nspname = 'public'
+          AND c.relname = ANY (tables)
+          AND a.grantee = 0
+          AND a.privilege_type IN (
+              'SELECT', 'INSERT', 'UPDATE', 'DELETE',
+              'TRUNCATE', 'REFERENCES', 'TRIGGER')
+    ) THEN
+        RAISE EXCEPTION 'PUBLIC holds a protected table privilege';
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM pg_attribute att
+        JOIN pg_class c ON c.oid = att.attrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        CROSS JOIN LATERAL aclexplode(att.attacl) a
+        WHERE n.nspname = 'public'
+          AND c.relname = ANY (tables)
+          AND att.attnum > 0
+          AND NOT att.attisdropped
+          AND a.grantee = 0
+    ) THEN
+        RAISE EXCEPTION 'PUBLIC holds a protected column privilege';
+    END IF;
 END;
 $$;
 
--- F.5 deployment re-check (REV6 P2-1). Run this block as a deployment gate
--- after the migration AND after any execution of a role/grant script
--- (including the legacy grant_runtime_role.sql, which must be replaced with an
--- object allowlist in the implementation). A failure blocks deployment and
--- means least privilege has been silently reverted.
+-- F.5 deployment re-check (REV6 P2-1, extended by REV7 OWN-017). Run this block
+-- as a deployment gate after the migration AND after every execution of a
+-- role/grant script (including grant_runtime_role.sql, which PR #6 67a7c51
+-- hardened to an object allowlist). The compose order is migrate -> db-grants
+-- (this script and F.5) -> api; a failure here aborts db-grants, so the API
+-- never starts with re-opened privileges. Re-run after any grant/role change.
 DO $$
 BEGIN
     IF has_table_privilege('nomi_runtime', 'supplier_attachment_scan_job', 'INSERT')
@@ -3712,6 +3794,37 @@ BEGIN
                   c.column_name, 'UPDATE')
     ) THEN
         RAISE EXCEPTION 'F.5: runtime regained an attachment UPDATE column beyond revision_id';
+    END IF;
+    -- F.5a shared upload session. The runtime contract is SELECT + INSERT and
+    -- the one-way revocation column only. A legacy grant script or a manual
+    -- GRANT can restore table UPDATE/DELETE or an arbitrary column UPDATE;
+    -- this block is the post-script gate that must fail closed. It runs as the
+    -- db-grants step, and compose makes api depend on db-grants, so a failure
+    -- blocks API startup. Run it again after every role/grant script change.
+    IF to_regclass('public.upload_session') IS NOT NULL THEN
+        IF NOT has_table_privilege('nomi_runtime', 'upload_session', 'SELECT')
+           OR NOT has_table_privilege('nomi_runtime', 'upload_session', 'INSERT')
+           OR NOT has_column_privilege('nomi_runtime', 'upload_session', 'revoked_at', 'UPDATE')
+        THEN
+            RAISE EXCEPTION 'F.5: runtime lost the upload_session minimum grants';
+        END IF;
+        IF has_table_privilege('nomi_runtime', 'upload_session', 'UPDATE')
+           OR has_table_privilege('nomi_runtime', 'upload_session', 'DELETE')
+           OR has_table_privilege('nomi_runtime', 'upload_session', 'TRUNCATE')
+        THEN
+            RAISE EXCEPTION 'F.5: runtime has a forbidden upload_session table privilege';
+        END IF;
+        IF EXISTS (
+            SELECT 1
+            FROM information_schema.columns c
+            WHERE c.table_schema = 'public'
+              AND c.table_name = 'upload_session'
+              AND c.column_name <> 'revoked_at'
+              AND has_column_privilege(
+                      'nomi_runtime', 'upload_session', c.column_name, 'UPDATE')
+        ) THEN
+            RAISE EXCEPTION 'F.5: runtime regained an upload_session UPDATE column';
+        END IF;
     END IF;
     IF has_table_privilege('nomi_maintenance', 'file_asset', 'UPDATE')
        OR has_any_column_privilege('nomi_maintenance', 'file_asset', 'UPDATE')
@@ -3964,4 +4077,17 @@ ORDER BY r.file_asset_id, r.relation_type;
 --     attachment INSERT/DELETE and every UPDATE column except revision_id
 --     (#48);
 --   * after cutover the product detail image exists without any attachment row
---     (#51).
+--     (#51);
+--   * the completion function accepts only the raw client token: presenting the
+--     stored token_hash (which runtime can SELECT) does not match, so reading
+--     the table cannot consume another account's session (#53-#55);
+--   * exact replay after success returns the same asset/version/job/attachment
+--     ids, including a non-NULL scan_job_id from consumed_scan_job_id (#56),
+--     and concurrent completions create at most one row set (#58);
+--   * the raw token does not appear in database logs under the deployment's
+--     log configuration (#59);
+--   * F.5a fails closed when runtime is granted upload_session DELETE,
+--     TRUNCATE, table UPDATE or a non-revoked_at column UPDATE, and passes
+--     again after the grant script restores the allowlist (#60);
+--   * F.4b covers column SELECT/INSERT/UPDATE/REFERENCES, PUBLIC table ACLs
+--     and PUBLIC column ACLs, not only table-level grants (#36 extended).
