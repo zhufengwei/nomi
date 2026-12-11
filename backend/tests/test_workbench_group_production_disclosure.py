@@ -64,18 +64,13 @@ DISPOSABLE_OPT_IN_ENV = "NOMI_TEST_DATABASE_DISPOSABLE"
 def _require_disposable_opt_in(environ: Mapping[str, str], database: str) -> None:
     """Require an explicit assertion that the target database is disposable.
 
-    GitHub Actions provisions the PostgreSQL service per run, so the composite
-    CI/GITHUB_ACTIONS/GITHUB_RUN_ID signals are accepted. Everywhere else the
-    operator must set NOMI_TEST_DATABASE_DISPOSABLE to the exact test database
-    name; a bare flag value is rejected so the destination has to be named
-    deliberately. This is an explicit assertion, not proof of ephemerality.
+    The operator must set NOMI_TEST_DATABASE_DISPOSABLE to the exact test
+    database name; a bare flag value is rejected so the destination has to be
+    named deliberately. CI sets the same variable to the same name in the job
+    environment, so the rule is identical everywhere and cannot be satisfied by
+    forgeable CI markers alone. This is an explicit assertion, not proof of
+    ephemerality.
     """
-    if (
-        environ.get("CI") == "true"
-        and environ.get("GITHUB_ACTIONS") == "true"
-        and environ.get("GITHUB_RUN_ID", "").strip()
-    ):
-        return
     value = environ.get(DISPOSABLE_OPT_IN_ENV, "").strip()
     if value != database:
         raise RuntimeError(
@@ -195,11 +190,12 @@ def test_test_database_guard_fails_closed() -> None:
     assert accepted == test_url
 
 
-def test_github_actions_service_is_an_implicit_disposable_signal() -> None:
+def test_disposable_opt_in_is_required_even_in_ci() -> None:
     test_url = "postgresql+psycopg://u:p@localhost/nomi_backend_test"
     accepted = _require_test_database_url(
         {
             "NOMI_TEST_DATABASE_URL": test_url,
+            DISPOSABLE_OPT_IN_ENV: "nomi_backend_test",
             "CI": "true",
             "GITHUB_ACTIONS": "true",
             "GITHUB_RUN_ID": "1234567890",
@@ -207,14 +203,17 @@ def test_github_actions_service_is_an_implicit_disposable_signal() -> None:
     )
     assert accepted == test_url
 
-    for partial in (
+    # Forgeable CI markers alone never satisfy the opt-in: the exact database
+    # name must still be asserted explicitly.
+    for ci_markers in (
+        {"CI": "true", "GITHUB_ACTIONS": "true", "GITHUB_RUN_ID": "1234567890"},
         {"CI": "true"},
         {"GITHUB_ACTIONS": "true"},
-        {"CI": "true", "GITHUB_ACTIONS": "true"},
+        {"GITHUB_RUN_ID": "1234567890"},
     ):
         with pytest.raises(RuntimeError, match="NOMI_TEST_DATABASE_DISPOSABLE"):
             _require_test_database_url(
-                {"NOMI_TEST_DATABASE_URL": test_url, **partial}
+                {"NOMI_TEST_DATABASE_URL": test_url, **ci_markers}
             )
 
 
