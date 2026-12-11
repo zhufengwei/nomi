@@ -3836,7 +3836,29 @@ ALTER DEFAULT PRIVILEGES FOR ROLE nomi_migration IN SCHEMA public
 -- include privileges inherited through role membership and applied default
 -- ACLs, so they prove the explicit revokes above did not "flow back".
 DO $$
+DECLARE
+    v_schema record;
 BEGIN
+    -- OWN-045: schema CREATE is a separate privilege boundary from table ACLs.
+    -- Runtime must not be able to create objects in any non-system schema,
+    -- including through a historical CREATE on public granted to PUBLIC. The
+    -- deploy step (latest PR #6 OWN-044 bootstrap) converges public; a CREATE
+    -- on any other business schema fails closed until an operator removes it.
+    FOR v_schema IN
+        SELECT n.oid, n.nspname FROM pg_namespace n
+        WHERE n.nspname <> 'information_schema'
+          AND n.nspname NOT LIKE 'pg\_%'
+    LOOP
+        IF has_schema_privilege('nomi_runtime', v_schema.oid, 'CREATE') THEN
+            RAISE EXCEPTION
+                'runtime has CREATE on schema % (direct or PUBLIC); converge before migration',
+                v_schema.nspname;
+        END IF;
+    END LOOP;
+    IF NOT has_schema_privilege('nomi_migration', 'public', 'CREATE') THEN
+        RAISE EXCEPTION 'migration lost CREATE on schema public';
+    END IF;
+
     -- Runtime: read jobs, never write them.
     IF NOT has_table_privilege('nomi_runtime', 'supplier_attachment_scan_job', 'SELECT') THEN
         RAISE EXCEPTION 'runtime lost the job SELECT it needs';
@@ -4354,7 +4376,23 @@ DO $$
 DECLARE
     e11_signature text;
     e11_oid oid;
+    v_schema record;
 BEGIN
+    -- OWN-045: re-check the schema CREATE boundary after the grant/role script.
+    FOR v_schema IN
+        SELECT n.oid, n.nspname FROM pg_namespace n
+        WHERE n.nspname <> 'information_schema'
+          AND n.nspname NOT LIKE 'pg\_%'
+    LOOP
+        IF has_schema_privilege('nomi_runtime', v_schema.oid, 'CREATE') THEN
+            RAISE EXCEPTION
+                'F.5: runtime has CREATE on schema % (direct or PUBLIC)',
+                v_schema.nspname;
+        END IF;
+    END LOOP;
+    IF NOT has_schema_privilege('nomi_migration', 'public', 'CREATE') THEN
+        RAISE EXCEPTION 'F.5: migration lost CREATE on schema public';
+    END IF;
     IF has_table_privilege('nomi_runtime', 'supplier_attachment_scan_job', 'INSERT')
        OR has_table_privilege('nomi_runtime', 'supplier_attachment_scan_job', 'UPDATE')
        OR has_table_privilege('nomi_runtime', 'supplier_attachment_scan_job', 'DELETE')
@@ -4747,6 +4785,19 @@ ORDER BY r.file_asset_id, r.relation_type;
 -- Every migration produced from this draft is forward-only. Downgrades raise
 -- and instruct a reviewed forward repair; no destructive rollback deletes rows.
 --
+-- OWN-045 schema CREATE matrix (DESIGN ONLY, NOT RUN). F.4 and F.5 check the
+-- effective CREATE privilege for nomi_runtime on every non-system schema, so
+-- both direct and PUBLIC-derived grants are covered:
+--   * GRANT CREATE ON SCHEMA public TO nomi_runtime      -> F.4 and F.5 raise;
+--   * GRANT CREATE ON SCHEMA public TO PUBLIC            -> F.4 and F.5 raise;
+--   * GRANT CREATE ON SCHEMA <business> TO nomi_runtime  -> F.4 and F.5 raise;
+--   * latest PR #6 OWN-044 bootstrap converges public    -> F.4 and F.5 pass;
+--   * REVOKE the injected grant                         -> F.4 and F.5 pass.
+-- Record the PG16 version, exact commands and exit codes in the submitter
+-- report. The deploy order must run the latest PR #6 role/grant gate before
+-- this migration; PR #6 fresh-stack CI alone does not prove a historical
+-- PUBLIC CREATE was converged (OWN-044 adds the hostile ACL case there).
+--
 -- The required PG16 tests are listed in the design document §11.10, §11.19
 -- and §11.21. Except for the submitter-reported checks noted at the end of this
 -- section, they are NOT RUN. In particular:
@@ -4771,6 +4822,9 @@ ORDER BY r.file_asset_id, r.relation_type;
 --     denied by privilege, by E.5b for INSERT/DELETE and by E.5a for terminal
 --     UPDATE; F.4 aborts if any grant, column grant or inherited/default-ACL
 --     path restores it; F.5 catches a later grant-script replay;
+--   * schema CREATE: a direct runtime grant, PUBLIC on public, or an extra
+--     business schema makes F.4/F.5 raise; convergence plus revoke passes and
+--     migration keeps CREATE (OWN-045);
 --   * only nomi_scanner can claim; a verdict without the current nonce, with a
 --     stale/consumed/invalidated proof or after the proof window fails 42501;
 --     a runtime credential cannot execute claim/verdict or read the proof table;
@@ -4848,3 +4902,8 @@ ORDER BY r.file_asset_id, r.relation_type;
 -- gates; this design DDL itself has no execution or CI evidence. After the
 -- rebase push those workflows also ran on this branch and passed, but they
 -- still do not execute the design DDL.
+--
+-- OWN-045 adds the schema CREATE gate to F.4/F.5; it is DESIGN ONLY and NOT
+-- RUN. The paired PR #6 OWN-044 fix converges public and fails closed on
+-- effective runtime CREATE for non-system schemas. Until that fix is reviewed,
+-- the schema matrix above is unverified and must not be reported as passed.
