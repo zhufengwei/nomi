@@ -58,6 +58,32 @@ def _assert_no_creator(payload: dict) -> None:
     assert "created_by_account_id" not in payload
 
 
+DISPOSABLE_OPT_IN_ENV = "NOMI_TEST_DATABASE_DISPOSABLE"
+
+
+def _require_disposable_opt_in(environ: Mapping[str, str], database: str) -> None:
+    """Require an explicit assertion that the target database is disposable.
+
+    GitHub Actions provisions the PostgreSQL service per run, so the composite
+    CI/GITHUB_ACTIONS/GITHUB_RUN_ID signals are accepted. Everywhere else the
+    operator must set NOMI_TEST_DATABASE_DISPOSABLE to the exact test database
+    name; a bare flag value is rejected so the destination has to be named
+    deliberately. This is an explicit assertion, not proof of ephemerality.
+    """
+    if (
+        environ.get("CI") == "true"
+        and environ.get("GITHUB_ACTIONS") == "true"
+        and environ.get("GITHUB_RUN_ID", "").strip()
+    ):
+        return
+    value = environ.get(DISPOSABLE_OPT_IN_ENV, "").strip()
+    if value != database:
+        raise RuntimeError(
+            f"{DISPOSABLE_OPT_IN_ENV} must equal the test database name "
+            f"({database}); set it explicitly for a disposable database"
+        )
+
+
 def _require_test_database_url(environ: Mapping[str, str]) -> str:
     raw = environ.get("NOMI_TEST_DATABASE_URL", "").strip()
     if not raw:
@@ -71,6 +97,7 @@ def _require_test_database_url(environ: Mapping[str, str]) -> str:
         raise RuntimeError(
             "NOMI_TEST_DATABASE_URL must name a database ending in _test"
         )
+    _require_disposable_opt_in(environ, parsed.database)
     return raw
 
 
@@ -118,10 +145,53 @@ def test_test_database_guard_fails_closed() -> None:
         _require_test_database_url(
             {"NOMI_TEST_DATABASE_URL": "sqlite:///nomi_backend_test"}
         )
+    test_url = "postgresql+psycopg://u:p@localhost/nomi_backend_test"
+    with pytest.raises(RuntimeError, match="NOMI_TEST_DATABASE_DISPOSABLE"):
+        _require_test_database_url({"NOMI_TEST_DATABASE_URL": test_url})
+    with pytest.raises(RuntimeError, match="NOMI_TEST_DATABASE_DISPOSABLE"):
+        _require_test_database_url(
+            {
+                "NOMI_TEST_DATABASE_URL": test_url,
+                DISPOSABLE_OPT_IN_ENV: "1",
+            }
+        )
+    with pytest.raises(RuntimeError, match="NOMI_TEST_DATABASE_DISPOSABLE"):
+        _require_test_database_url(
+            {
+                "NOMI_TEST_DATABASE_URL": test_url,
+                DISPOSABLE_OPT_IN_ENV: "some_other_test",
+            }
+        )
     accepted = _require_test_database_url(
-        {"NOMI_TEST_DATABASE_URL": "postgresql+psycopg://u:p@localhost/nomi_backend_test"}
+        {
+            "NOMI_TEST_DATABASE_URL": test_url,
+            DISPOSABLE_OPT_IN_ENV: "nomi_backend_test",
+        }
     )
-    assert accepted.endswith("/nomi_backend_test")
+    assert accepted == test_url
+
+
+def test_github_actions_service_is_an_implicit_disposable_signal() -> None:
+    test_url = "postgresql+psycopg://u:p@localhost/nomi_backend_test"
+    accepted = _require_test_database_url(
+        {
+            "NOMI_TEST_DATABASE_URL": test_url,
+            "CI": "true",
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_RUN_ID": "1234567890",
+        }
+    )
+    assert accepted == test_url
+
+    for partial in (
+        {"CI": "true"},
+        {"GITHUB_ACTIONS": "true"},
+        {"CI": "true", "GITHUB_ACTIONS": "true"},
+    ):
+        with pytest.raises(RuntimeError, match="NOMI_TEST_DATABASE_DISPOSABLE"):
+            _require_test_database_url(
+                {"NOMI_TEST_DATABASE_URL": test_url, **partial}
+            )
 
 
 def test_app_and_test_database_mismatch_fails_closed(monkeypatch) -> None:
@@ -139,7 +209,13 @@ def test_app_and_test_database_mismatch_fails_closed(monkeypatch) -> None:
             _assert_app_and_test_database_match(test_url)
 
 
-def test_cleanup_deletes_server_created_account_without_recorded_id() -> None:
+def test_cleanup_removes_account_by_subject_and_provider_without_recorded_id() -> None:
+    """Cleanup-key regression: the inserted row's id is never carried into DELETE.
+
+    This proves the subject/provider predicate used by the shared cleanup helper.
+    It does not inject an API-level dropped-response window; the main disclosure
+    test's finally path is what covers accounts created through /auth/me.
+    """
     test_url = _require_test_database_url(os.environ)
     _assert_app_and_test_database_match(test_url)
     provider = get_settings().oidc_provider_id
