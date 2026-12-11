@@ -6,6 +6,9 @@ on:
     paths:
       - "backend/alembic/versions/**"
       - "backend/alembic/sql/**"
+      - "backend/scripts/grant_runtime_role.sql"
+      - "backend/scripts/upload_session_acl_fixture.sql"
+      - "backend/scripts/check_upload_session_fixture.py"
       - "docker-compose.yml"
       - "docker-compose.schema-test.yml"
       - ".github/workflows/database-schema.yml"
@@ -14,6 +17,9 @@ on:
     paths:
       - "backend/alembic/versions/**"
       - "backend/alembic/sql/**"
+      - "backend/scripts/grant_runtime_role.sql"
+      - "backend/scripts/upload_session_acl_fixture.sql"
+      - "backend/scripts/check_upload_session_fixture.py"
       - "docker-compose.yml"
       - "docker-compose.schema-test.yml"
       - ".github/workflows/database-schema.yml"
@@ -38,6 +44,38 @@ jobs:
           --health-retries 20
     steps:
       - uses: actions/checkout@v4
+      - name: Verify upload_session fixture matches PR #8 C.1 (drift gate)
+        env:
+          PR8_BRANCH: design/enterprise-upload-lifecycle-v1
+          PR8_DDL_PATH: docs/architecture/ENTERPRISE_UPLOAD_LIFECYCLE_V1_DDL_DRAFT.sql
+        run: |
+          set -euo pipefail
+          source_sha="$(python3 - <<'PY'
+          import pathlib
+          import re
+
+          text = pathlib.Path("backend/scripts/upload_session_acl_fixture.sql").read_text(
+              encoding="utf-8"
+          )
+          match = re.search(r"^--\s*SOURCE_SHA:\s*([0-9a-f]{40})\s*$", text, re.MULTILINE)
+          print(match.group(1) if match else "")
+          PY
+          )"
+          if [ -z "$source_sha" ]; then
+            echo 'upload_session fixture is missing its SOURCE_SHA header' >&2
+            exit 2
+          fi
+          # The fixture claims to be PR #8 C.1 at $source_sha. Fetch that exact
+          # commit and the PR #8 branch tip, then let the checker prove the
+          # fixture matches both. Fail closed if the branch or commit is gone.
+          git fetch --no-tags --depth=1 origin "$PR8_BRANCH"
+          git show FETCH_HEAD:"$PR8_DDL_PATH" > "$RUNNER_TEMP/pr8-c1-tip.sql"
+          git fetch --no-tags --depth=1 origin "$source_sha"
+          git show "$source_sha":"$PR8_DDL_PATH" > "$RUNNER_TEMP/pr8-c1-source.sql"
+          python3 backend/scripts/check_upload_session_fixture.py \
+            --fixture backend/scripts/upload_session_acl_fixture.sql \
+            --ddl-at-source "$RUNNER_TEMP/pr8-c1-source.sql" \
+            --ddl-at-tip "$RUNNER_TEMP/pr8-c1-tip.sql"
       - name: Install PostgreSQL client
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
       - name: Apply schema in dependency order
@@ -225,11 +263,11 @@ jobs:
           PGPASSWORD: nomi_schema_test_only
         run: |
           set -euo pipefail
-          psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 \
-            -f backend/scripts/upload_session_acl_fixture.sql
-          psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 \
-            -f backend/scripts/grant_runtime_role.sql
-          psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 <<'SQL'
+          psql_cli() {
+            psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 "$@"
+          }
+          assert_upload_session_acl() {
+            psql_cli <<'SQL'
           DO $$
           DECLARE
             bad_column text;
@@ -280,24 +318,28 @@ jobs:
             END IF;
           END $$;
           SQL
-          # Negative proof: an over-grant applied after the script must be seen
-          # by the same effective-privilege check the script and F.5 use.
-          psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 \
-            -c 'GRANT DELETE ON upload_session TO nomi_runtime'
-          if psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 <<'SQL'
-          DO $$
-          BEGIN
-            IF has_table_privilege('nomi_runtime', 'upload_session', 'DELETE') THEN
-              RAISE EXCEPTION 'over-grant detected';
-            END IF;
-          END $$;
-          SQL
-          then
-            echo 'upload_session ACL gate failed to detect an over-grant' >&2
+          }
+          psql_cli -f backend/scripts/upload_session_acl_fixture.sql
+          psql_cli -f backend/scripts/grant_runtime_role.sql
+          assert_upload_session_acl
+          # Negative proof 1: table-level over-grant applied after the script
+          # must be seen by the same effective-privilege check F.5 uses.
+          psql_cli -c 'GRANT DELETE ON upload_session TO nomi_runtime'
+          if assert_upload_session_acl; then
+            echo 'upload_session ACL gate failed to detect a DELETE over-grant' >&2
             exit 1
           fi
-          psql -h localhost -U nomi_schema_test -d nomi_schema_test -v ON_ERROR_STOP=1 \
-            -c 'REVOKE DELETE ON upload_session FROM nomi_runtime'
+          psql_cli -c 'REVOKE DELETE ON upload_session FROM nomi_runtime'
+          assert_upload_session_acl
+          # Negative proof 2: the PR #8 C.1 shape has consumed_scan_job_id;
+          # a column-level UPDATE grant on it must also fail the gate.
+          psql_cli -c 'GRANT UPDATE (consumed_scan_job_id) ON upload_session TO nomi_runtime'
+          if assert_upload_session_acl; then
+            echo 'upload_session ACL gate failed to detect a consumed_scan_job_id UPDATE over-grant' >&2
+            exit 1
+          fi
+          psql_cli -c 'REVOKE UPDATE (consumed_scan_job_id) ON upload_session FROM nomi_runtime'
+          assert_upload_session_acl
 
       - name: Verify enterprise_membership ACL gate requires all four writers
         env:

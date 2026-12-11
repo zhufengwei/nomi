@@ -79,8 +79,9 @@
 CI：
 
 - `backend-ci` 通过 pytest 执行上述测试；
-- `database-schema` 在 bootstrap schema 上创建 runtime 角色，验证属性、owner、GRANT、保护表最小权限与 schema CREATE 权限；并用 `backend/scripts/upload_session_acl_fixture.sql`（PR #8 C.1 真实表结构的逐字副本）执行“建表 → 授权脚本 → 正反向断言”，其中反向场景先 `GRANT DELETE` 再证明门禁会失败；
-- `compose-ci` 验证 API 使用 `nomi_runtime`、migrate 使用 `nomi_migration`、`db-grants` 在 migrate 之后运行，且 API 不再使用 bootstrap 用户；同样执行 upload_session 门禁（建表 → 重跑授权脚本 → 有效权限正反向断言），任何失败阻断发布。
+- `database-schema` 在 bootstrap schema 上创建 runtime 角色，验证属性、owner、GRANT、保护表最小权限与 schema CREATE 权限；并用 `backend/scripts/upload_session_acl_fixture.sql`（PR #8 C.1 真实表结构的逐字副本）执行“建表 → 授权脚本 → 正反向断言”，其中反向场景先 `GRANT DELETE`，再注入 `GRANT UPDATE (consumed_scan_job_id)`，两次都必须证明门禁会失败，撤销后再次通过；
+- `compose-ci` 验证 API 使用 `nomi_runtime`、migrate 使用 `nomi_migration`、`db-grants` 在 migrate 之后运行，且 API 不再使用 bootstrap 用户；同样执行 upload_session 门禁（建表 → 重跑授权脚本 → 有效权限正反向断言，含 `consumed_scan_job_id` 列级 UPDATE 负向探针），任何失败阻断发布。
+- 两个工作流在数据库步骤之前都运行 fixture 漂移门禁：从 PR #8 分支与 fixture 头部 `SOURCE_SHA` 指定的提交读取 C.1，由 `backend/scripts/check_upload_session_fixture.py` 规范化比较 `CREATE TABLE upload_session` 块。fixture 与来源提交不一致、或 PR #8 C.1 已前进而 fixture 未重新同步时，job 直接失败；PR #8 分支或该提交不可获取同样按失败处理，不得跳过。fixture 因此不能被当作 migration/function/worker 的完整验收，只证明该表形状下的 ACL。
 - 两个 CI 工作流还执行 `enterprise_membership` 门禁：创建四个受控写函数签名的 stub → 重跑授权脚本 → 断言 runtime 仅 SELECT、无表级/列级写 → 逐一删除任一函数（四个场景）验证仍为 legacy 直写 → 用一个签名漂移的函数验证仍为 legacy → 恢复完整集合后断言 hardened → 重跑幂等 → 注入 `GRANT INSERT` 证明门禁会失败 → 清理 stub。任何失败阻断发布。
 - 迁移或授权脚本每次变化后都必须重跑 `db-grants`；`db-grants` 失败时 `api` 不会启动。upload-lifecycle 迁移落地时，把 fixture 步骤替换为真实迁移，不得删除该 gate。
 

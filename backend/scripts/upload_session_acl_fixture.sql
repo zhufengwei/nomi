@@ -5,10 +5,24 @@
 -- that PR #8 will ship, instead of a hand-written marker table. The block
 -- below is copied verbatim from
 -- docs/architecture/ENTERPRISE_UPLOAD_LIFECYCLE_V1_DDL_DRAFT.sql (C.1) in PR #8
--- at commit 6ede927. When the real migration lands in this branch, delete this
--- fixture and point the CI step at the migration instead.
+-- at commit d94573335ef9ca946016a63237f92c6f81f312c5. CI verifies that the
+-- CREATE TABLE block below is identical (whitespace/comment-normalized) to C.1
+-- at that commit and to C.1 at the current PR #8 branch tip, so this fixture
+-- cannot silently drift from the design it claims to exercise. When the real
+-- migration lands in this branch, delete this fixture and point the CI step at
+-- the migration instead.
+--
+-- SOURCE_SHA: d94573335ef9ca946016a63237f92c6f81f312c5
 --
 -- Do not run this file in production.
+
+-- CI-only prerequisite: the database-schema job stops at bootstrap SQL
+-- 0001-0005, before Alembic 0006 creates supplier_attachment_scan_job, but
+-- C.1 references it. compose-ci runs the real migration, so this statement is
+-- a no-op there and the FK targets the real table.
+CREATE TABLE IF NOT EXISTS supplier_attachment_scan_job (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid()
+);
 
 -- C.1 shared upload session (product images and supplier application evidence).
 -- One table serves both purposes; purpose, owner and target are immutable.
@@ -46,6 +60,7 @@ CREATE TABLE upload_session (
     consumed_asset_id UUID REFERENCES file_asset(id) ON DELETE RESTRICT,
     consumed_version_id UUID REFERENCES file_asset_version(id) ON DELETE RESTRICT,
     consumed_attachment_id UUID REFERENCES supplier_application_attachment(id) ON DELETE RESTRICT,
+    consumed_scan_job_id UUID REFERENCES supplier_attachment_scan_job(id) ON DELETE RESTRICT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT ck_upload_session_token_hash CHECK (token_hash ~ '^[0-9a-f]{64}$'),
     CONSTRAINT ck_upload_session_digest CHECK (object_sha256 ~ '^[0-9a-f]{64}$'),
@@ -99,9 +114,10 @@ CREATE TABLE upload_session (
     CONSTRAINT ck_upload_session_expiry CHECK (expires_at > created_at),
     CONSTRAINT ck_upload_session_consumed CHECK (
         (consumed_at IS NULL AND consumed_asset_id IS NULL
-         AND consumed_version_id IS NULL AND consumed_attachment_id IS NULL)
+         AND consumed_version_id IS NULL AND consumed_attachment_id IS NULL
+         AND consumed_scan_job_id IS NULL)
         OR (consumed_at IS NOT NULL AND consumed_asset_id IS NOT NULL
-            AND consumed_version_id IS NOT NULL
+            AND consumed_version_id IS NOT NULL AND consumed_scan_job_id IS NOT NULL
             AND ((purpose = 'product_image' AND consumed_attachment_id IS NULL)
                  OR (purpose = 'supplier_application_attachment'
                      AND consumed_attachment_id IS NOT NULL)))
