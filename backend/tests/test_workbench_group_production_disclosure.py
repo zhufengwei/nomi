@@ -813,77 +813,79 @@ def test_group_production_internal_field_disclosure(monkeypatch) -> None:
                 )
                 assert outsider.status_code == 403
     finally:
-        with engine.begin() as connection:
-            _assert_connected_database(connection, test_url)
-            if group_id:
-                connection.execute(
-                    text(
-                        "DELETE FROM group_production_progress "
-                        "WHERE group_production_id = CAST(:id AS uuid)"
-                    ),
-                    {"id": group_id},
+        try:
+            with engine.begin() as connection:
+                _assert_connected_database(connection, test_url)
+                if group_id:
+                    connection.execute(
+                        text(
+                            "DELETE FROM group_production_progress "
+                            "WHERE group_production_id = CAST(:id AS uuid)"
+                        ),
+                        {"id": group_id},
+                    )
+                    connection.execute(
+                        text(
+                            "DELETE FROM group_production_order "
+                            "WHERE group_production_id = CAST(:id AS uuid)"
+                        ),
+                        {"id": group_id},
+                    )
+                    connection.execute(
+                        text(
+                            "DELETE FROM group_production_participant "
+                            "WHERE group_production_id = CAST(:id AS uuid)"
+                        ),
+                        {"id": group_id},
+                    )
+                    connection.execute(
+                        text("DELETE FROM group_production WHERE id = CAST(:id AS uuid)"),
+                        {"id": group_id},
+                    )
+                if product_id:
+                    connection.execute(
+                        text("DELETE FROM product_factory_relation WHERE product_id = CAST(:id AS uuid)"),
+                        {"id": str(product_id)},
+                    )
+                    connection.execute(
+                        text("DELETE FROM product WHERE id = CAST(:id AS uuid)"),
+                        {"id": str(product_id)},
+                    )
+                if factory_id:
+                    connection.execute(
+                        text(
+                            "DELETE FROM enterprise_factory_relation "
+                            "WHERE factory_profile_id = CAST(:id AS uuid)"
+                        ),
+                        {"id": str(factory_id)},
+                    )
+                    connection.execute(
+                        text("DELETE FROM factory_profile WHERE id = CAST(:id AS uuid)"),
+                        {"id": str(factory_id)},
+                    )
+                if enterprise_ids:
+                    connection.execute(
+                        text(
+                            "DELETE FROM enterprise_membership "
+                            "WHERE enterprise_id = ANY(CAST(:ids AS uuid[]))"
+                        ),
+                        {"ids": enterprise_ids},
+                    )
+                    connection.execute(
+                        text("DELETE FROM enterprise WHERE id = ANY(CAST(:ids AS uuid[]))"),
+                        {"ids": enterprise_ids},
+                    )
+                _delete_test_accounts(
+                    connection, test_subjects, get_settings().oidc_provider_id
                 )
-                connection.execute(
-                    text(
-                        "DELETE FROM group_production_order "
-                        "WHERE group_production_id = CAST(:id AS uuid)"
-                    ),
-                    {"id": group_id},
-                )
-                connection.execute(
-                    text(
-                        "DELETE FROM group_production_participant "
-                        "WHERE group_production_id = CAST(:id AS uuid)"
-                    ),
-                    {"id": group_id},
-                )
-                connection.execute(
-                    text("DELETE FROM group_production WHERE id = CAST(:id AS uuid)"),
-                    {"id": group_id},
-                )
-            if product_id:
-                connection.execute(
-                    text("DELETE FROM product_factory_relation WHERE product_id = CAST(:id AS uuid)"),
-                    {"id": str(product_id)},
-                )
-                connection.execute(
-                    text("DELETE FROM product WHERE id = CAST(:id AS uuid)"),
-                    {"id": str(product_id)},
-                )
-            if factory_id:
-                connection.execute(
-                    text(
-                        "DELETE FROM enterprise_factory_relation "
-                        "WHERE factory_profile_id = CAST(:id AS uuid)"
-                    ),
-                    {"id": str(factory_id)},
-                )
-                connection.execute(
-                    text("DELETE FROM factory_profile WHERE id = CAST(:id AS uuid)"),
-                    {"id": str(factory_id)},
-                )
-            if enterprise_ids:
-                connection.execute(
-                    text(
-                        "DELETE FROM enterprise_membership "
-                        "WHERE enterprise_id = ANY(CAST(:ids AS uuid[]))"
-                    ),
-                    {"ids": enterprise_ids},
-                )
-                connection.execute(
-                    text("DELETE FROM enterprise WHERE id = ANY(CAST(:ids AS uuid[]))"),
-                    {"ids": enterprise_ids},
-                )
-            _delete_test_accounts(
-                connection, test_subjects, get_settings().oidc_provider_id
-            )
-            if before_accounts is not None:
-                after_accounts = connection.execute(
-                    text("SELECT count(*) FROM user_account")
-                ).scalar_one()
-                after_enterprises = connection.execute(
-                    text("SELECT count(*) FROM enterprise")
-                ).scalar_one()
-                assert after_accounts == before_accounts
-                assert after_enterprises == before_enterprises
-        engine.dispose()
+                if before_accounts is not None:
+                    after_accounts = connection.execute(
+                        text("SELECT count(*) FROM user_account")
+                    ).scalar_one()
+                    after_enterprises = connection.execute(
+                        text("SELECT count(*) FROM enterprise")
+                    ).scalar_one()
+                    assert after_accounts == before_accounts
+                    assert after_enterprises == before_enterprises
+        finally:
+            engine.dispose()
