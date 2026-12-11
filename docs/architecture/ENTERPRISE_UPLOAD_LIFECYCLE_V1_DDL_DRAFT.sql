@@ -1062,7 +1062,7 @@ CREATE UNIQUE INDEX uq_file_asset_relation_product
 -- ===========================================================================
 -- PART D — Deterministic backfills (no min()/max()/arbitrary choice)
 -- ===========================================================================
--- Run PART B blocks first; they abort the migration on any conflict.
+-- Run PART B blocks first; they abort the migration on any conflict. Read-only preview: §11.28 / ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql.
 
 -- D.1 owner backfill: only assets with exactly one distinct candidate owner.
 WITH candidates AS (
@@ -4907,3 +4907,16 @@ ORDER BY r.file_asset_id, r.relation_type;
 -- RUN. The paired PR #6 OWN-044 fix converges public and fails closed on
 -- effective runtime CREATE for non-system schemas. Until that fix is reviewed,
 -- the schema matrix above is unverified and must not be reported as passed.
+
+-- ===========================================================================
+-- Backfill preview (design-only; NOT executed by this migration)
+--
+-- PART D (D.1–D.3) writes directly and has no dry-run switch. The read-only
+-- preflight is specified in §11.28 of the design document and implemented in
+-- docs/architecture/ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql.
+-- It reports owner/version-metadata/scan-state candidate, updatable, conflict,
+-- blocker and D.3 mapping-class counts, and writes nothing (REPEATABLE READ
+-- READ ONLY, ROLLBACK). The migration must never call it. Tests 99/100/102
+-- use it as a preflight snapshot; its predicates must stay identical to
+-- D.1–D.3 and change in the same commit.
+-- ===========================================================================

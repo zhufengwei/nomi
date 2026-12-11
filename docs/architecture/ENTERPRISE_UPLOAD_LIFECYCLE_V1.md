@@ -1499,4 +1499,59 @@ All four treat `p_actor_account_id` as an application-layer assertion, not authe
 
 **Status:** design addressed. PG16 evidence for the new E.11 writers, the replay gate and the ACL gate is recorded in the submitter report `CLAUDE-PR8-REPLAY-AND-MEMBERSHIP-ACL-HARDENING-001`; the OWN-029 completeness matrix is recorded in the submitter report `CLAUDE-PR8-OWN029-COMPLETE-SET-GATE-001`. Both reports were produced by the implementer (Claude); ChatGPT has not independently reproduced them. PR #6 CI validates its fixture drift and upload_session/membership ACL gates; the PR #8 design DDL itself has no execution or CI evidence. After the rebase push, the PR #6 workflows also ran on this branch and passed, but they do not execute the design DDL. F.4/F.5 also assert that `nomi_runtime` has no effective CREATE on any non-system schema (OWN-045), paired with the PR #6 OWN-044 bootstrap convergence and precheck; that matrix is design-only and NOT RUN. HTTP/API/E2E remain NOT RUN.
 
+### 11.28 Backfill preview contract (read-only; CLAUDE-DESIGN-005)
+
+**Status: DESIGN DEFINED — NOT RUN.** PART D (D.1–D.3) writes directly; it has no dry-run switch. Tests 99/102 must use the read-only preflight defined here instead of assuming a migration feature that does not exist.
+
+**Artifact.** `docs/architecture/ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql`. It is not Alembic-managed, is never called by the migration, and must not run in production. Run it against a database already at the migration baseline:
+
+```text
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 \
+  -f docs/architecture/ENTERPRISE_UPLOAD_LIFECYCLE_V1_BACKFILL_PREVIEW.sql
+```
+
+**Read-only and snapshot semantics.** The script opens `BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY` and ends with `ROLLBACK`. It contains no DDL/DML; any write in that transaction fails (25006), and the rollback is defensive. It takes no explicit table locks and uses one stable MVCC snapshot. The output is a **preflight snapshot**, not a strong-consistency promise for a later backfill. Test 102 asserts equality with the actual backfill only on a quiescent test database; with concurrent writers, only the classification counts are interpretable.
+
+**Output schema.** One row per `(stage, metric, class)`; `value` is `bigint`.
+
+| stage | metric | class | meaning |
+|---|---|---|---|
+| owner | `total_enterprise_owned` | NULL | enterprise-owned assets (scope) |
+| owner | `already_owned` | NULL | scope rows that already have an owner |
+| owner | `scope_null_owner` | NULL | scope rows still needing an owner |
+| owner | `precheck_blockers` | NULL | B.1 blockers: candidate count ≠ 1 (all scope rows) |
+| owner | `precheck_zero_candidates` / `precheck_multiple_candidates` | NULL | the two blocker classes |
+| owner | `updatable` | NULL | D.1 would update (exactly one candidate) |
+| owner | `conflict` / `no_candidate` | NULL | non-updatable NULL-owner rows |
+| version_metadata | `scope_missing_metadata` | NULL | versions missing original_name and/or mime |
+| version_metadata | `updatable` | NULL | D.2 would update (both NULL, one pair) |
+| version_metadata | `conflict` / `no_candidate` / `partial_metadata` | NULL | non-updatable classes |
+| scan_state | `total_versions` | NULL | all versions considered by D.3 |
+| scan_state | `would_insert` / `would_skip_existing` | NULL | D.3 insert vs ON CONFLICT skip |
+| scan_state | `blockers_conflicting_pairs` | NULL | versions with >1 distinct legacy pair |
+| scan_state | `blockers_deleted_without_timestamp` | NULL | B.11 class (`deleted` with no `deleted_at`) |
+| scan_state | `classification` | `canonical_scan/canonical_availability` | result of the D.3 CASE over all versions |
+| scan_state | `would_insert_classification` | same | result restricted to rows D.3 would insert |
+| scan_state | `source_mapping` | `source_scan/source_attachment -> canonical_scan/canonical_availability` | each unique legacy pair and its mapping |
+
+**D.3 mapping is authoritative.** The preview reproduces the mapping table, including: `pending`+`pending_validation` → `pending/unavailable`; `error`+`pending_validation` → `error/unavailable`; `error`+`rejected` and `error`+`deleted` → `unknown/unavailable`; `infected`+any recognized projection → `infected/quarantined`; unrecognized pairs → `unknown/unavailable`; NULL digest → `not_scanned`; conflicting pairs → `unknown`; no attachment with a live job → `pending`; no attachment without one → `not_scanned`. `source_mapping` makes the two error→unknown rows observable; no test may claim that every legacy `error` row becomes canonical `error`.
+
+**Parity rule.** The candidate/update predicates above are copied from D.1–D.3. D.1–D.3 and the preview must change in the same commit; the preview is not an independent algorithm and may not diverge.
+
+**Test 99 — deterministic, zero-write preview.**
+1. Run the preview twice into two files; `diff` must be empty.
+2. The transaction is READ ONLY; assert a write attempt in the same transaction fails.
+3. Assert row counts of `file_asset`, `file_asset_version` and `file_asset_version_scan_state` are unchanged before/after.
+4. Assert the partitions: `owner.updatable + owner.conflict + owner.no_candidate = owner.scope_null_owner`; `version_metadata.updatable + conflict + no_candidate + partial_metadata = scope_missing_metadata`; `scan_state.would_insert + would_skip_existing = total_versions`; the `classification` rows sum to `total_versions`.
+
+**Test 102 — after fixing the injected cause, preview and backfill agree.**
+1. Run the preview and record `owner.updatable`, `version_metadata.updatable` and `scan_state.would_insert`.
+2. Run PART D on the quiescent database. Assert: the drop in `file_asset` rows with `owner_enterprise_id IS NULL` equals `owner.updatable`; the drop in versions with both metadata fields NULL equals `version_metadata.updatable`; the number of new `file_asset_version_scan_state` rows equals `scan_state.would_insert`.
+3. Rerun the preview: `owner.updatable = 0`, `version_metadata.updatable = 0` for still-missing pairs, `scan_state.would_insert = 0`; rerun PART D writes nothing and leaves values identical.
+
+Tests 100/101 follow the same invariants: after a successful backfill the preview reports `updatable = 0`/`would_insert = 0`, and a failed backfill rollback leaves the preview unchanged.
+
+**Boundaries.** This section and the preview file define an executable preflight; they do not execute it in this task. Every preview test is `TEST DEFINED — NOT RUN`. The migration never invokes the preview.
+
+
 
