@@ -2,15 +2,16 @@
 --
 -- STATUS: DESIGN ONLY. NOT EXECUTED. NOT ALEMBIC-MANAGED. DO NOT RUN.
 -- Revision 5 (REV7, 2026-12-11; OWN-029 update same day). Reviewed design
--- baseline (PR #8 tip before the OWN-034 documentation-only commits):
--- PR #8 3c0de0f on PR #6 f5d6c63; the tip reviewed for this clarification was
--- 87614bd, and this documentation-only commit advances it again, so no later
--- tip is declared as fixed here. PR #6 base / PR #2 HEAD a58d424; migration
--- chain ends at 0024_file_visibility_shared. Historical
--- pre-rebase baseline: PR #8 d945733 on PR #6 21554b0, with 44cd17b as the
--- pre-rebase E.11 head; superseded by the OWN-029 rebase and kept only as
--- history, not as a current declaration. backend/app, backend/alembic and
--- backend/tests are byte-identical between 569ea27 and f5d6c63, so the line
+-- baseline (the PR #8 tip reviewed in OWN-034): PR #8 3c0de0f on PR #6
+-- f5d6c63; the OWN-034 documentation-only commits advanced the pre-rebase tip
+-- to 7db897f. This rebase replays the design history onto PR #6 HEAD 9de9b20;
+-- PR #6 base / PR #2 HEAD 4610327; migration chain ends at
+-- 0024_file_visibility_shared. The pre-rebase PR #8 SHAs and PR #2 a58d424 are
+-- kept as history; the exact post-rebase tip is reported in the PR comment.
+-- Historical pre-rebase baseline: PR #8 d945733 on PR #6 21554b0, with 44cd17b
+-- as the pre-rebase E.11 head; superseded by the OWN-029 rebase and kept only
+-- as history, not as a current declaration. backend/app, backend/alembic and
+-- backend/tests are byte-identical between 569ea27 and 9de9b20, so the line
 -- evidence in the companion design document remains valid.
 -- REV7 OWN-019 repair (CLAUDE-PR8-UPLOAD-MEMBERSHIP-REVOCATION-RACE-FIX-001):
 -- E.3a and E.4 now lock the session's enterprise_membership and enterprise rows
