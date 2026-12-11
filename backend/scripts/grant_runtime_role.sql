@@ -19,6 +19,9 @@
 --       platform_audit_event             SELECT + INSERT (append-only)
 --       file_asset_version_scan_state    SELECT
 --       enterprise_upload_session        SELECT + INSERT + UPDATE(revoked_at)
+--       upload_session                   SELECT + INSERT + UPDATE(revoked_at)
+--                                        (PR #8 revision 5 name; the former
+--                                        design name stays protected too)
 --       scan_job_dispatch_proof          none
 --       maintenance_authorization        none
 --       maintenance_exception_approval   none
@@ -26,9 +29,14 @@
 --
 -- Re-running this script is safe: it revokes the protected surface first and
 -- never restores protected DML. Once the upload-lifecycle schema exists
--- (file_asset_version_scan_state or enterprise_upload_session), runtime job
--- INSERT/UPDATE is no longer granted; job creation/claim/verdict go through the
--- controlled SECURITY DEFINER functions instead.
+-- (file_asset_version_scan_state, enterprise_upload_session or upload_session),
+-- runtime job INSERT/UPDATE is no longer granted; job creation/claim/verdict
+-- go through the controlled SECURITY DEFINER functions instead.
+--
+-- upload_session is a bearer-capability table: the design grants runtime no
+-- DELETE, no TRUNCATE and no UPDATE except revoked_at. This script enforces
+-- exactly that allowlist and fails closed if any other effective privilege is
+-- found after re-granting.
 
 GRANT USAGE ON SCHEMA public TO nomi_runtime;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO nomi_runtime;
@@ -36,9 +44,16 @@ REVOKE TRUNCATE ON ALL TABLES IN SCHEMA public FROM nomi_runtime;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO nomi_runtime;
 
 -- Remove every legacy grant on the protected surface before re-granting.
+-- REVOKE ALL ON TABLE removes table-level privileges only; a residual
+-- column-level ACL (for example UPDATE(token_hash) left by an older draft)
+-- survives unless it is revoked explicitly. The inner loop therefore revokes
+-- each column privilege for every protected table before the minimum grants
+-- below are applied; the later self-check enumerates the same columns and
+-- aborts if anything remains.
 DO $$
 DECLARE
     protected_table text;
+    protected_column text;
 BEGIN
     FOREACH protected_table IN ARRAY ARRAY[
         'file_asset',
@@ -47,6 +62,7 @@ BEGIN
         'platform_audit_event',
         'file_asset_version_scan_state',
         'enterprise_upload_session',
+        'upload_session',
         'scan_job_dispatch_proof',
         'maintenance_authorization',
         'maintenance_exception_approval'
@@ -56,6 +72,17 @@ BEGIN
             EXECUTE format(
                 'REVOKE ALL ON TABLE public.%I FROM nomi_runtime',
                 protected_table);
+            FOR protected_column IN
+                SELECT c.column_name
+                FROM information_schema.columns c
+                WHERE c.table_schema = 'public'
+                  AND c.table_name = protected_table
+            LOOP
+                EXECUTE format(
+                    'REVOKE SELECT (%1$I), INSERT (%1$I), UPDATE (%1$I), '
+                    'REFERENCES (%1$I) ON TABLE public.%2$I FROM nomi_runtime',
+                    protected_column, protected_table);
+            END LOOP;
         END IF;
     END LOOP;
 END;
@@ -77,6 +104,7 @@ BEGIN
               'platform_audit_event',
               'file_asset_version_scan_state',
               'enterprise_upload_session',
+              'upload_session',
               'scan_job_dispatch_proof',
               'maintenance_authorization',
               'maintenance_exception_approval'
@@ -113,6 +141,7 @@ BEGIN
         -- the job row directly. DELETE and TRUNCATE remain denied.
         IF to_regclass('public.file_asset_version_scan_state') IS NULL
            AND to_regclass('public.enterprise_upload_session') IS NULL
+           AND to_regclass('public.upload_session') IS NULL
         THEN
             EXECUTE 'GRANT INSERT, UPDATE ON TABLE public.supplier_attachment_scan_job TO nomi_runtime';
         END IF;
@@ -126,6 +155,16 @@ BEGIN
         EXECUTE 'GRANT SELECT, INSERT ON TABLE public.enterprise_upload_session TO nomi_runtime';
         EXECUTE 'GRANT UPDATE (revoked_at) ON TABLE public.enterprise_upload_session TO nomi_runtime';
     END IF;
+
+    -- PR #8 revision 5 shared session table. SELECT and INSERT are required
+    -- to create and inspect the session; UPDATE is limited to the one-way
+    -- revocation column. DELETE, TRUNCATE and every other column UPDATE must
+    -- stay denied; the self-check below enumerates every column so a residual
+    -- or future column grant cannot pass unnoticed.
+    IF to_regclass('public.upload_session') IS NOT NULL THEN
+        EXECUTE 'GRANT SELECT, INSERT ON TABLE public.upload_session TO nomi_runtime';
+        EXECUTE 'GRANT UPDATE (revoked_at) ON TABLE public.upload_session TO nomi_runtime';
+    END IF;
 END;
 $$;
 
@@ -134,7 +173,8 @@ $$;
 DO $$
 DECLARE
     hardened boolean := to_regclass('public.file_asset_version_scan_state') IS NOT NULL
-                         OR to_regclass('public.enterprise_upload_session') IS NOT NULL;
+                         OR to_regclass('public.enterprise_upload_session') IS NOT NULL
+                         OR to_regclass('public.upload_session') IS NOT NULL;
     bad_column text;
 BEGIN
     IF to_regclass('public.file_asset') IS NOT NULL THEN
@@ -222,6 +262,52 @@ BEGIN
             OR has_table_privilege('nomi_runtime', 'maintenance_exception_approval', 'DELETE'))
     THEN
         RAISE EXCEPTION 'runtime can access exception approval rows';
+    END IF;
+
+    -- PR #8 revision 5 shared session table. has_table_privilege and
+    -- has_column_privilege include privileges inherited through role
+    -- membership and any direct or default-ACL grant, so this checks the
+    -- effective surface, not just the statements issued above. The column loop
+    -- enumerates every current column, so a residual column grant (for example
+    -- a legacy UPDATE on token_hash or consumed_at) fails the script.
+    IF to_regclass('public.upload_session') IS NOT NULL THEN
+        IF NOT has_table_privilege('nomi_runtime', 'upload_session', 'SELECT')
+           OR NOT has_table_privilege('nomi_runtime', 'upload_session', 'INSERT')
+        THEN
+            RAISE EXCEPTION 'runtime lost upload_session SELECT/INSERT';
+        END IF;
+        IF has_table_privilege('nomi_runtime', 'upload_session', 'UPDATE')
+           OR has_table_privilege('nomi_runtime', 'upload_session', 'DELETE')
+           OR has_table_privilege('nomi_runtime', 'upload_session', 'TRUNCATE')
+        THEN
+            RAISE EXCEPTION 'runtime has a forbidden upload_session table privilege';
+        END IF;
+        IF NOT has_column_privilege('nomi_runtime', 'upload_session', 'revoked_at', 'UPDATE') THEN
+            RAISE EXCEPTION 'runtime lost upload_session UPDATE(revoked_at)';
+        END IF;
+        SELECT c.column_name INTO bad_column
+        FROM information_schema.columns c
+        WHERE c.table_schema = 'public'
+          AND c.table_name = 'upload_session'
+          AND c.column_name <> 'revoked_at'
+          AND has_column_privilege(
+                  'nomi_runtime', 'upload_session', c.column_name, 'UPDATE')
+        LIMIT 1;
+        IF bad_column IS NOT NULL THEN
+            RAISE EXCEPTION 'runtime can UPDATE upload_session.%', bad_column;
+        END IF;
+    END IF;
+
+    -- Runtime must not inherit any other application role; an inherited grant
+    -- would make every has_* check above pass for the wrong reason.
+    IF EXISTS (
+        SELECT 1
+        FROM pg_roles r
+        WHERE r.rolname IN ('nomi_migration', 'nomi_maintenance',
+                            'nomi_scanner', 'nomi_operator')
+          AND pg_has_role('nomi_runtime', r.rolname, 'MEMBER')
+    ) THEN
+        RAISE EXCEPTION 'nomi_runtime inherits another application role';
     END IF;
 END;
 $$;

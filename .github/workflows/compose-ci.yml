@@ -157,6 +157,66 @@ jobs:
             END IF;
           END $$;
           SQL
+      - name: Verify upload_session ACL gate on the real PR #8 table shape
+        run: |
+          set -euo pipefail
+          docker compose --env-file .env.example exec -T postgres psql \
+            -U nomi_migration -d gnb -v ON_ERROR_STOP=1 \
+            < backend/scripts/upload_session_acl_fixture.sql
+          docker compose --env-file .env.example exec -T postgres psql \
+            -U nomi_migration -d gnb -v ON_ERROR_STOP=1 \
+            < backend/scripts/grant_runtime_role.sql
+          docker compose --env-file .env.example exec -T postgres psql \
+            -U nomi_migration -d gnb -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            bad_column text;
+          BEGIN
+            IF NOT has_table_privilege('nomi_runtime', 'upload_session', 'SELECT')
+               OR NOT has_table_privilege('nomi_runtime', 'upload_session', 'INSERT')
+               OR NOT has_column_privilege('nomi_runtime', 'upload_session', 'revoked_at', 'UPDATE')
+            THEN
+              RAISE EXCEPTION 'runtime lost the upload_session minimum grants';
+            END IF;
+            IF has_table_privilege('nomi_runtime', 'upload_session', 'UPDATE')
+               OR has_table_privilege('nomi_runtime', 'upload_session', 'DELETE')
+               OR has_table_privilege('nomi_runtime', 'upload_session', 'TRUNCATE')
+            THEN
+              RAISE EXCEPTION 'runtime has a forbidden upload_session table privilege';
+            END IF;
+            SELECT c.column_name INTO bad_column
+            FROM information_schema.columns c
+            WHERE c.table_schema = 'public'
+              AND c.table_name = 'upload_session'
+              AND c.column_name <> 'revoked_at'
+              AND has_column_privilege(
+                    'nomi_runtime', 'upload_session', c.column_name, 'UPDATE')
+            LIMIT 1;
+            IF bad_column IS NOT NULL THEN
+              RAISE EXCEPTION 'runtime can UPDATE upload_session.%', bad_column;
+            END IF;
+          END $$;
+          SQL
+          docker compose --env-file .env.example exec -T postgres psql \
+            -U nomi_migration -d gnb -v ON_ERROR_STOP=1 \
+            -c 'GRANT DELETE ON upload_session TO nomi_runtime'
+          if docker compose --env-file .env.example exec -T postgres psql \
+            -U nomi_migration -d gnb -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          BEGIN
+            IF has_table_privilege('nomi_runtime', 'upload_session', 'DELETE') THEN
+              RAISE EXCEPTION 'over-grant detected';
+            END IF;
+          END $$;
+          SQL
+          then
+            echo 'upload_session ACL gate failed to detect an over-grant' >&2
+            exit 1
+          fi
+          docker compose --env-file .env.example exec -T postgres psql \
+            -U nomi_migration -d gnb -v ON_ERROR_STOP=1 \
+            -c 'REVOKE DELETE ON upload_session FROM nomi_runtime'
+
       - name: Stop test stack
         if: always()
         run: docker compose --env-file .env.example down --volumes --remove-orphans

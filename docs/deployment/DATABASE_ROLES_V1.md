@@ -41,12 +41,14 @@
     | `supplier_attachment_scan_job` | SELECT；在 upload-lifecycle schema 出现前保留 legacy INSERT/UPDATE，DELETE/TRUNCATE 始终拒绝 |
     | `platform_audit_event` | SELECT + INSERT（append-only） |
     | `file_asset_version_scan_state` | SELECT |
-    | `enterprise_upload_session` | SELECT + INSERT + UPDATE(`revoked_at`) |
+    | `enterprise_upload_session` | SELECT + INSERT + UPDATE(`revoked_at`)（旧设计名；存在时同样受保护） |
+    | `upload_session` | SELECT + INSERT + UPDATE(`revoked_at`)（PR #8 revision 5 共享会话表） |
     | `scan_job_dispatch_proof` | 无 |
     | `maintenance_authorization` | 无 |
     | `maintenance_exception_approval` | 无 |
-- 脚本先 REVOKE 保护表上的所有旧授权，再按上表重授；重复执行不会恢复越权权限。
-- 当 `file_asset_version_scan_state` 或 `enterprise_upload_session` 存在（upload-lifecycle schema 已启用）时，脚本不再授予 scan job 的 INSERT/UPDATE；job 创建/领取/判定只走受控函数。
+- 脚本先 REVOKE 保护表上的所有旧授权，再逐列 REVOKE 残余列级 ACL（`REVOKE ALL ON TABLE` 不会清除列级授权），最后按上表重授；重复执行不会恢复越权权限。
+- `upload_session` 是上传会话 bearer 能力表：runtime 只能 SELECT/INSERT 和单向撤销 `revoked_at`；DELETE、TRUNCATE 与其他列 UPDATE 都拒绝。脚本自检逐列检查有效权限（含继承与残留列级 ACL），任何不匹配立即失败，因此 `db-grants` 失败会阻断 `api` 启动。
+- 当 `file_asset_version_scan_state`、`enterprise_upload_session` 或 `upload_session` 存在（upload-lifecycle schema 已启用）时，脚本不再授予 scan job 的 INSERT/UPDATE；job 创建/领取/判定只走受控函数。
 - 对已存在的 bootstrap 表（如 schema-test 直接执行 SQL），同样运行 `grant_runtime_role.sql`。
 - runtime 不获得 `CREATE` on schema、`TRUNCATE`、DDL、角色管理或 `BYPASSRLS`。
 - 函数默认由 PUBLIC 执行；如后续引入 SECURITY DEFINER 函数，必须显式 `REVOKE EXECUTE FROM PUBLIC` 并只授予需要的角色。
@@ -65,14 +67,16 @@
 - `file_asset_version` 不能 INSERT/UPDATE/DELETE/TRUNCATE；
 - `platform_audit_event` 只能 SELECT/INSERT，不能 UPDATE/DELETE/TRUNCATE；
 - `supplier_attachment_scan_job` 不能 DELETE/TRUNCATE；upload-lifecycle schema 出现后也不能 INSERT/UPDATE；
-- `file_asset_version_scan_state` / `enterprise_upload_session` 在其存在时按上表授权；
+- `file_asset_version_scan_state` / `enterprise_upload_session` / `upload_session` 在其存在时按上表授权；
+- `upload_session` 存在时：SELECT/INSERT 与 `UPDATE(revoked_at)` 允许；表级 UPDATE、DELETE、TRUNCATE 与除 `revoked_at` 外每个列的 UPDATE 都拒绝；有效权限检查覆盖 role 继承和残留列级 ACL；
 - proof / maintenance authorization / exception approval 表对 runtime 完全不可见。
 
 CI：
 
 - `backend-ci` 通过 pytest 执行上述测试；
-- `database-schema` 在 bootstrap schema 上创建 runtime 角色，验证属性、owner、GRANT、保护表最小权限与 schema CREATE 权限；
-- `compose-ci` 验证 API 使用 `nomi_runtime`、migrate 使用 `nomi_migration`、`db-grants` 在 migrate 之后运行，且 API 不再使用 bootstrap 用户。
+- `database-schema` 在 bootstrap schema 上创建 runtime 角色，验证属性、owner、GRANT、保护表最小权限与 schema CREATE 权限；并用 `backend/scripts/upload_session_acl_fixture.sql`（PR #8 C.1 真实表结构的逐字副本）执行“建表 → 授权脚本 → 正反向断言”，其中反向场景先 `GRANT DELETE` 再证明门禁会失败；
+- `compose-ci` 验证 API 使用 `nomi_runtime`、migrate 使用 `nomi_migration`、`db-grants` 在 migrate 之后运行，且 API 不再使用 bootstrap 用户；同样执行 upload_session 门禁（建表 → 重跑授权脚本 → 有效权限正反向断言），任何失败阻断发布。
+- 迁移或授权脚本每次变化后都必须重跑 `db-grants`；`db-grants` 失败时 `api` 不会启动。upload-lifecycle 迁移落地时，把 fixture 步骤替换为真实迁移，不得删除该 gate。
 
 ## 5. RLS 与后续
 
