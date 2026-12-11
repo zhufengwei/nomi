@@ -127,11 +127,40 @@ export function needsDirectoryConfirmation(
   return next.searchable_fields.some((field) => !currentFields.has(field));
 }
 
+export interface DirectoryContextToken {
+  contextKey: string;
+  generation: number;
+}
+
+export function nextDirectoryContextToken(
+  previous: DirectoryContextToken | null,
+  contextKey: string,
+): DirectoryContextToken {
+  if (previous && previous.contextKey === contextKey) return previous;
+  return { contextKey, generation: (previous?.generation ?? 0) + 1 };
+}
+
+export function directorySaveApplies(
+  captured: DirectoryContextToken,
+  current: DirectoryContextToken,
+): boolean {
+  return captured.contextKey === current.contextKey && captured.generation === current.generation;
+}
+
+export function applyDirectorySaveResult(
+  current: DirectoryState,
+  saved: DirectoryState,
+  captured: DirectoryContextToken,
+  currentToken: DirectoryContextToken,
+): DirectoryState {
+  return directorySaveApplies(captured, currentToken) ? saved : current;
+}
+
 export function setDirectoryVisibility(
   state: DirectoryState,
   visibility: DirectoryVisibility,
 ): DirectoryState {
-  if (!state.canEdit) return state;
+  if (!state.canEdit || state.saving) return state;
   return {
     ...state,
     draft: { ...state.draft, visibility_scope: visibility },
@@ -140,7 +169,7 @@ export function setDirectoryVisibility(
 }
 
 export function toggleDirectoryField(state: DirectoryState, field: DirectoryField): DirectoryState {
-  if (!state.canEdit) return state;
+  if (!state.canEdit || state.saving) return state;
   const selected = new Set(state.draft.searchable_fields);
   if (selected.has(field)) selected.delete(field);
   else selected.add(field);
@@ -158,7 +187,7 @@ export function setDirectoryFields(
   state: DirectoryState,
   fields: readonly string[],
 ): DirectoryState {
-  if (!state.canEdit) return state;
+  if (!state.canEdit || state.saving) return state;
   return {
     ...state,
     draft: {

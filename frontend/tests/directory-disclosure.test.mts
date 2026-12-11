@@ -4,11 +4,14 @@ import test from "node:test";
 import { ApiError } from "../src/lib/api.ts";
 import {
   applyDirectoryProfile,
+  applyDirectorySaveResult,
   buildDirectoryPayload,
   canEditDirectoryProfile,
+  directorySaveApplies,
   initialDirectoryState,
   loadDirectoryState,
   needsDirectoryConfirmation,
+  nextDirectoryContextToken,
   previewDirectoryRows,
   saveDirectoryState,
   setDirectoryFields,
@@ -290,4 +293,70 @@ test("editor field changes are normalized and toggle correctly", () => {
 
   state = toggleDirectoryField(state, "name");
   assert.deepEqual(state.draft.searchable_fields, ["location", "products"]);
+});
+
+test("context tokens advance only when the enterprise/context changes", () => {
+  const first = nextDirectoryContextToken(null, "ent-a:owner");
+  const same = nextDirectoryContextToken(first, "ent-a:owner");
+  assert.equal(same, first);
+
+  const second = nextDirectoryContextToken(same, "ent-b:owner");
+  assert.equal(second.generation, first.generation + 1);
+  assert.equal(directorySaveApplies(first, same), true);
+  assert.equal(directorySaveApplies(first, second), false);
+
+  const backToFirst = nextDirectoryContextToken(second, "ent-a:owner");
+  assert.equal(directorySaveApplies(first, backToFirst), false);
+});
+
+test("a late save response from enterprise A cannot overwrite enterprise B", async () => {
+  let resolveSave!: (profile: DirectoryProfile) => void;
+  const pendingSave = new Promise<DirectoryProfile>((resolve) => {
+    resolveSave = resolve;
+  });
+  const api = makeApi({ save: () => pendingSave });
+  const stateA = readyState("owner", {
+    visibility_scope: "platform",
+    searchable_fields: ["name"],
+  });
+  const savePromise = saveDirectoryState(api, "ent-a", stateA);
+
+  const tokenA = nextDirectoryContextToken(null, "ent-a:owner");
+  const tokenB = nextDirectoryContextToken(tokenA, "ent-b:owner");
+  const profileB: DirectoryProfile = { ...baseProfile, enterprise_id: "ent-b" };
+  const stateB = {
+    ...readyState("owner"),
+    profile: profileB,
+    draft: applyDirectoryProfile(profileB),
+  };
+
+  resolveSave({
+    enterprise_id: "ent-a",
+    visibility_scope: "platform",
+    searchable_fields: ["name"],
+    updated_at: "2026-12-11T00:00:00Z",
+  });
+  const savedA = await savePromise;
+  const applied = applyDirectorySaveResult(stateB, savedA, tokenA, tokenB);
+
+  assert.equal(applied, stateB);
+  assert.equal(applied.profile?.enterprise_id, "ent-b");
+  assert.equal(applied.draft.visibility_scope, "private");
+});
+
+test("a save response applies when the context token is unchanged", () => {
+  const token = nextDirectoryContextToken(null, "ent-a:owner");
+  const current = readyState("owner");
+  const saved = {
+    ...current,
+    profile: { ...baseProfile, visibility_scope: "platform" as const },
+  };
+  assert.equal(applyDirectorySaveResult(current, saved, token, token), saved);
+});
+
+test("edits are ignored while a save is in flight", () => {
+  const saving = { ...readyState("owner"), saving: true };
+  assert.deepEqual(setDirectoryVisibility(saving, "platform"), saving);
+  assert.deepEqual(setDirectoryFields(saving, ["name", "location"]), saving);
+  assert.deepEqual(toggleDirectoryField(saving, "location"), saving);
 });

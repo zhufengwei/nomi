@@ -198,6 +198,7 @@ export default function MembersPage() {
         <Table rowKey="membership_id" columns={columns} dataSource={items} loading={loading} pagination={{ pageSize: 10 }} scroll={{ x: 760 }} />
       </div>
       <DirectoryDisclosureCard
+        key={`${selectedEnterpriseId ?? ""}:${actorRole}`}
         enterpriseId={selectedEnterpriseId}
         legalName={currentOrganization?.legal_name}
         businessTypes={currentOrganization?.business_types}

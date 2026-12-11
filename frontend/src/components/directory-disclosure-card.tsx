@@ -21,15 +21,19 @@ import {
   DIRECTORY_FIELDS,
   DIRECTORY_FIELD_LABELS,
   type DirectoryApi,
+  type DirectoryContextToken,
   type DirectoryField,
   type DirectoryPayload,
   type DirectoryProfile,
   type DirectoryState,
   type DirectoryVisibility,
+  applyDirectorySaveResult,
   canEditDirectoryProfile,
+  directorySaveApplies,
   initialDirectoryState,
   loadDirectoryState,
   needsDirectoryConfirmation,
+  nextDirectoryContextToken,
   previewDirectoryRows,
   saveDirectoryState,
   setDirectoryFields,
@@ -79,6 +83,13 @@ export function DirectoryDisclosureCard({
   const [confirmOpen, setConfirmOpen] = useState(false);
   const requestRef = useRef(0);
   const contextKey = `${enterpriseId ?? ""}:${role ?? ""}`;
+  const contextTokenRef = useRef<DirectoryContextToken>(
+    nextDirectoryContextToken(null, contextKey),
+  );
+
+  useEffect(() => {
+    contextTokenRef.current = nextDirectoryContextToken(contextTokenRef.current, contextKey);
+  }, [contextKey]);
 
   function startLoad() {
     if (!enterpriseId) return;
@@ -126,9 +137,13 @@ export function DirectoryDisclosureCard({
     if (!enterpriseId) return;
     setConfirmOpen(false);
     setState((current) => ({ ...current, saving: true, error: "" }));
-    const next = await saveDirectoryState(directoryApi, enterpriseId, state, apiErrorMessage);
-    setState(next);
-    if (next.error) message.error(next.error);
+    const capturedToken = contextTokenRef.current;
+    const saved = await saveDirectoryState(directoryApi, enterpriseId, state, apiErrorMessage);
+    const currentToken = contextTokenRef.current;
+    const applies = directorySaveApplies(capturedToken, currentToken);
+    setState((current) => applyDirectorySaveResult(current, saved, capturedToken, currentToken));
+    if (!applies) return;
+    if (saved.error) message.error(saved.error);
     else message.success("披露设置已保存");
   }
 
@@ -183,6 +198,7 @@ export function DirectoryDisclosureCard({
           <Typography.Text strong>可见范围</Typography.Text>
           <Radio.Group
             value={state.draft.visibility_scope}
+            disabled={state.saving}
             onChange={(event) =>
               setState((current) =>
                 setDirectoryVisibility(current, event.target.value as DirectoryVisibility),
@@ -204,6 +220,7 @@ export function DirectoryDisclosureCard({
           <Typography.Text strong>可披露字段</Typography.Text>
           <Checkbox.Group
             value={state.draft.searchable_fields}
+            disabled={state.saving}
             onChange={(values) =>
               setState((current) =>
                 setDirectoryFields(current, values.map((value) => String(value))),
