@@ -20,13 +20,23 @@ const HOST = "127.0.0.1";
 
 const ACCOUNT = { id: "acc-mock-1", email: "owner@example.test", display_name: "测试所有者" };
 const ORGS = {
-  items: [{
-    enterprise_id: "ent-1",
-    legal_name: "示例精密制造（苏州）有限公司",
-    membership_role: "owner",
-    business_types: "机械制造",
-    factory_count: 2,
-  }],
+  items: [
+    {
+      enterprise_id: "ent-1",
+      legal_name: "示例精密制造（苏州）有限公司",
+      membership_role: "owner",
+      business_types: "机械制造",
+      factory_count: 2,
+    },
+    {
+      // 第二家企业只用于「切换企业后草稿不得串台」用例（S7）；产品目录为空。
+      enterprise_id: "ent-2",
+      legal_name: "示例家居用品（宁波）有限公司",
+      membership_role: "owner",
+      business_types: "家居用品",
+      factory_count: 0,
+    },
+  ],
 };
 const FACTORIES = { items: [
   { factory_id: "fac-1", profile_name: "苏州一号工厂" },
@@ -82,16 +92,55 @@ const APPLICATION_DETAIL = {
 /**
  * 分类用契约真实形状（PR #19 PRODUCT_TAXONOMY_API_CONTRACT_V1 §1）：
  * 扁平列表 + parent_id(UUID)，**故意不带 parent_code** —— 前端必须自行建树。
- * 覆盖两棵子树，供「属性模板随分类切换」用例使用。
+ *
+ * 节点集合与 PR #18 规范核对过的样例一致（见 src/lib/product-taxonomy.ts 与
+ * tests/product-taxonomy-spec.test.mts）：材料/工艺不作为节点，装配件归 N11。
+ * 工业周转筐**故意不在列表里**：规范裁定 C 要求它不分配正式编码、不可检索、
+ * 不供企业选择，S1c 用例据此断言它不可选。
  */
-const CATEGORY_ITEMS = [
-  { category_id: "cat-n06", category_code: "N06", category_name: "家居与收纳用品", parent_id: null, is_active: true, sort_order: 10 },
-  { category_id: "cat-n06-02", category_code: "N06-02", category_name: "洗衣收纳", parent_id: "cat-n06", is_active: true, sort_order: 20 },
-  { category_id: "cat-n06-02-01", category_code: "N06-02-01", category_name: "洗衣篮", parent_id: "cat-n06-02", is_active: true, sort_order: 30 },
-  { category_id: "cat-n02", category_code: "N02", category_name: "服装与服饰", parent_id: null, is_active: true, sort_order: 40 },
-  { category_id: "cat-n02-01", category_code: "N02-01", category_name: "上衣", parent_id: "cat-n02", is_active: true, sort_order: 50 },
-  { category_id: "cat-n02-01-01", category_code: "N02-01-01", category_name: "T 恤", parent_id: "cat-n02-01", is_active: true, sort_order: 60 },
+const TAXONOMY_SEED = [
+  ["N02", "服装与服饰", null],
+  ["N02-01", "上衣", "N02"],
+  ["N02-01-01", "T 恤", "N02-01"],
+  ["N05", "家具", null],
+  ["N05-01", "椅类", "N05"],
+  ["N05-01-02", "办公椅", "N05-01"],
+  ["N06", "家居与收纳用品", null],
+  ["N06-01", "家居篮", "N06"],
+  ["N06-01-01", "藤编家居篮", "N06-01"],
+  ["N06-02", "洗衣收纳", "N06"],
+  ["N06-02-01", "洗衣篮", "N06-02"],
+  ["N06-03", "储物容器", "N06"],
+  ["N06-03-01", "储物箱", "N06-03"],
+  ["N06-03-02", "收纳盒", "N06-03"],
+  ["N06-04", "购物收纳", "N06"],
+  ["N06-04-01", "购物篮", "N06-04"],
+  ["N08", "塑料与橡胶制品", null],
+  ["N08-01", "日用塑料容器", "N08"],
+  ["N08-01-01", "塑料水桶", "N08-01"],
+  ["N09", "金属与五金制品", null],
+  ["N09-01", "建筑与家具五金", "N09"],
+  ["N09-01-01", "金属合页（独立零售）", "N09-01"],
+  ["N11", "机械零部件", null],
+  ["N11-01", "连接与固定件", "N11"],
+  ["N11-01-01", "卡扣", "N11-01"],
+  ["N11-02", "结构支撑件", "N11"],
+  ["N11-02-01", "支架", "N11-02"],
+  ["N11-03", "传动件", "N11"],
+  ["N11-03-01", "轴类零件", "N11-03"],
+  ["N15", "竹木藤与工艺制品", null],
+  ["N15-01", "工艺摆件", "N15"],
+  ["N15-01-01", "藤编摆件", "N15-01"],
 ];
+
+const CATEGORY_ITEMS = TAXONOMY_SEED.map(([code, name, parent], index) => ({
+  category_id: `cat-${code}`,
+  category_code: code,
+  category_name: name,
+  parent_id: parent ? `cat-${parent}` : null,
+  is_active: true,
+  sort_order: (index + 1) * 10,
+}));
 
 let requests = [];
 
@@ -142,18 +191,17 @@ const server = createServer(async (req, res) => {
   }
 
   if (path === "/api/v1/supplier-applications") return json(res, 200, { items: [APPLICATION] });
-  if (path.startsWith("/api/v1/supplier-applications/app-1")) {
-    if (path.endsWith("/attachments")) return json(res, 200, { items: [] });
-    if (path.includes("/steps/")) {
-      const raw = await readBody(req);
-      record({
-        method, path, kind: "application-step",
-        contentType: String(req.headers["content-type"] || ""),
-        body: raw.length ? JSON.parse(raw.toString("utf8")) : null,
-      });
-      return json(res, 200, { ok: true });
-    }
-    return json(res, 200, APPLICATION_DETAIL);
+  // 严格匹配：未知子路径一律 404（UI-RV-09）。宽泛前缀兜底会把前端调错端点掩盖成 200。
+  if (path === "/api/v1/supplier-applications/app-1") return json(res, 200, APPLICATION_DETAIL);
+  if (path === "/api/v1/supplier-applications/app-1/attachments") return json(res, 200, { items: [] });
+  if (/^\/api\/v1\/supplier-applications\/app-1\/steps\/[a-z_]+\/?$/.test(path)) {
+    const raw = await readBody(req);
+    record({
+      method, path, kind: "application-step",
+      contentType: String(req.headers["content-type"] || ""),
+      body: raw.length ? JSON.parse(raw.toString("utf8")) : null,
+    });
+    return json(res, 200, { ok: true });
   }
 
   // ---- 产品图片上传：intent → 上传 → 绑定，逐段捕获，用于协议断言 ----
@@ -218,7 +266,11 @@ const server = createServer(async (req, res) => {
     return json(res, 200, { ok: true });
   }
 
-  if (path === "/api/v1/workbench/products") return json(res, 200, PRODUCTS);
+  // 产品目录按 enterprise_id 隔离：ent-2 没有产品，用于验证切换企业后不残留上一家的数据
+  if (path === "/api/v1/workbench/products") {
+    const enterpriseId = url.searchParams.get("enterprise_id");
+    return json(res, 200, enterpriseId === "ent-1" ? PRODUCTS : { items: [] });
+  }
   if (path === "/api/v1/workbench/products/prod-1") return json(res, 200, PRODUCT_DETAIL);
 
   if (isMultipart(req)) await readBody(req);
