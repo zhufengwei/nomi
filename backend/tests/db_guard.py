@@ -770,8 +770,17 @@ def subprocess_database_env(
     return env
 
 
-def check_subprocess_environment(env: Mapping[str, str]) -> str:
-    """Verify the exact child environment immediately before spawning."""
+def check_subprocess_environment(
+    env: Mapping[str, str], *, capability: GuardedAdminURL | None = None
+) -> str:
+    """Verify the exact child environment immediately before spawning.
+
+    The marker and database name are structural sanity checks only. When the
+    issuing capability is supplied (as ``run_db_subprocess`` always does), the
+    entire ``DATABASE_URL`` -- host, port, database, user and password -- must
+    render identically to the capability URL, so a swapped host/port/user with
+    an unchanged database name and marker still fails before spawn.
+    """
     value = (env.get(ENV_DATABASE_URL) or "").strip()
     marker = (env.get(ENV_SUBPROCESS_DATABASE) or "").strip()
     if not value:
@@ -797,6 +806,25 @@ def check_subprocess_environment(env: Mapping[str, str]) -> str:
             f"subprocess DATABASE_URL {database!r} must be a uniquely named "
             "nomi_*_<32hex> temporary database"
         )
+    if capability is not None:
+        if not isinstance(capability, GuardedAdminURL):
+            raise DbGuardError(
+                "subprocess DATABASE_URL requires the capability returned by "
+                "authorize_subprocess_database_url()"
+            )
+        if not _capability_is_live(capability.capability):
+            raise DbGuardError(
+                "subprocess capability is not valid in the current thread/task; "
+                "obtain it from the admin_database_url fixture"
+            )
+        expected = make_url(capability.capability.url)
+        if url.render_as_string(hide_password=False) != expected.render_as_string(
+            hide_password=False
+        ):
+            raise DbGuardError(
+                "subprocess DATABASE_URL does not exactly match the authorised "
+                "capability (host/port/database/user); refusing to spawn"
+            )
     with _state_lock:
         authorised = any(database in grant.registered_databases for grant in _grants.values())
     if not authorised:
@@ -812,16 +840,26 @@ def run_db_subprocess(
     url: object,
     cwd: str | os.PathLike[str] | None = None,
     base_env: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
     **run_kwargs: Any,
 ):
-    """Run a child process with a validated, fixture-authorised DATABASE_URL."""
+    """Run a child process with a validated, fixture-authorised DATABASE_URL.
+
+    ``env`` lets a caller pass a pre-built environment (used by the negative
+    tests); it is validated against the same capability before spawning.
+    """
     import subprocess
 
-    env = subprocess_database_env(url, base_env=base_env)
-    check_subprocess_environment(env)
+    if not isinstance(url, GuardedAdminURL):
+        raise DbGuardError(
+            "subprocess DATABASE_URL requires the capability returned by "
+            "authorize_subprocess_database_url()"
+        )
+    child_env = subprocess_database_env(url, base_env=base_env) if env is None else dict(env)
+    check_subprocess_environment(child_env, capability=url)
     check = bool(run_kwargs.pop("check", False))
     return subprocess.run(
-        [str(part) for part in command], check=check, cwd=cwd, env=env, **run_kwargs
+        [str(part) for part in command], check=check, cwd=cwd, env=child_env, **run_kwargs
     )
 
 

@@ -349,6 +349,36 @@ def test_tampered_subprocess_env_fails_before_spawning(admin_database_url, tmp_p
     assert not marker.exists()
 
 
+@pytest.mark.parametrize("mutation", ["host", "port", "username"])
+def test_subprocess_target_tamper_fails_before_spawn(
+    admin_database_url, monkeypatch, mutation: str
+) -> None:
+    capability = _authorized_temporary_url()
+    env = db_guard.subprocess_database_env(capability, base_env={})
+    authorised = make_url(capability.capability.url)
+    tampered = {
+        "host": authorised.set(host="127.0.0.2"),
+        "port": authorised.set(port=(authorised.port or 5432) + 1),
+        "username": authorised.set(username="other_user"),
+    }[mutation]
+    # The database name and marker stay untouched: only the target changes.
+    env[db_guard.ENV_DATABASE_URL] = tampered.render_as_string(hide_password=False)
+    assert env[db_guard.ENV_SUBPROCESS_DATABASE] == authorised.database
+
+    spawned: list[object] = []
+    monkeypatch.setattr(
+        subprocess, "run", lambda *args, **kwargs: spawned.append(args)
+    )
+    with pytest.raises(DbGuardError, match="does not exactly match"):
+        db_guard.run_db_subprocess(
+            [sys.executable, "-c", "pass"],
+            url=capability,
+            env=env,
+            cwd=BACKEND_DIR,
+        )
+    assert spawned == []
+
+
 def test_subprocess_capability_is_bound_to_the_issuing_thread(admin_database_url) -> None:
     settings = _require_configured()
     capability: list[db_guard.GuardedAdminURL] = []
