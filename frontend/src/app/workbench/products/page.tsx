@@ -8,6 +8,21 @@ import { useEffect, useState } from "react";
 import { ApiError, apiErrorMessage, apiFetch, uploadToIntent } from "@/lib/api";
 import { productVersionConflict } from "@/lib/product-conflict";
 import { useAuth } from "@/components/auth-provider";
+import { EnterpriseProductCapability } from "@/components/enterprise-product-capability";
+import { ProductAttributeTemplate } from "@/components/product-attribute-template";
+import { ProductCategorySelect } from "@/components/product-category-select";
+import { ProductMaterialEditor, type MaterialDraft } from "@/components/product-material-editor";
+import { ProductProcessRoute } from "@/components/product-process-route";
+import {
+  NOMI_TAXONOMY_FIXTURE,
+  TAXONOMY_SOURCE_LABEL,
+  attributeTemplateFor,
+  categoryPathLabel,
+  loadProductTaxonomy,
+  type CategorySourceKind,
+  type NomiCategory,
+  type ProcessStep,
+} from "@/lib/product-taxonomy";
 
 interface ProductRow {
   product_id: string;
@@ -136,6 +151,38 @@ export default function ProductsPage() {
     loading: boolean;
     error: string;
   }>({ enterpriseId: null, productId: null, detail: null, loading: false, error: "" });
+  const [taxonomy, setTaxonomy] = useState<{ source: CategorySourceKind; categories: NomiCategory[]; notice: string }>({
+    source: "contract_fixture",
+    categories: NOMI_TAXONOMY_FIXTURE,
+    notice: "正在读取平台分类接口…",
+  });
+  const [createCategoryCode, setCreateCategoryCode] = useState<string | null>(null);
+  const [editCategoryCode, setEditCategoryCode] = useState<string | null>(null);
+  const [createAttributes, setCreateAttributes] = useState<Record<string, string>>({});
+  const [editAttributes, setEditAttributes] = useState<Record<string, string>>({});
+  const [detailCategoryCode, setDetailCategoryCode] = useState<string | null>(null);
+  const [detailAttributes, setDetailAttributes] = useState<Record<string, string>>({});
+  const [materialDrafts, setMaterialDrafts] = useState<MaterialDraft[]>([]);
+  const [processSteps, setProcessSteps] = useState<ProcessStep[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    loadProductTaxonomy(apiFetch)
+      .then((result) => {
+        if (active) setTaxonomy({ source: result.source, categories: result.categories, notice: result.notice });
+      })
+      .catch(() => {
+        if (active) setTaxonomy({ source: "contract_fixture", categories: NOMI_TAXONOMY_FIXTURE, notice: "分类数据源读取失败，已回退本地契约样例。" });
+      });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    setDetailCategoryCode(null);
+    setDetailAttributes({});
+    setMaterialDrafts([]);
+    setProcessSteps([]);
+  }, [detailState.productId]);
 
   useEffect(() => {
     if (!selectedEnterpriseId) return;
@@ -148,11 +195,22 @@ export default function ProductsPage() {
     return () => { active = false; };
   }, [selectedEnterpriseId]);
 
+  useEffect(() => {
+    if (!selectedEnterpriseId) return;
+    let active = true;
+    apiFetch<{ items: FactoryOption[] }>(`workbench/factories?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`)
+      .then((data) => { if (active) setFactoriesState({ enterpriseId: selectedEnterpriseId, items: data.items || [] }); })
+      .catch(() => { if (active) setFactoriesState({ enterpriseId: selectedEnterpriseId, items: [] }); });
+    return () => { active = false; };
+  }, [selectedEnterpriseId]);
+
   async function openCreateProduct() {
     if (!selectedEnterpriseId) return;
     const enterpriseId = selectedEnterpriseId;
     setCreateContextEnterpriseId(enterpriseId);
     setFactoriesState({ enterpriseId, items: [] });
+    setCreateCategoryCode(null);
+    setCreateAttributes({});
     setCreateOpen(true);
     try {
       const result = await apiFetch<{ items: FactoryOption[] }>(
@@ -169,14 +227,21 @@ export default function ProductsPage() {
       message.warning("请填写产品名称并选择实际生产工厂");
       return;
     }
+    if (!createCategoryCode && !createCategory.trim()) {
+      message.warning("请选择 NOMI 主分类，或填写企业自定义分类");
+      return;
+    }
     setCreateLoading(true);
     try {
+      const categorySnapshot = createCategoryCode
+        ? categoryPathLabel(createCategoryCode, taxonomy.categories)
+        : createCategory.trim();
       const result = await apiFetch<{ product_id: string }>("workbench/products", {
         method: "POST",
         body: JSON.stringify({
           enterprise_id: selectedEnterpriseId,
           product_name: createName.trim(),
-          category_name: createCategory.trim() || null,
+          category_name: categorySnapshot || null,
           material: createMaterial.trim() || null,
           brand_name: createBrand.trim() || null,
           description: createDescription.trim() || null,
@@ -187,6 +252,8 @@ export default function ProductsPage() {
       setCreateContextEnterpriseId(null);
       setCreateName("");
       setCreateCategory("");
+      setCreateCategoryCode(null);
+      setCreateAttributes({});
       setCreateMaterial("");
       setCreateBrand("");
       setCreateDescription("");
@@ -209,6 +276,8 @@ export default function ProductsPage() {
     setEditMaterial(detail.material || "");
     setEditBrand(detail.brand_name || "");
     setEditDescription(detail.description || "");
+    setEditCategoryCode(null);
+    setEditAttributes({});
     setEditOpen(true);
   }
 
@@ -217,14 +286,21 @@ export default function ProductsPage() {
       message.warning("产品名称不能为空");
       return;
     }
+    if (!editCategoryCode && !editCategory.trim()) {
+      message.warning("请选择 NOMI 主分类，或保留企业自定义分类");
+      return;
+    }
     setEditLoading(true);
     try {
+      const categorySnapshot = editCategoryCode
+        ? categoryPathLabel(editCategoryCode, taxonomy.categories)
+        : editCategory.trim();
       await apiFetch(`workbench/products/${detail.product_id}`, {
         method: "PUT",
         body: JSON.stringify({
           enterprise_id: selectedEnterpriseId,
           product_name: editName.trim(),
-          category_name: editCategory.trim() || null,
+          category_name: categorySnapshot || null,
           material: editMaterial.trim() || null,
           brand_name: editBrand.trim() || null,
           description: editDescription.trim() || null,
@@ -232,6 +308,8 @@ export default function ProductsPage() {
       });
       setEditOpen(false);
       setEditContextEnterpriseId(null);
+      setEditCategoryCode(null);
+      setEditAttributes({});
       await loadProducts(selectedEnterpriseId);
       await openProduct(detail.product_id);
       message.success("产品基本资料已更新");
@@ -685,6 +763,10 @@ export default function ProductsPage() {
   const detailError = detailMatches ? detailState.error : "";
   const organization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
   const canWrite = ["owner", "admin", "editor"].includes(organization?.membership_role || "viewer");
+  const createTemplate = attributeTemplateFor(createCategoryCode, taxonomy.categories);
+  const editTemplate = attributeTemplateFor(editCategoryCode, taxonomy.categories);
+  const detailTemplate = attributeTemplateFor(detailCategoryCode, taxonomy.categories);
+  const taxonomyNotice = taxonomy.source === "api" ? "" : taxonomy.notice;
   const current = state.enterpriseId === selectedEnterpriseId;
   const items = current ? state.items : [];
   const loading = Boolean(selectedEnterpriseId && !current);
@@ -710,6 +792,11 @@ export default function ProductsPage() {
         <Space>{canWrite && <Button type="primary" onClick={() => void openCreateProduct()}>新建产品</Button>}<Tag color="blue">企业内部资料</Tag></Space>
       </div>
       {error && <Alert className="page-error" type="error" showIcon message={error} />}
+      {taxonomyNotice && (
+        <Alert className="page-error" type="warning" showIcon
+          message={`分类数据源：${TAXONOMY_SOURCE_LABEL[taxonomy.source]}`}
+          description={taxonomyNotice} />
+      )}
       <div className="content-panel">
         <div className="panel-toolbar"><strong>产品目录</strong><span className="page-note">共 {items.length} 项 · 点击产品查看详情</span></div>
         <Table
@@ -720,6 +807,14 @@ export default function ProductsPage() {
           pagination={{ pageSize: 10 }}
           scroll={{ x: 900 }}
           onRow={(record) => ({ onClick: () => void openProduct(record.product_id), style: { cursor: "pointer" } })}
+        />
+      </div>
+      <div className="content-panel">
+        <EnterpriseProductCapability
+          categories={taxonomy.categories}
+          sourceLabel={TAXONOMY_SOURCE_LABEL[taxonomy.source]}
+          canWrite={canWrite}
+          factories={factories}
         />
       </div>
       <Drawer
@@ -738,6 +833,40 @@ export default function ProductsPage() {
               { key: "brand", label: "品牌", children: detail.brand_name || "未填写" },
               { key: "description", label: "产品描述", children: detail.description || "未填写" },
             ]} />
+            <section>
+              <Typography.Title level={5}>NOMI 分类与属性模板</Typography.Title>
+              <Typography.Paragraph className="page-note">
+                当前企业自定义分类：{detail.categories.map((item) => item.category_name).join("、") || "未分类"}。平台主分类写入接口（PUT /workbench/products/&#123;id&#125;/classification）尚未就绪，本区块选择与属性不会提交。
+              </Typography.Paragraph>
+              <ProductCategorySelect
+                categories={taxonomy.categories}
+                value={detailCategoryCode}
+                onChange={(code) => { setDetailCategoryCode(code); setDetailAttributes({}); }}
+                disabled={!canWrite}
+                sourceLabel={TAXONOMY_SOURCE_LABEL[taxonomy.source]}
+                idPrefix={`detail-category-${detail.product_id}`}
+              />
+              <ProductAttributeTemplate
+                template={detailTemplate}
+                values={detailAttributes}
+                onChange={(code, value) => setDetailAttributes((current) => ({ ...current, [code]: value }))}
+                disabled={!canWrite}
+                categoryLabel={detailCategoryCode ? categoryPathLabel(detailCategoryCode, taxonomy.categories) : undefined}
+              />
+            </section>
+            <section>
+              <Typography.Title level={5}>材料明细</Typography.Title>
+              <ProductMaterialEditor
+                legacyMaterial={detail.material}
+                materials={materialDrafts}
+                onChange={setMaterialDrafts}
+                disabled={!canWrite}
+              />
+            </section>
+            <section>
+              <Typography.Title level={5}>产品工艺路线</Typography.Title>
+              <ProductProcessRoute steps={processSteps} onChange={setProcessSteps} disabled={!canWrite} />
+            </section>
             <section>
               <Typography.Title level={5}>实际生产工厂</Typography.Title>
               {detail.factories.length ? <List size="small" dataSource={detail.factories} renderItem={(item) => <List.Item>{item.factory_name}<Tag>{item.production_relation_type}</Tag></List.Item>} /> : <Typography.Text type="secondary">尚未关联工厂</Typography.Text>}
@@ -954,8 +1083,24 @@ export default function ProductsPage() {
       </Modal>
       <Modal title="新建产品档案" open={createOpen && createContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setCreateOpen(false); setCreateContextEnterpriseId(null); }} onOk={() => void createProduct()} confirmLoading={createLoading} okText="创建产品" width={620}>
         <div className="invite-field"><Typography.Text strong>产品名称</Typography.Text><Input value={createName} onChange={(event) => setCreateName(event.target.value)} maxLength={300} /></div>
+        <ProductCategorySelect
+          categories={taxonomy.categories}
+          value={createCategoryCode}
+          onChange={(code) => { setCreateCategoryCode(code); setCreateAttributes({}); }}
+          legacyValue={createCategory}
+          onLegacyChange={setCreateCategory}
+          sourceLabel={TAXONOMY_SOURCE_LABEL[taxonomy.source]}
+          idPrefix="create-category"
+        />
+        {createCategoryCode && (
+          <ProductAttributeTemplate
+            template={createTemplate}
+            values={createAttributes}
+            onChange={(code, value) => setCreateAttributes((current) => ({ ...current, [code]: value }))}
+            categoryLabel={categoryPathLabel(createCategoryCode, taxonomy.categories)}
+          />
+        )}
         <div className="form-grid-two">
-          <div className="invite-field"><Typography.Text strong>分类</Typography.Text><Input value={createCategory} onChange={(event) => setCreateCategory(event.target.value)} maxLength={160} /></div>
           <div className="invite-field"><Typography.Text strong>材质</Typography.Text><Input value={createMaterial} onChange={(event) => setCreateMaterial(event.target.value)} maxLength={240} /></div>
           <div className="invite-field"><Typography.Text strong>品牌</Typography.Text><Input value={createBrand} onChange={(event) => setCreateBrand(event.target.value)} maxLength={240} /></div>
           <div className="invite-field"><Typography.Text strong>实际生产工厂</Typography.Text><Select style={{ width: "100%" }} value={createFactoryId} onChange={setCreateFactoryId} options={factories.map((item) => ({ value: item.factory_id, label: item.profile_name }))} /></div>
@@ -965,8 +1110,24 @@ export default function ProductsPage() {
       </Modal>
       <Modal title="编辑产品基本资料" open={editOpen && editContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setEditOpen(false); setEditContextEnterpriseId(null); }} onOk={() => void saveProductBasics()} confirmLoading={editLoading} okText="保存">
         <div className="invite-field"><Typography.Text strong>产品名称</Typography.Text><Input value={editName} onChange={(event) => setEditName(event.target.value)} maxLength={300} /></div>
+        <ProductCategorySelect
+          categories={taxonomy.categories}
+          value={editCategoryCode}
+          onChange={(code) => { setEditCategoryCode(code); setEditAttributes({}); }}
+          legacyValue={editCategory}
+          onLegacyChange={setEditCategory}
+          sourceLabel={TAXONOMY_SOURCE_LABEL[taxonomy.source]}
+          idPrefix="edit-category"
+        />
+        {editCategoryCode && (
+          <ProductAttributeTemplate
+            template={editTemplate}
+            values={editAttributes}
+            onChange={(code, value) => setEditAttributes((current) => ({ ...current, [code]: value }))}
+            categoryLabel={categoryPathLabel(editCategoryCode, taxonomy.categories)}
+          />
+        )}
         <div className="form-grid-two">
-          <div className="invite-field"><Typography.Text strong>分类</Typography.Text><Input value={editCategory} onChange={(event) => setEditCategory(event.target.value)} maxLength={160} /></div>
           <div className="invite-field"><Typography.Text strong>材质</Typography.Text><Input value={editMaterial} onChange={(event) => setEditMaterial(event.target.value)} maxLength={240} /></div>
           <div className="invite-field"><Typography.Text strong>品牌</Typography.Text><Input value={editBrand} onChange={(event) => setEditBrand(event.target.value)} maxLength={240} /></div>
         </div>

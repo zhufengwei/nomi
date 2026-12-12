@@ -6,9 +6,19 @@ import {
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import { apiErrorMessage, apiFetch, uploadToIntent } from "@/lib/api";
 import { useAuth } from "@/components/auth-provider";
+import { ProductCategorySelect } from "@/components/product-category-select";
+import {
+  NOMI_TAXONOMY_FIXTURE,
+  TAXONOMY_SOURCE_LABEL,
+  categoryPathLabel,
+  loadProductTaxonomy,
+  type CategorySourceKind,
+  type NomiCategory,
+} from "@/lib/product-taxonomy";
 
 type StepCode = "enterprise" | "factory" | "products" | "equipment_capacity" | "quality_qualification" | "site_media";
 interface ApplicationSummary {
@@ -123,6 +133,23 @@ export default function EnrollmentPage() {
   const [revisionsOpen, setRevisionsOpen] = useState(false);
   const [revisions, setRevisions] = useState<Revision[]>([]);
   const [revisionLoading, setRevisionLoading] = useState(false);
+  const [taxonomy, setTaxonomy] = useState<{ source: CategorySourceKind; categories: NomiCategory[]; notice: string }>({
+    source: "contract_fixture",
+    categories: NOMI_TAXONOMY_FIXTURE,
+    notice: "正在读取平台分类接口…",
+  });
+
+  useEffect(() => {
+    let active = true;
+    loadProductTaxonomy(apiFetch)
+      .then((result) => {
+        if (active) setTaxonomy({ source: result.source, categories: result.categories, notice: result.notice });
+      })
+      .catch(() => {
+        if (active) setTaxonomy({ source: "contract_fixture", categories: NOMI_TAXONOMY_FIXTURE, notice: "分类数据源读取失败，已回退本地契约样例。" });
+      });
+    return () => { active = false; };
+  }, []);
 
   useEffect(() => {
     if (!authLoading && !account) router.replace("/login");
@@ -212,6 +239,7 @@ export default function EnrollmentPage() {
     listKey: string,
     fields: { key: string; label: string; type?: string; options?: { value: string; label: string }[] }[],
     defaults: Record<string, string>,
+    custom?: Record<string, (row: Record<string, string>, patch: (value: Record<string, string>) => void, index: number) => ReactNode>,
   ) {
     const rows = structuredDrafts[listKey] || [];
     return (
@@ -227,29 +255,34 @@ export default function EnrollmentPage() {
               <Button type="link" danger size="small" disabled={!editable} onClick={() => removeStructuredRow(listKey, index)}>删除</Button>
             </div>
             <Row gutter={[12, 8]}>
-              {fields.map((field) => (
-                <Col xs={24} md={12} key={field.key}>
-                  <div className="invite-field">
-                    <Typography.Text>{field.label}</Typography.Text>
-                    {field.options ? (
-                      <Select
-                        style={{ width: "100%" }}
-                        value={row[field.key] || undefined}
-                        options={field.options}
-                        onChange={(value) => updateStructuredRow(listKey, index, { [field.key]: value })}
-                        disabled={!editable}
-                      />
-                    ) : (
-                      <Input
-                        type={field.type || "text"}
-                        value={row[field.key] || ""}
-                        onChange={(event) => updateStructuredRow(listKey, index, { [field.key]: event.target.value })}
-                        disabled={!editable}
-                      />
+              {fields.map((field) => {
+                const customField = custom?.[field.key];
+                return (
+                  <Col xs={24} md={customField ? 24 : 12} key={field.key}>
+                    {customField ? customField(row, (value) => updateStructuredRow(listKey, index, value), index) : (
+                      <div className="invite-field">
+                        <Typography.Text>{field.label}</Typography.Text>
+                        {field.options ? (
+                          <Select
+                            style={{ width: "100%" }}
+                            value={row[field.key] || undefined}
+                            options={field.options}
+                            onChange={(value) => updateStructuredRow(listKey, index, { [field.key]: value })}
+                            disabled={!editable}
+                          />
+                        ) : (
+                          <Input
+                            type={field.type || "text"}
+                            value={row[field.key] || ""}
+                            onChange={(event) => updateStructuredRow(listKey, index, { [field.key]: event.target.value })}
+                            disabled={!editable}
+                          />
+                        )}
+                      </div>
                     )}
-                  </div>
-                </Col>
-              ))}
+                  </Col>
+                );
+              })}
             </Row>
           </div>
         ))}
@@ -580,13 +613,42 @@ export default function EnrollmentPage() {
                       </Col>
                     ))}
                   </Row>
-                  {activeStep === "products" && renderStructuredList("产品", "products", [
-                    { key: "product_name", label: "产品名称（必填）" },
-                    { key: "category_name", label: "产品分类" },
-                    { key: "material", label: "材质" },
-                    { key: "brand_name", label: "品牌" },
-                    { key: "production_factory_name", label: "实际生产工厂" },
-                  ], { product_name: "", category_name: "", material: "", brand_name: "", production_factory_name: "" })}
+                  {activeStep === "products" && <>
+                    {taxonomy.source !== "api" && (
+                      <Alert type="warning" showIcon
+                        message={`分类数据源：${TAXONOMY_SOURCE_LABEL[taxonomy.source]}`}
+                        description={taxonomy.notice} />
+                    )}
+                    {renderStructuredList("产品", "products", [
+                      { key: "product_name", label: "产品名称（必填）" },
+                      { key: "category_name", label: "产品分类" },
+                      { key: "material", label: "材质" },
+                      { key: "brand_name", label: "品牌" },
+                      { key: "production_factory_name", label: "实际生产工厂" },
+                    ], { product_name: "", category_code: "", category_name: "", category_version: "", material: "", brand_name: "", production_factory_name: "" }, {
+                      category_name: (row, patch, index) => (
+                        <div className="invite-field">
+                          <ProductCategorySelect
+                            categories={taxonomy.categories}
+                            value={row.category_code || null}
+                            onChange={(code) => patch({
+                              category_code: code || "",
+                              category_name: code ? categoryPathLabel(code, taxonomy.categories) : "",
+                              category_version: code ? "v1" : "",
+                            })}
+                            legacyValue={row.category_code ? "" : row.category_name}
+                            onLegacyChange={(value) => patch({ category_name: value, category_code: "", category_version: "" })}
+                            disabled={!editable}
+                            sourceLabel={TAXONOMY_SOURCE_LABEL[taxonomy.source]}
+                            idPrefix={`enroll-category-${index}`}
+                          />
+                        </div>
+                      ),
+                    })}
+                    <Typography.Paragraph className="page-note">
+                      分类代码、分类版本与分类名称快照随申请一起冻结，不随平台分类后续更新而变化；申请快照不会自动创建正式产品档案。
+                    </Typography.Paragraph>
+                  </>}
                   {activeStep === "equipment_capacity" && <>
                     {renderStructuredList("设备登记", "equipment", [
                       { key: "equipment_category", label: "设备类别（必填）" },
