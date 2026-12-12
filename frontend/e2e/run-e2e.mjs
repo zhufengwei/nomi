@@ -367,18 +367,50 @@ async function openTree(cdp, selectId) {
       return !!(e && e.closest(".ant-select")); })()`,
   ), 10000, `分类选择器 ${selectId}`);
   if (!ready) return "no-select";
-  const box = await cdp.eval(`(() => {
+  // 只在必要时滚动：trigger 不在视口内，或下方剩的空间放不下下拉（约 256px）。
+  // 无条件 scrollIntoView({block:"start"}) 会在「编辑模态高于视口」时把 trigger 顶到
+  // 视口边缘，随后的坐标点击落空 —— 那是脚本自身的滚动问题，不能记成 UI 缺陷。
+  // 反向也要顾到：320×568 / 667×375 下若停在原地，下拉会超出视口并与 trigger 重叠。
+  const scrolled = await cdp.eval(`(() => {
     const input = document.querySelector(${JSON.stringify(`#${selectId}`)});
     const root = input.closest(".ant-select");
     const trigger = root.querySelector(".ant-select-content") || root;
-    // 滚到可视区顶部：让下拉向下展开。若居中打开，短树的下拉会向上翻并压在
-    // trigger 自身之上，节点会被 Select 的 input 盖住而点不中（真实用户也难点）。
-    trigger.scrollIntoView({ block: "start" });
     const rect = trigger.getBoundingClientRect();
-    return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+    const inView = rect.top >= 0 && rect.bottom <= window.innerHeight && rect.width > 0;
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const needScroll = !inView || spaceBelow < 300;
+    if (needScroll) trigger.scrollIntoView({ block: "start" });
+    return needScroll;
   })()`);
-  await sleep(350);
-  await clickPoint(cdp, box.x, box.y);
+  if (scrolled) await sleep(200);
+  // 等 trigger 几何连续两次一致再点：抽屉滑入、滚动落定都会让坐标漂。
+  let stable = "";
+  for (let index = 0; index < 25; index += 1) {
+    const rect = await cdp.eval(`(() => {
+      const input = document.querySelector(${JSON.stringify(`#${selectId}`)});
+      const root = input.closest(".ant-select");
+      const trigger = root.querySelector(".ant-select-content") || root;
+      const box = trigger.getBoundingClientRect();
+      return [Math.round(box.x), Math.round(box.y), Math.round(box.width), Math.round(box.height)].join(",");
+    })()`);
+    if (rect && rect === stable) break;
+    stable = rect;
+    await sleep(100);
+  }
+  const point = await cdp.eval(`(() => {
+    const input = document.querySelector(${JSON.stringify(`#${selectId}`)});
+    const root = input.closest(".ant-select");
+    const trigger = root.querySelector(".ant-select-content") || root;
+    const box = trigger.getBoundingClientRect();
+    return {
+      x: box.x + box.width / 2,
+      y: box.y + box.height / 2,
+      rect: [Math.round(box.x), Math.round(box.y), Math.round(box.width), Math.round(box.height)],
+      inViewport: box.top >= 0 && box.bottom <= window.innerHeight,
+    };
+  })()`);
+  if (!point.inViewport) return "out-of-viewport";
+  await clickPoint(cdp, point.x, point.y);
   // 等下拉真正可见再返回：抽屉滑入动画未结束时下拉定位会漂，后续坐标点击会落空。
   const opened = await waitFor(async () => cdp.eval(
     `(() => { const d = Array.from(document.querySelectorAll(".ant-select-dropdown"))
@@ -899,36 +931,83 @@ async function scenario6(cdp, tmp) {
  */
 async function scenario1c(cdp) {
   const opened = await openTree(cdp, "capability-category-tree");
-  const titles = await cdp.eval(`(() => {
+  // 用缩进单元数还原层级：antd Tree 的层级体现在 .ant-select-tree-indent-unit 数量上，
+  // 不依赖 aria-* 属性是否存在。按出现顺序维护栈，即可得到「父 / 子」路径，
+  // 从而抓住「洗衣篮被判成家居篮」这类族内错挂（单测在 fixture 层断言，这里验渲染层）。
+  const nodes = await cdp.eval(`(() => {
     const dropdown = Array.from(document.querySelectorAll(".ant-select-dropdown"))
       .find((node) => !node.className.includes("hidden"));
-    return dropdown ? Array.from(dropdown.querySelectorAll(".ant-select-tree-title")).map((node) => node.innerText.trim()) : [];
+    if (!dropdown) return null;
+    return Array.from(dropdown.querySelectorAll(".ant-select-tree-treenode")).map((node) => {
+      const title = node.querySelector(".ant-select-tree-title");
+      return {
+        title: title ? title.innerText.trim() : "",
+        level: node.querySelectorAll(".ant-select-tree-indent-unit").length + 1,
+      };
+    });
   })()`);
+
+  const paths = {};
+  const stack = [];
+  for (const node of nodes || []) {
+    stack[node.level - 1] = node.title;
+    stack.length = node.level;
+    paths[node.title] = stack.filter(Boolean).join(" / ");
+  }
+
+  // 十个样例的**落点节点**，与 tests/product-taxonomy-spec.test.mts 的 name 一一对应。
+  // 「藤编家居篮」仍是 mock 树里的合法节点，但它不是任何样例的落点，故不在此列。
   const required = [
-    "藤编家居篮",          // 藤编家居篮 → N06
-    "洗衣篮",              // PP 洗衣篮 → N06
-    "收纳盒",              // 家用塑料收纳盒 → N06，不归 N08
-    "购物篮",              // §4.2 购物收纳
-    "塑料水桶",            // 塑料水桶 → N08（无更具体用途族）
-    "金属合页（独立零售）", // 独立零售合页 → N09
-    "卡扣",                // 塑料注塑卡扣 → N11
-    "支架",                // 金属冲压支架 → N11
-    "轴类零件",            // CNC 车削轴 → N11
-    "藤编摆件",            // 工艺摆件 → N15，与家居收纳区分
+    "洗衣篮",              // 藤编/PP 洗衣篮 → N06-02-01
+    "收纳盒",              // 家用塑料收纳盒 → N06-03-02
+    "购物篮",              // 购物收纳 → N06-04-01
+    "塑料水桶",            // → N08-01-01
+    "金属合页（独立零售）", // → N09-01-01
+    "连接与固定件",        // 装配金属合页 → N11-01（父级，规范只批准到这一级）
+    "卡扣",                // → N11-01-01
+    "支架",                // → N11-02-01
+    "轴类零件",            // → N11-03-01
+    "藤编摆件",            // → N15-01-01
   ];
-  const missing = required.filter((label) => !titles.includes(label));
+  const titles = nodes ? nodes.map((node) => node.title) : [];
+  const missing = required.filter((label) => !Object.prototype.hasOwnProperty.call(paths, label));
   const forbidden = titles.filter((label) => /周转筐|注塑件|冲压件|藤编收纳|塑料外壳/.test(label));
   const pendingNote = await cdp.eval(`(() => Array.from(document.querySelectorAll(".taxonomy-pending-note"))
     .map((node) => node.innerText).join(" | "))()`);
+
+  // 层级断言：洗衣篮必须挂在「洗衣收纳」下（而非「家居篮」）；装配合页落父级
+  const expectedPaths = {
+    "洗衣篮": "家居与收纳用品 / 洗衣收纳 / 洗衣篮",
+    "连接与固定件": "机械零部件 / 连接与固定件",
+  };
+  const wrongPaths = Object.entries(expectedPaths)
+    .filter(([title, expected]) => paths[title] !== expected)
+    .map(([title, expected]) => `${title} 实际「${paths[title] || "缺失"}」，期望「${expected}」`);
+  // 「连接与固定件」必须是父级：卡扣挂在它下面；且 N11 下不得存在「合页」末级节点
+  const childUnderConnection = String(paths["卡扣"] || "").startsWith("机械零部件 / 连接与固定件 / ");
+  const hingeUnderN11 = titles.filter((label) => /合页/.test(label) && String(paths[label] || "").includes("机械零部件"));
+
   // 关闭下拉，避免影响后续用例
   for (const type of ["keyDown", "keyUp"]) {
     await cdp.send("Input.dispatchKeyEvent", { type, windowsVirtualKeyCode: 27, key: "Escape", code: "Escape" });
   }
   await sleep(400);
   record(
-    "S1c 十个对照样例归属正确，工艺名节点与待评审周转筐不可选",
-    opened === "opened" && missing.length === 0 && forbidden.length === 0 && pendingNote.includes("待运营评审"),
-    { opened, total: titles.length, missing, forbidden, pendingNote: pendingNote.slice(0, 160) },
+    "S1c 十个样例落点存在且层级正确（洗衣篮在洗衣收纳下、装配合页落连接与固定件父级），工艺名与周转筐不可选",
+    opened === "opened" && !!nodes && missing.length === 0 && forbidden.length === 0
+      && wrongPaths.length === 0 && hingeUnderN11.length === 0 && childUnderConnection === true
+      && pendingNote.includes("待运营评审"),
+    {
+      opened,
+      total: titles.length,
+      missing,
+      forbidden,
+      wrongPaths,
+      hingeUnderN11,
+      childUnderConnection,
+      samplePaths: { "洗衣篮": paths["洗衣篮"], "连接与固定件": paths["连接与固定件"], "卡扣": paths["卡扣"] },
+      pendingNote: pendingNote.slice(0, 160),
+    },
   );
 }
 
@@ -987,6 +1066,8 @@ async function scenario7(cdp) {
       && before.some((item) => item.includes("未提交"))
       && switched === "ok" && settled === true
       && after.items.length === 0 && after.pendingDraft === false
+      // 备注控件必须仍在（只是被清空），否则「清空」可能是控件被卸载而不是重置
+      && after.noteExists === true
       // antd 清空后显示的是 placeholder，不是空串：认这两种形态都算「已重置」
       && after.note === ""
       && (after.factory === "" || after.factory === "不指定具体工厂")
@@ -1280,17 +1361,21 @@ async function scenario9(cdp, mode) {
 }
 
 /**
- * <768px 窄视口可操作性（FIX-004 #2）。
+ * 窄视口可操作性（FIX-004 #2 / VIEWPORT-MATRIX-005 B）。
  *
- * 只做观测与断言，不为了通过而改业务样式；几何不满足就如实 FAIL 并给出数值，
- * 由 reviewer 决定是否接受窄屏降级体验。
+ * 逐视口观测抽屉、分类下拉、覆盖确认弹窗的几何与可达性。三条纪律：
+ * 1. 只做观测与断言，不为了通过而改业务样式；
+ * 2. 「按钮初始在视口外」不等于不可用 —— 若 `.ant-modal-wrap` 可滚动且滚动后可见，
+ *    判为「可达（需滚动）」，把降级事实记进证据，而不是误报功能缺陷；
+ * 3. 几何不满足就如实 FAIL 并给出数值，由 reviewer 决定是否接受降级。
  */
-async function scenario11(cdp) {
-  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 375, height: 667, deviceScaleFactor: 1, mobile: true });
+async function scenario11(cdp, viewport) {
+  const vp = viewport;
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: vp.width, height: vp.height, deviceScaleFactor: 1, mobile: vp.mobile });
   await sleep(400);
   await fetch(`http://127.0.0.1:${MOCK_PORT}/__reset`, { method: "POST" });
   await navigate(cdp, "/workbench/products");
-  await waitFor(async () => cdp.eval(`document.querySelectorAll("tbody tr.ant-table-row").length > 0`), 20000, "窄屏产品列表");
+  await waitFor(async () => cdp.eval(`document.querySelectorAll("tbody tr.ant-table-row").length > 0`), 20000, `窄屏产品列表 ${vp.label}`);
 
   const drawer = await openDrawer(cdp);
   const drawerGeom = await cdp.eval(`(() => {
@@ -1336,46 +1421,99 @@ async function scenario11(cdp) {
   })()`);
 
   record(
-    "S11a 375px 窄屏：抽屉不被视口裁切，且分类下拉可选中、不与 trigger 重叠、不出视口",
+    `S11a ${vp.width}×${vp.height}：抽屉不被视口裁切，且分类下拉可选中、不与 trigger 重叠、不出视口`,
     drawer === "ok" && drawerGeom.err === undefined && drawerGeom.insideViewport === true
       && drawerGeom.horizontalOverflow === false
       && openedTree === "opened" && pickGeom.hasDropdown === true
       && pickGeom.overlapPx === 0 && pickGeom.insideViewport === true
       && picked === "ok" && selectedText.includes("洗衣篮"),
-    { drawer, drawerGeom, openedTree, pickGeom, picked, selectedText },
+    { viewport: vp.label, drawer, drawerGeom, openedTree, pickGeom, picked, selectedText },
   );
 
   // 窄屏下的覆盖确认弹窗：按钮必须可点（这里用元素级点击，README 已注明该差异）
   await clickText(cdp, "编辑基本资料", "document.querySelector('.ant-drawer-body') || document");
-  await waitFor(async () => cdp.eval(`!!document.querySelector('#edit-category-tree')`), 12000, "窄屏编辑弹窗");
+  await waitFor(async () => cdp.eval(`!!document.querySelector('#edit-category-tree')`), 12000, `窄屏编辑弹窗 ${vp.label}`);
   const pickEdit = await pickTree(cdp, "edit-category-tree", "洗衣篮");
   const saveEdit = await clickText(cdp, "保存", `Array.from(document.querySelectorAll(".ant-modal")).find((n) => n.innerText.includes("编辑产品基本资料"))`);
   const confirmGeom = await waitFor(async () => cdp.eval(`(() => {
     const modal = Array.from(document.querySelectorAll(".ant-modal")).find((n) => n.innerText.includes("确认替换企业自定义分类"));
     if (!modal) return null;
     const content = modal.querySelector(".ant-modal-content") || modal;
+    const wrap = modal.closest(".ant-modal-wrap");
     const rect = content.getBoundingClientRect();
     const ok = Array.from(modal.querySelectorAll("button")).find((b) => b.innerText.includes("确认替换并保存"));
     const cancel = Array.from(modal.querySelectorAll("button")).find((b) => b.innerText.includes("取消"));
+    const fullyVisible = (node) => {
+      if (!node) return false;
+      const box = node.getBoundingClientRect();
+      return box.width > 0 && box.top >= -1 && box.bottom <= window.innerHeight + 1;
+    };
     return {
       rect: [Math.round(rect.x), Math.round(rect.y), Math.round(rect.width), Math.round(rect.height)],
-      okVisible: !!ok && ok.getBoundingClientRect().width > 0 && ok.getBoundingClientRect().top < window.innerHeight,
-      cancelVisible: !!cancel && cancel.getBoundingClientRect().width > 0 && cancel.getBoundingClientRect().top < window.innerHeight,
+      // 「初始可见」只作证据；是否可用由下面的可达性判定
+      okInitiallyVisible: fullyVisible(ok),
+      cancelInitiallyVisible: fullyVisible(cancel),
+      contentBottom: Math.round(rect.bottom),
+      wrapScrollable: wrap ? wrap.scrollHeight > wrap.clientHeight + 1 : false,
+      wrapScrollPx: wrap ? wrap.scrollHeight - wrap.clientHeight : null,
       viewport: [window.innerWidth, window.innerHeight],
     };
-  })()`), 10000, "窄屏确认弹窗").catch(() => null);
+  })()`), 10000, `窄屏确认弹窗 ${vp.label}`).catch(() => null);
+
+  // 可达性：初始不可见时，真实用户在弹窗容器内滚动即可到达。用元素级 scrollIntoView
+  // 模拟这次滚动，再测按钮是否完整进入视口 —— 区分「需滚动但可达」与「不可达」。
+  const reached = confirmGeom && !(confirmGeom.okInitiallyVisible && confirmGeom.cancelInitiallyVisible)
+    ? await cdp.eval(`(() => {
+        const modal = Array.from(document.querySelectorAll(".ant-modal")).find((n) => n.innerText.includes("确认替换企业自定义分类"));
+        if (!modal) return { err: "modal-gone" };
+        const wrap = modal.closest(".ant-modal-wrap");
+        const ok = Array.from(modal.querySelectorAll("button")).find((b) => b.innerText.includes("确认替换并保存"));
+        const cancel = Array.from(modal.querySelectorAll("button")).find((b) => b.innerText.includes("取消"));
+        const before = wrap ? wrap.scrollTop : 0;
+        if (ok) ok.scrollIntoView({ block: "center" });
+        const fullyVisible = (node) => {
+          if (!node) return false;
+          const box = node.getBoundingClientRect();
+          return box.width > 0 && box.top >= -1 && box.bottom <= window.innerHeight + 1;
+        };
+        return {
+          scrollDelta: wrap ? Math.round(wrap.scrollTop - before) : null,
+          okVisibleAfterScroll: fullyVisible(ok),
+          cancelVisibleAfterScroll: fullyVisible(cancel),
+        };
+      })()`)
+    : null;
+
+  const okReachable = !!confirmGeom && (confirmGeom.okInitiallyVisible === true
+    || (!!reached && reached.okVisibleAfterScroll === true && reached.scrollDelta > 0));
+  const cancelReachable = !!confirmGeom && (confirmGeom.cancelInitiallyVisible === true
+    || (!!reached && reached.cancelVisibleAfterScroll === true));
+
   const beforeCancel = (await mockRequests()).filter((item) => item.kind === "product-update").length;
   const cancelled = await clickText(cdp, "取消，保留原分类", `Array.from(document.querySelectorAll(".ant-modal")).find((n) => n.innerText.includes("确认替换企业自定义分类"))`);
   await sleep(1000);
   const afterCancel = (await mockRequests()).filter((item) => item.kind === "product-update").length;
 
   record(
-    "S11b 375px 窄屏：覆盖确认弹窗完整可见、确认/取消按钮可点，取消后零请求",
+    `S11b ${vp.width}×${vp.height}：确认弹窗横向不出视口、确认/取消按钮可达（初始可见或滚动可达），取消后零请求`,
     pickEdit === "ok" && saveEdit === "ok" && !!confirmGeom
-      && confirmGeom.rect[0] >= -1 && confirmGeom.rect[0] + confirmGeom.rect[2] <= 376
-      && confirmGeom.okVisible === true && confirmGeom.cancelVisible === true
+      && confirmGeom.rect[0] >= -1 && confirmGeom.rect[0] + confirmGeom.rect[2] <= vp.width + 1
+      && okReachable && cancelReachable
       && cancelled === "ok" && beforeCancel === 0 && afterCancel === 0,
-    { pickEdit, saveEdit, confirmGeom, cancelled, beforeCancel, afterCancel },
+    {
+      viewport: vp.label,
+      pickEdit,
+      saveEdit,
+      confirmGeom,
+      reached,
+      okReachable,
+      cancelReachable,
+      // 降级事实：初始不可见 + 需滚动多少像素才到达按钮
+      degraded: !!confirmGeom && !confirmGeom.okInitiallyVisible,
+      cancelled,
+      beforeCancel,
+      afterCancel,
+    },
   );
 
   // 还原视口，避免影响后续清理与报告
@@ -1434,7 +1572,23 @@ async function main() {
     await scenario6(cdp, tmp);
     await scenario7(cdp);
     await scenario8(cdp);
-    await scenario11(cdp);
+
+    // 多视口矩阵：320/375/414/768 竖屏 + 667×375 横屏。每轮独立 reset + navigate，
+    // 避免上一轮的滚动位置与草稿状态串到下一轮；单轮异常不阻断其余视口。
+    const VIEWPORTS = [
+      { label: "320x568", width: 320, height: 568, mobile: true },
+      { label: "375x667", width: 375, height: 667, mobile: true },
+      { label: "414x896", width: 414, height: 896, mobile: true },
+      { label: "768x1024", width: 768, height: 1024, mobile: false },
+      { label: "667x375-landscape", width: 667, height: 375, mobile: false },
+    ];
+    for (const vp of VIEWPORTS) {
+      try {
+        await scenario11(cdp, vp);
+      } catch (error) {
+        record(`S11 ${vp.label} 执行异常`, false, { error: String(error && error.message || error) });
+      }
+    }
 
     // 分类数据源失败/未发布的 fail-closed 用例：同一脚本切两种 mock 形态各跑一遍。
     await restartMockWithTaxonomy(tmp, "empty");

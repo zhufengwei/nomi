@@ -71,13 +71,19 @@ test("十个对照样例的末级编码、节点名与一级族归属符合 PR #
   }
 });
 
-test("同一编码被多个样例共用时必须来自同一用途，不得靠改名把不同用途并成一个节点", () => {
-  // 藤编洗衣篮与 PP 洗衣篮共用 N06-02-01「洗衣篮」是正确的（用途相同、材料不同），
-  // 但若有人把「藤编家居篮」也改到该编码，节点名就不再唯一表达用途，必须拦住。
+test("共用 N06-02-01 的两个样例必须指向用例树中的单一「洗衣篮」节点", () => {
+  // 藤编洗衣篮与 PP 洗衣篮共用 N06-02-01 是正确的（用途相同、材料不同）。
+  // 这里不只比对样例表内部字段（那样是自证），而是把样例期望与**用例树节点**对齐：
+  // 若有人把「藤编家居篮」改到该编码，节点名就不再是「洗衣篮」，本用例会失败。
   const shared = SAMPLE_EXPECTATIONS.filter((item) => item.code === "N06-02-01");
   assert.equal(shared.length, 2, "洗衣篮样例应有两条，且共用 N06-02-01");
-  assert.deepEqual(shared.map((item) => item.name), ["洗衣篮", "洗衣篮"]);
-  assert.match(SAMPLE_EXPECTATIONS[0].rule, /藤只是材料属性/);
+  const nodes = NOMI_TAXONOMY_FIXTURE.filter((node) => node.code === "N06-02-01");
+  assert.equal(nodes.length, 1, "N06-02-01 在用例树中只能有一个节点：多节点等于用途被拆开");
+  for (const item of shared) {
+    assert.equal(item.name, nodes[0].name, `${item.sample} 的期望节点名必须等于用例树节点名「${nodes[0].name}」`);
+  }
+  assert.notEqual(nodes[0].name, "藤编家居篮", "洗衣篮与家居篮是不同用途族，不得靠改名并成一个节点");
+  assert.equal(nodes[0].parent_code, "N06-02", "洗衣篮必须挂在「洗衣收纳」下，而不是「家居篮」");
 });
 
 test("工艺名与技术中间件不得成为分类节点（注塑件/冲压件/藤编收纳/塑料外壳）", () => {

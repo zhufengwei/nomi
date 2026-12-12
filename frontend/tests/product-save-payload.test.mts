@@ -155,7 +155,7 @@ test("入库快照清洗：企业自定义文本即使等于一级/中间分类�
 });
 
 test("入库快照清洗：code 为空串（表单默认值）按企业自定义文本处理", () => {
-  const cleaned = sanitizeRevisionProductRows([{ product_name: "P", category_code: "", category_name: "家居借收纳" }]);
-  assert.equal(cleaned[0].category_name, "家居借收纳");
+  const cleaned = sanitizeRevisionProductRows([{ product_name: "P", category_code: "", category_name: "家居与收纳" }]);
+  assert.equal(cleaned[0].category_name, "家居与收纳");
   assert.equal(cleaned[0].category_code, null);
 });
