@@ -1,0 +1,401 @@
+# NOMI 全球产品分类与产品属性模型 V1
+
+- 状态：设计提案（Draft），非数据库实施
+- 日期：2026-12-12
+- 关联任务：Issue #17
+- 基线：main `57ae9a9ef90917c6cb01f4427f6b19d9c8eea946`
+- 依赖审查：PR #2（`design/page-inventory-v1`）仍为 Open/Draft；本设计不得假定该 PR 的代码已进入 main。
+- 原则：先兼容现有模型、后增量扩展；不导入未获许可的外部标准整库；不自动认证企业申报。
+
+## 1. 决策摘要
+
+NOMI 自己维护稳定的全球制造业产品分类体系。外部标准作为参考和映射来源，不作为 NOMI 的唯一主数据所有者：
+
+| 体系 | 定位 | 使用边界 |
+|---|---|---|
+| NOMI taxonomy | 产品中心的主分类 | NOMI 自主编码、名称、多语言、生命周期 |
+| GS1 GPC | 全球商品分类参考 | 保存经许可可用的版本化代码映射；不能把下载权限当成商业再分发许可 |
+| UNSPSC | 采购商品/服务分类参考 | 用于采购映射；商业复制、再分发须先核清许可 |
+| ETIM | 工业技术产品分类与属性参考 | 只在覆盖行业使用；接入时保留版本和 ODbL Attribution 1.0 署名义务 |
+
+推荐规则：
+- 一个产品必须有一个 NOMI 主分类；允许零个或多个辅助分类（如业务需要，V1 可先只开放一个主分类和辅助标签）。
+- 产品分类回答“它是什么产品”；行业分类回答“企业属于什么行业”；企业可生产产品类型回答“企业声称能生产什么”；工厂工艺能力回答“工厂具备什么工艺能力”。
+- 材料、用途、结构、加工工序、型号、规格是产品数据，不是分类层级。
+- 不因企业申报能力自动创建产品，不因企业产品档案自动推断已核验的制造能力。
+- 产品资料完整度不等于 NOMI 认证或现场核验。
+
+## 2. 当前代码审计事实与兼容要求
+
+### 2.1 main 基线中已经存在的模型
+
+依据 `backend/alembic/sql/0002_002_product_catalog.sql`：
+
+- `gnb_product_category`：已有 `scheme_code`、`scheme_version`、`category_code`、`category_name`、`parent_id`、`is_active`，且按 (scheme_code, scheme_version, category_code) 唯一。
+- `enterprise_product_category`：企业自定义分类树，按 enterprise 隔离。
+- `product_gnb_category`：产品与平台分类关系，已有 `is_primary`、`confirmed_by_enterprise`、`confirmed_at`，并保证每个产品最多一个主标准分类。
+- `product_enterprise_category`：产品与企业自定义分类关系。
+- `product`、`product_model`、`product_variant`、`product_variant_specification`、`product_moq`、`product_image`、`product_factory_relation` 已有基础结构。
+- `product_variant_specification` 明确支持企业自定义属性名、值、单位。必须保留为自由规格通道，不能被模板系统替代或删除。
+
+依据 `backend/alembic/sql/0003_003_supplier_enrollment_capability_extension.sql`：
+
+- `gnb_process_category`、`factory_process_capability`、`factory_process_equipment` 表示工厂工艺能力及设备关联。
+- `factory_capacity_record` 是产能记录，可关联产品或产品分类；不是企业可生产产品类型声明，也不是产品工艺路线。
+- `factory_equipment_profile.equipment_category`、`factory_capacity_record.quantity_unit` 当前为文本字段，后续可增加受控选择但必须允许保留企业原始值。
+
+依据 main `backend/app/api/workbench_products.py`：
+- 产品 create/update payload 以 `category_name` 为入口，调用企业自定义分类写入路径。
+- 产品 `material` 为自由文本。
+- 产品查询主要返回企业自定义分类。
+- main 中该 API 尚未体现 `product_gnb_category` 的标准分类选择写入。
+
+### 2.2 待集成分支的额外事实
+
+PR #2（Open/Draft，head `design/page-inventory-v1`）包含：
+- `frontend/src/app/workbench/products/page.tsx`，产品页当前分类/材质控件仍为文本输入，调用 create/update API 时发送 `category_name`、`material`。
+- `backend/app/api/workbench_product_configuration.py`：产品结构和商业条款分开保存，含乐观并发版本校验。
+- `docs/product/PRODUCT_EDIT_API_CONTRACT_V1.md`、`PRODUCT_MEDIA_API_CONTRACT_V1.md`：记录产品结构、型号、规格、MOQ、价格、图片的现有契约。
+- 图片 API 复用 file_asset、file_asset_version、扫描 clean 状态和私有读取权限。
+
+这些文件是 PR #2 分支证据，不是 main 已集成事实。实施 PR 必须以 PR #2 最终审查/合并后的真实基线重新对账，不能并行覆盖或复制其实现。
+
+### 2.3 入库申请与产品档案的边界
+
+- `supplier_application_step.draft_payload` 是申请步骤 JSONB。
+- products 步骤当前最低校验为至少一项产品对象且有名称。
+- 提交时形成 revision snapshot。
+- 申请步骤是企业申报证据快照，不是正式产品档案写入。
+- 入库产品步骤可以引用同一 NOMI 分类主数据，但申请快照必须保留提交时的分类代码、版本、名称快照；申请审核/授权流程明确后才允许显式创建或关联正式产品。
+
+## 3. NOMI 一级分类建议（V1）
+
+以下为 NOMI 自有分类体系的一级分类建议，不声称是 GS1/UNSPSC 的官方层级或代码。建议一级编码固定，名称可多语言编辑；二三级由产品运营按实际制造产品扩展。
+
+| NOMI 一级编码 | 一级类别 | 典型二级方向 |
+|---|---|---|
+| N01 | 纺织与面料 | 纱线、针织面料、梭织面料、无纺布 |
+| N02 | 服装与服饰 | 上衣、下装、外套、连体服、工作服、运动服 |
+| N03 | 鞋靴与箱包 | 鞋靴、鞋材、背包、旅行箱、皮具 |
+| N04 | 家纺与家居纺织 | 床品、窗帘、毛巾、地毯、靠垫 |
+| N05 | 家具 | 桌、椅、床、柜、沙发、货架 |
+| N06 | 家居与收纳用品 | 收纳篮、洗衣篮、储物箱、收纳盒 |
+| N07 | 厨房与餐饮用品 | 餐具、厨具、食品容器、厨房工具 |
+| N08 | 塑料与橡胶制品 | 注塑件、吹塑件、塑料容器、管件、橡胶件 |
+| N09 | 金属与五金制品 | 紧固件、冲压件、钣金件、焊接件、铸锻件 |
+| N10 | 机械与设备 | 加工设备、包装设备、输送设备、纺织/食品机械 |
+| N11 | 机械零部件 | 轴承、齿轮、传动件、泵阀、机加工件 |
+| N12 | 电气与电子产品 | 电机、电源、控制器、传感器、电子元件 |
+| N13 | 建筑与装饰材料 | 门窗、地板、瓷砖、卫浴、建筑五金 |
+| N14 | 纸品与包装 | 纸箱、纸袋、彩盒、包装膜、标签、托盘 |
+| N15 | 竹木藤与工艺制品 | 竹篮、藤编、木制品、装饰工艺品 |
+| N16 | 化工与材料 | 树脂、涂料、胶粘剂、工业原料 |
+| N17 | 医疗与实验室用品 | 医疗器械、实验室耗材、防护用品 |
+| N18 | 运动、户外与休闲用品 | 体育器材、户外用品、露营装备 |
+
+### 分类判断规则
+
+1. 按产品本身的功能/用途和稳定产品身份分类，而不是按制造企业行业或材料分类。
+2. 同一产品不同材料通常保持同一分类：棉 T 恤与涤纶 T 恤仍是 T 恤。
+3. 同形异用产品可分到不同分类：家居装饰篮、洗衣篮、工业周转筐不能只按“篮子”外形合并。
+4. 产品成品与零部件分开；产品与加工服务分开；CNC 加工是工艺/服务能力，不是零件分类。
+5. 分类树不能用“材质—工艺—用途”多维属性拼接成树，否则会造成同一产品多处重复。
+6. 不确定分类时允许进入“待分类/需人工整理”工作队列，不允许模型臆造分类代码。
+
+## 4. 分类样例与属性模板
+
+### 4.1 服装
+
+分类示例：
+- 服装 / 上衣 / T 恤、衬衫、Polo 衫
+- 服装 / 外套 / 夹克、大衣、风衣
+- 服装 / 下装 / 长裤、短裤、裙装
+- 服装 / 连体服装 / 连衣裙、连体工作服
+- 服装 / 工作服 / 工装、制服、防护服
+
+建议属性：面料成分、面料类型（针织/梭织/其他）、克重、版型、领型、袖型、适用人群、季节、尺码体系。属性是否必填由具体子类配置。
+
+### 4.2 篮子与收纳
+
+分类示例：
+- 家居收纳 / 家居篮 / 藤篮、编织篮、装饰篮
+- 家居收纳 / 洗衣收纳 / 洗衣篮、脏衣篮
+- 家居收纳 / 储物容器 / 储物箱、收纳盒
+- 工业物流容器 / 周转筐 / 塑料周转筐、金属周转筐
+- 购物收纳 / 购物篮 / 手提购物篮
+
+建议属性：材料、编织/成型方式、结构（有盖/无盖/可折叠）、容量、承重、尺寸、是否可叠放、使用环境。材料可以是 PP、PE、藤、竹、金属等；不因材料改变产品身份。
+
+### 4.3 家具
+
+分类示例：家具 / 椅类 / 餐椅、办公椅、休闲椅；桌类 / 餐桌、办公桌、茶几；柜类 / 衣柜、文件柜、储物柜；架类 / 置物架、展示架、仓储货架。
+
+建议属性：主材质、表面处理、结构方式、承重、尺寸、可拆装、使用场景、适用空间。
+
+### 4.4 塑料、五金和机械
+
+- 塑料制品：材料牌号、成型方式、颜色、尺寸、壁厚、耐温/耐化学性（适用时）。
+- 金属五金：基材、牌号、表面处理、尺寸、公差、强度等级（适用时）。
+- 机械设备：设备类型、加工对象、加工范围、速度/产能（注明单位与周期）、功率、电压、控制方式、外形尺寸。
+
+上述属性是建议模板；必须由真实产品类目负责人审核后配置，不能把示例全部设成强制字段。
+
+## 5. 属性模板的逻辑模型（新增前必须确认缺口）
+
+优先在现有 `gnb_product_category` 和产品表上扩展；不得新建另一套平行产品分类树。
+
+建议的逻辑实体：
+
+### 5.1 `product_attribute_definition`
+
+- `id`
+- `attribute_code`（稳定、不可因翻译变更）
+- `data_type`：text / decimal / integer / boolean / single_select / multi_select / measurement / range / structured
+- `default_label`、`description`
+- `unit_dimension`（长度、质量、体积、面积、功率等，适用时）
+- `is_active`
+- `created_at`、`updated_at`
+
+### 5.2 `product_category_attribute`
+
+将某一版本分类与属性定义关联：
+- `category_id` → `gnb_product_category.id`
+- `attribute_definition_id`
+- `is_required`
+- `is_searchable`
+- `is_filterable`
+- `sort_order`
+- `validation_config JSONB`（范围、精度、长度等受控配置）
+- `default_unit_code`（适用时）
+- `is_variant_level`（属性适用于产品主档还是型号/规格）
+- `valid_from` / `valid_to` 或模板版本
+
+### 5.3 `product_attribute_option`
+
+用于 single_select / multi_select：
+- `attribute_definition_id`
+- `option_code`
+- `sort_order`
+- `is_active`
+- 多语言名称单独维护。
+
+### 5.4 `product_attribute_value`
+
+建议以产品或型号/变体为作用对象，避免无约束 EAV：
+- `product_id`
+- 可选 `model_id` / `variant_id`，并校验归属关系
+- `attribute_definition_id`
+- 按数据类型存储规范化值（numeric / boolean / text / JSONB 之一，不能全部只存字符串）
+- `unit_code`（测量类）
+- `source_kind`：enterprise_entered / imported / derived
+- `created_at`、`updated_at`
+
+唯一性和复合外键必须确保同一属性值只能挂在当前企业产品、正确型号/变体下。产品级、型号级、变体级不可重复冲突；继承/覆盖规则需要在 API 契约中显式定义。
+
+### 5.5 选项和多语言
+
+- 属性代码和选项代码稳定；显示名称按语言翻译。
+- 不把翻译文本作为机器匹配键。
+- 企业自定义属性允许自由名称、值、单位；建议保留现有 `product_variant_specification` 作为兼容入口，并逐步提供“模板属性 + 自定义属性”并存的接口。
+- 不允许将未映射的企业自定义属性静默丢弃或自动改写。
+
+## 6. 产品材料与工艺路线
+
+### 材料
+
+V1 保留 `product.material` 原文本作为历史兼容和摘要展示；后续可增加多材料明细：
+- material code/name（受控材料主数据，可空）
+- 企业原始材料名称/牌号
+- 主材/辅材角色
+- 成分/比例（仅在企业愿意提供时）
+- 表面处理/热处理作为独立字段或属性，不混为材料类别
+- source_kind 和 disclosure_scope
+
+材料主数据不能把特殊牌号强制归入少量固定选项；必须支持企业补充原始名称。
+
+### 产品实际工艺路线
+
+建议新增产品工序步骤实体（逻辑名 `product_process_step`）：
+- `product_id`，可选 `model_id`（仅在型号工艺不同的情况下）
+- `step_order`
+- `process_name`（企业填写，必填）
+- `process_description`（选填）
+- 可选图片/文件资产引用（复用现有私有文件资产流程）
+- `created_at`、`updated_at`
+
+行为：逐项新增、删除、排序；不强制选择 `gnb_process_category`。可以额外提供可选标签帮助检索，但企业输入原文必须保留。工厂工艺能力与产品工艺路线是不同事实，不得互相自动复制。
+
+## 7. 企业可生产产品类型（独立能力声明）
+
+建议逻辑实体 `enterprise_product_capability`：
+- `id`
+- `enterprise_id`
+- `category_id`（引用 NOMI 分类方案中当前有效的类别）
+- 可选 `factory_profile_id`（允许不指定具体工厂）
+- `capability_scope`：self_performed / outsourced / partner_supported / mixed（具体枚举需与现有业务术语统一）
+- `declaration_note`
+- `source_kind` = enterprise_declared
+- `status`：draft / active / withdrawn（平台审核状态另行记录，不能把 active 解释为认证）
+- `declared_at`、`updated_at`
+
+规则：
+- 多分类、多条能力声明。
+- 允许企业自定义补充说明；若分类不存在，走分类申请/整理流程，不创建新的平台标准分类。
+- 工厂关联可选，不强制绑定。
+- 不自动创建 product。
+- 不自动写入 factory_process_capability 或 factory_capacity_record。
+- 不从产能记录反向推断企业已申报该产品类别。
+- 如平台未来提供核查，必须有独立核查记录、证据、执行主体和时间，不能覆盖企业原始声明。
+
+## 8. 分类外部映射与版本
+
+已有 `gnb_product_category.scheme_code/scheme_version/category_code` 可容纳不同分类方案版本；实施前需确认同一表是否能同时承担 NOMI taxonomy 与外部 reference taxonomy。
+
+推荐：
+- NOMI 自有分类：`scheme_code = NOMI`，`scheme_version = v1`。
+- 外部映射单独实体逻辑名 `product_category_external_mapping`：
+  - `nomi_category_id`
+  - `external_scheme`（GS1_GPC / UNSPSC / ETIM）
+  - `external_version`
+  - `external_code`
+  - `external_name_snapshot`
+  - `mapping_type`（exact / broader / narrower / related）
+  - `confidence`（人工确认/机器建议必须区分）
+  - `license_status`、`source_url`、`attribution_text`
+  - `reviewed_by`、`reviewed_at`
+
+映射规则：
+- 一条 NOMI 类别可以有零到多个外部映射。
+- 不能假定不同体系层级一一对应。
+- 保留原始外部 code/version；升级标准版本时新增映射版本或新记录，不覆盖历史。
+- 机器建议只能标为 proposed，人工确认后才成为 approved。
+- 未授权数据仅存最小必要标识/链接，具体字段和描述复制须先由法务/许可审核。
+
+## 9. API 合同建议（非现有接口承诺）
+
+先保持旧接口兼容，新增字段均为可选，完成双读/双写迁移后再计划弃用 category_name：
+
+- `GET /platform/product-categories?parent_id=&scheme_code=&scheme_version=&q=&locale=`
+  - 返回分类树/分页节点、稳定 code、父节点、版本、可选属性模板摘要。
+- `GET /platform/product-categories/{category_id}/attributes?locale=`
+  - 返回属性定义、类型、选项、单位、必填/搜索标记、作用层级。
+- `POST /workbench/products`
+  - 兼容旧 `category_name`；新增可选 `primary_category_id`、`additional_category_ids[]`、`category_confirmed`、`attributes[]`、`materials[]`。
+  - 新字段未提供时保持旧行为，不清空既有企业分类。
+- `PUT /workbench/products/{id}/classification`
+  - 更新平台分类关系和企业自定义分类关系；校验 category scheme/version active，主分类唯一，企业确认语义清晰。
+- `PUT /workbench/products/{id}/attributes`
+  - 按分类模板校验类型/选项/单位；保留自定义规格通道。
+- `PUT /workbench/products/{id}/process-steps`
+  - 接受有序工序列表；process_name 必填；排序稳定；整批保存具备乐观并发控制。
+- `GET/POST/PUT/DELETE /workbench/enterprise-product-capabilities`
+  - 管理企业能力声明，支持可选 factory_id 和撤回；不得联动创建产品。
+- 入库申请 products step 只引用分类并保存版本化快照；提交快照不因分类更新而变化。
+
+错误语义：未知分类/停用分类 422；跨企业资源 404 或统一权限错误；版本冲突 409；模板不匹配 422；未经许可的外部标准导入由后台数据治理流程阻止，不向普通企业 API 暴露写入能力。
+
+## 10. 字典与主数据治理清单
+
+不要建设一个包揽所有自由文本的“万能字典”。按以下类别治理：
+
+| 类型 | 推荐处理 |
+|---|---|
+| 国家/行政区 | 统一参考主数据，记录标准/版本 |
+| 语言 | BCP 47 语言标签 |
+| 币种 | ISO 4217 代码；金额仍需明确精度 |
+| 计量单位 | UCUM 或明确选择的单位代码体系；单位维度和换算规则集中管理 |
+| 产品分类 | NOMI taxonomy + 外部映射 |
+| 行业分类 | 独立行业方案和版本 |
+| 材料 | 受控材料词表 + 企业原始材料/牌号 |
+| 属性数据类型 | 系统枚举，不让管理员任意改写底层类型 |
+| 属性选项 | 按属性定义配置，支持多语言 |
+| 包装类型 | 受控选项 + 企业补充 |
+| 工厂工艺能力 | 继续使用 `gnb_process_category`，允许后续版本化 |
+| 产品实际工序 | 企业自由填写的步骤，不是字典强制选择 |
+| 设备类别 | 受控建议值 + 自由补充原始名称 |
+| 产能单位/周期 | 单位主数据 + 周期枚举，保留历史原始值 |
+| 产品型号/规格 | 企业自定义，不设平台全局字典 |
+| 品牌/产品名称 | 企业原始数据，不强制统一字典 |
+| 质量/认证类型 | 独立资质/标准主数据，必须区分证书类型与证书事实 |
+
+对 main 当前是否存在通用 sys_dict 表的结论只能写“本轮代码搜索未命中 sys_dict/dict_type 的建表定义”，不能将搜索零命中等同于全仓库不存在字典能力。实施前需按迁移文件、seed、API、UI 做全量盘点。
+
+## 11. 推荐实施顺序
+
+### Gate 0 — 基线冻结
+- 等 PR #2 完成独立审查/集成决策。
+- 在实际合并后的 main SHA 重新核对产品 API、配置 API、产品页、媒体 API。
+- 导出当前分类、产品关系和企业自定义分类数量；备份并确认回滚策略。
+- 本 Gate 未通过，不开始迁移。
+
+### Gate 1 — 分类主数据
+- 建立 NOMI scheme/version。
+- 准备 18 个一级类及审核后的二/三级目录。
+- 建立多语言名称、有效状态、父子关系、稳定编码。
+- 先以 seed/导入预览方式验收，不在生产自动覆盖。
+
+### Gate 2 — 属性模板
+- 建立属性定义、分类关联、选项、多语言、单位/维度、属性值。
+- 先上线服装、篮子/收纳、家具、塑料、五金、机械六类模板。
+- 旧 product.material 和 product_variant_specification 保持可读写。
+
+### Gate 3 — 能力声明与工艺路线
+- 增加企业可生产产品类型声明。
+- 增加产品实际工艺路线。
+- 明确能力、产品、工艺、产能之间没有自动互转。
+
+### Gate 4 — API/UI
+- 分类树选择替代纯文本分类输入，但保留企业自定义分类。
+- 分类变化时加载对应模板。
+- 支持企业自定义属性、材料、工序步骤。
+- 入库申请复用分类选择器，但仍保存独立申请快照。
+- 不改变现有图片 upload-intent、扫描 clean、资产版本和权限流程。
+
+### Gate 5 — 数据迁移和验收
+- 先 dry-run 统计历史 category_name 到 NOMI 类别的匹配。
+- 只自动迁移高置信、无歧义映射；其他进入人工确认。
+- 保留原 category_name 和企业分类关系，禁止破坏性清洗。
+- PostgreSQL 16 集成测试、租户隔离测试、API contract、前端交互和 E2E 全通过后再申请合并。
+- 生产迁移、部署必须单独审批。
+
+## 12. 验收场景
+
+必须覆盖以下产品/企业案例：
+
+1. 棉 T 恤与涤纶 T 恤：同一产品分类，不同材料属性。
+2. 针织 T 恤与梭织衬衫：分类和属性模板不同。
+3. 藤编家居篮、PP 洗衣篮、塑料工业周转筐：用途不同，分类不同，材料不决定主分类。
+4. 木餐椅与金属办公椅：家具子类/用途区分，材料为属性。
+5. 注塑零件与塑料储物篮：成品身份不同。
+6. CNC 加工件：产品按零件功能分类，CNC 加工作为工序或工厂能力。
+7. 一家企业可申报多种可生产类别，不上传产品档案也可完成能力声明。
+8. 一项能力声明可不绑定工厂，也可选择关联工厂。
+9. 企业新增工序名称、拖动排序、删除步骤；原文不被字典替换。
+10. 企业自定义规格与模板属性并存，不丢失旧数据。
+11. 分类版本更新后，历史申请快照仍保留原始 code/version/name。
+12. 跨企业产品、工厂、型号、属性值 ID 访问被拒绝。
+13. 未授权外部分类数据不会进入公开目录或被批量导出。
+14. 图片继续走既有私有资产、扫描、版本和访问控制。
+
+## 13. 当前明确不做
+
+- 不在本设计 PR 中添加 Alembic migration。
+- 不自动导入 GS1/UNSPSC/ETIM 全量数据。
+- 不将产品属性模板做成企业可随意修改底层 schema 的动态 SQL。
+- 不强制企业填写所有技术参数。
+- 不用工厂工艺能力字典代替产品工艺路线。
+- 不自动由能力声明生成产品。
+- 不把企业申报描述为 NOMI 认证。
+- 不改变图片文件资产、安全扫描和授权逻辑。
+- 不合并 PR #2 或修改 main。
+
+## 14. 需要审查人确认的决策点
+
+1. 是否接受 `gnb_product_category` 继续作为 NOMI 与外部分类方案的统一分类节点表，NOMI 使用独立 scheme_code/version；还是外部标准只在 mapping 表保存？
+2. 产品 V1 是否严格只允许一个主分类，辅助分类是否暂缓？
+3. 产品属性值是否采用强类型列 + attribute_definition，而不是纯 JSONB EAV？
+4. 企业可生产产品类型是否允许关联多个工厂、并支持不关联工厂？
+5. 产品工艺路线是否允许按型号覆盖产品默认路线？
+6. 外部标准数据许可审查由谁批准、如何记录证据？
+
+这些决策必须在实施 PR 前明确；未决时采用保守兼容默认值，不阻断现有产品创建流程。
