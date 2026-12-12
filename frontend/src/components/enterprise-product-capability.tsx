@@ -1,22 +1,28 @@
 "use client";
 
 import { Alert, Button, Input, List, Select, Space, Tag, Typography } from "antd";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { ProductCategorySelect } from "@/components/product-category-select";
 import {
   CAPABILITY_DISCLAIMER,
   CAPABILITY_SCOPE_LABELS,
+  canPersistCategory,
   categoryPathLabel,
+  categoryPersistBlockReason,
   createCapabilityDeclaration,
   type CapabilityScope,
+  type CategorySourceKind,
   type NomiCategory,
   type ProductCapabilityDeclaration,
 } from "@/lib/product-taxonomy";
 
 interface EnterpriseProductCapabilityProps {
+  /** 当前企业；变化时必须清空草稿，否则会把 A 企业的申报显示到 B 企业（UI-RV-01）。 */
+  enterpriseId?: string | null;
   categories: NomiCategory[];
   sourceLabel?: string;
+  source?: CategorySourceKind;
   canWrite: boolean;
   factories?: { factory_id: string; profile_name: string }[];
 }
@@ -24,14 +30,38 @@ interface EnterpriseProductCapabilityProps {
 /**
  * 企业可生产产品类型：独立能力声明区块，与产品档案分开。
  * 声明不自动创建产品，不写入工厂工艺能力/产能，也不代表平台核验。
+ *
+ * 草稿归属必须绑定企业：父级已用 `key={enterpriseId}` 强制重挂，这里再用 effect 兜底，
+ * 两道都保留是因为父级一旦去掉 key（例如改成条件渲染），草稿会静默串台且很难发现。
  */
-export function EnterpriseProductCapability({ categories, sourceLabel, canWrite, factories = [] }: EnterpriseProductCapabilityProps) {
+export function EnterpriseProductCapability({
+  enterpriseId,
+  categories,
+  sourceLabel,
+  source,
+  canWrite,
+  factories = [],
+}: EnterpriseProductCapabilityProps) {
   const [declarations, setDeclarations] = useState<ProductCapabilityDeclaration[]>([]);
   const [categoryCode, setCategoryCode] = useState<string | null>(null);
   const [scope, setScope] = useState<CapabilityScope>("self_performed");
   const [note, setNote] = useState("");
   const [factoryId, setFactoryId] = useState<string | undefined>(undefined);
   const [feedback, setFeedback] = useState("");
+  const boundEnterprise = useRef<string | null | undefined>(enterpriseId);
+
+  useEffect(() => {
+    if (boundEnterprise.current === enterpriseId) return;
+    boundEnterprise.current = enterpriseId;
+    setDeclarations([]);
+    setCategoryCode(null);
+    setScope("self_performed");
+    setNote("");
+    setFactoryId(undefined);
+    setFeedback("");
+  }, [enterpriseId]);
+
+  const persistBlocked = source ? !canPersistCategory(source) : false;
 
   function addDeclaration() {
     if (!categoryCode) {
@@ -62,12 +92,22 @@ export function EnterpriseProductCapability({ categories, sourceLabel, canWrite,
         <Tag color="default">独立申报区块</Tag>
       </div>
       {canWrite ? (
+        persistBlocked ? (
+          <Alert
+            className="capability-persist-blocked"
+            type="error"
+            showIcon
+            message="NOMI 分类暂不可用于企业能力申报"
+            description={source ? categoryPersistBlockReason(source) : ""}
+          />
+        ) : (
         <div className="capability-form">
           <ProductCategorySelect
             categories={categories}
             value={categoryCode}
             onChange={setCategoryCode}
             sourceLabel={sourceLabel}
+            source={source}
             idPrefix="capability-category"
           />
           <div className="capability-grid">
@@ -95,6 +135,7 @@ export function EnterpriseProductCapability({ categories, sourceLabel, canWrite,
             <Typography.Text className="page-note">能力声明接口尚未就绪，添加仅在本页草稿中生效。</Typography.Text>
           </Space>
         </div>
+        )
       ) : <Typography.Text type="secondary">当前账号为查看者，不能申报企业可生产产品类型。</Typography.Text>}
       {feedback && <Alert type="warning" showIcon message={feedback} />}
       <List

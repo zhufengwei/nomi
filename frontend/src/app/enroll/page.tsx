@@ -14,6 +14,7 @@ import { ProductCategorySelect } from "@/components/product-category-select";
 import {
   NOMI_TAXONOMY_FIXTURE,
   TAXONOMY_SOURCE_LABEL,
+  canPersistCategory,
   categoryPathLabel,
   loadProductTaxonomy,
   type CategorySourceKind,
@@ -375,7 +376,24 @@ export default function EnrollmentPage() {
         if (["quantity"].includes(key)) return [key, value.trim() ? Number(value) : null];
         return [key, value.trim() || null];
       })));
-    if (activeStep === "products") payload.products = cleanRows("products", "product_name");
+    if (activeStep === "products") {
+      const rows = cleanRows("products", "product_name");
+      if (canPersistCategory(taxonomy.source)) {
+        payload.products = rows;
+      } else {
+        /**
+         * 硬门禁（UI-RV-04）：契约样例/未发布分类的 code 与 version 不得进入申请 revision 快照，
+         * 否则复审方会误以为平台已发布该编码。样例路径名称一并清除，企业自定义文本保留。
+         */
+        const fixtureLabels = new Set(
+          NOMI_TAXONOMY_FIXTURE.map((item) => categoryPathLabel(item.code, NOMI_TAXONOMY_FIXTURE)),
+        );
+        payload.products = rows.map((row) => {
+          const fromFixture = typeof row.category_name === "string" && fixtureLabels.has(row.category_name);
+          return { ...row, category_code: null, category_version: null, ...(fromFixture ? { category_name: null } : {}) };
+        });
+      }
+    }
     if (activeStep === "equipment_capacity") {
       payload.equipment = cleanRows("equipment", "equipment_name");
       payload.capacity_records = cleanRows("capacity_records", "quantity");
@@ -640,6 +658,7 @@ export default function EnrollmentPage() {
                             onLegacyChange={(value) => patch({ category_name: value, category_code: "", category_version: "" })}
                             disabled={!editable}
                             sourceLabel={TAXONOMY_SOURCE_LABEL[taxonomy.source]}
+                            source={taxonomy.source}
                             idPrefix={`enroll-category-${index}`}
                           />
                         </div>

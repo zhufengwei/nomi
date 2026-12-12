@@ -9,6 +9,10 @@
  * 这里的分类与属性模板是**契约样例（contract fixture）**，不是生产主数据：
  * 后端 `GET /platform/product-categories` 与属性模板接口就绪后，由 client 层替换数据源，
  * UI 必须把 `source` 明确显示出来，禁止把 fixture 当线上数据。
+ *
+ * 样例节点已逐条对照 PR #18 规范（N01–N18 口径、裁定 A/C/D/G）核对：
+ * 材料与工艺只作属性；装配件归 N11；待评审的物流器具不分配编码也不可选中。
+ * 单选样例见 `tests/product-taxonomy-spec.test.mts`，改动样例前先改那份对照表。
  */
 
 export type AttributeDataType =
@@ -64,6 +68,67 @@ export const TAXONOMY_SOURCE_LABEL: Record<CategorySourceKind, string> = {
   not_published: "平台分类体系尚未发布（taxonomy not published）",
 };
 
+/**
+ * 分类写入门禁（finding UI-RV-03/04）。
+ *
+ * 只有 `source === "api"` 的分类才是平台已发布的正式分类。契约样例与「尚未发布」
+ * 都不得写入产品档案 `category_name`，也不得进入入库申请的 revision 快照 ——
+ * 否则样例数据会变成持久业务数据，复审方还会误以为平台已发布该编码。
+ * 这里给出单一判定函数，产品中心与入库申请必须共用，禁止各自写一套条件。
+ */
+const CATEGORY_PERSIST_BLOCK_REASON: Record<CategorySourceKind, string> = {
+  api: "",
+  contract_fixture:
+    "平台分类接口未就绪，当前分类来自本地契约样例（非生产主数据），不能作为正式分类写入产品档案或入库快照。请改用企业自定义分类，或等平台分类发布后再选择。",
+  not_published:
+    "平台分类体系尚未发布，所选分类没有正式编码，不能写入产品档案或入库快照。请改用企业自定义分类，或等平台发布 NOMI v1 分类后再选择。",
+};
+
+export function canPersistCategory(source: CategorySourceKind): boolean {
+  return source === "api";
+}
+
+/** 不能写入时的原因文案；可写时返回空串。 */
+export function categoryPersistBlockReason(source: CategorySourceKind): string {
+  return CATEGORY_PERSIST_BLOCK_REASON[source];
+}
+
+/**
+ * 选择 NOMI 分类后保存会覆盖既有企业自定义分类的提示（finding UI-RV-02）。
+ *
+ * base 后端 `PUT /workbench/products/{id}` 在带 `category_name` 时是先 DELETE 全部
+ * `product_enterprise_category` 再写入，因此选 NOMI 路径保存 = 企业原分类被替换。
+ * 后端双字段契约未就绪前，前端必须给出可确认的显式提示，不能静默覆盖。
+ * 返回 null 表示无需确认（没选 NOMI 分类、或原有分类为空、或改动后与现状一致）。
+ */
+export interface CategoryOverwriteWarning {
+  replaces: string[];
+  next_label: string;
+  detail: string;
+  confirm_text: string;
+}
+
+export function categoryOverwriteWarning(
+  existingCategoryNames: string[],
+  nextCode: string | null | undefined,
+  categories: NomiCategory[] = NOMI_TAXONOMY_FIXTURE,
+): CategoryOverwriteWarning | null {
+  const nextLabel = categoryPathLabel(nextCode, categories);
+  if (!nextLabel) return null;
+  const replaces = existingCategoryNames.map((item) => item.trim()).filter(Boolean);
+  if (!replaces.length) return null;
+  if (replaces.length === 1 && replaces[0] === nextLabel) return null;
+  return {
+    replaces,
+    next_label: nextLabel,
+    detail:
+      `保存后会以 NOMI 分类「${nextLabel}」替换当前企业自定义分类「${replaces.join("、")}」。` +
+      "原因是现有产品保存接口只接受一个兼容分类名称，写入时会先清空企业自定义分类关联；" +
+      "后端双字段契约（保留原分类 + 关联正式分类）尚未就绪，本页无法同时保留两者。",
+    confirm_text: "确认替换并保存",
+  };
+}
+
 /** 一级分类：与设计文档 §3 的 N01–N18 一致。 */
 const TOP_LEVEL: { code: string; name: string }[] = [
   { code: "N01", name: "纺织与面料" },
@@ -86,8 +151,17 @@ const TOP_LEVEL: { code: string; name: string }[] = [
   { code: "N18", name: "运动、户外与休闲用品" },
 ];
 
-/** 二级/三级仅覆盖本轮验收需要的样例方向，其余留给产品运营扩展。 */
+/**
+ * 二级/三级样例：逐条对照 PR #18 `docs/product/NOMI_PRODUCT_TAXONOMY_AND_ATTRIBUTE_MODEL_V1.md`
+ * §3.3 裁定 A/C/D/G 与 §4.1–4.4。要点：
+ * - 材料（藤/PP/金属）与工艺（注塑/冲压/CNC）**只作属性**，不得成为分类节点名；
+ * - 家居收纳编织成品归 N06，工艺摆件才归 N15（裁定 A 反例）；
+ * - 装配进上游产品、无独立终端用途的卡扣/支架/轴归 N11，不按材料拆到 N08/N09（裁定 D ③、G）；
+ * - 独立零售的五金成品（门锁合页）归 N09，装配用合页归 N11（同形异用，裁定 G 例）；
+ * - 规范未批准的子类不补造编码，宁可留空（见 TAXONOMY_PENDING_REVIEW）。
+ */
 const SUB_LEVEL: { code: string; name: string; parent_code: string }[] = [
+  // 服装 N02 —— §4.1
   { code: "N02-01", name: "上衣", parent_code: "N02" },
   { code: "N02-01-01", name: "T 恤", parent_code: "N02-01" },
   { code: "N02-01-02", name: "衬衫", parent_code: "N02-01" },
@@ -95,25 +169,62 @@ const SUB_LEVEL: { code: string; name: string; parent_code: string }[] = [
   { code: "N02-02-01", name: "夹克", parent_code: "N02-02" },
   { code: "N02-03", name: "下装", parent_code: "N02" },
   { code: "N02-03-01", name: "长裤", parent_code: "N02-03" },
+  // 家具 N05 —— §4.3
   { code: "N05-01", name: "椅类", parent_code: "N05" },
   { code: "N05-01-01", name: "餐椅", parent_code: "N05-01" },
   { code: "N05-01-02", name: "办公椅", parent_code: "N05-01" },
   { code: "N05-02", name: "桌类", parent_code: "N05" },
+  // 家居与收纳 N06 —— §4.2 + 裁定 A：藤编/PP 洗衣篮、家用塑料收纳盒都归本族
   { code: "N06-01", name: "家居篮", parent_code: "N06" },
   { code: "N06-01-01", name: "藤编家居篮", parent_code: "N06-01" },
   { code: "N06-02", name: "洗衣收纳", parent_code: "N06" },
   { code: "N06-02-01", name: "洗衣篮", parent_code: "N06-02" },
   { code: "N06-03", name: "储物容器", parent_code: "N06" },
   { code: "N06-03-01", name: "储物箱", parent_code: "N06-03" },
-  { code: "N08-01", name: "注塑与成型件", parent_code: "N08" },
-  { code: "N08-01-01", name: "注塑件", parent_code: "N08-01" },
-  { code: "N09-02", name: "冲压与钣金件", parent_code: "N09" },
-  { code: "N09-02-01", name: "冲压件", parent_code: "N09-02" },
+  { code: "N06-03-02", name: "收纳盒", parent_code: "N06-03" },
+  { code: "N06-04", name: "购物收纳", parent_code: "N06" },
+  { code: "N06-04-01", name: "购物篮", parent_code: "N06-04" },
+  // 塑料与橡胶 N08 —— 裁定 D ③ + G 例：仅收用途单一、无更具体用途族的材料型成品
+  { code: "N08-01", name: "日用塑料容器", parent_code: "N08" },
+  { code: "N08-01-01", name: "塑料水桶", parent_code: "N08-01" },
+  { code: "N08-02", name: "日用塑料配件", parent_code: "N08" },
+  { code: "N08-02-01", name: "塑料衣架", parent_code: "N08-02" },
+  // 金属与五金 N09 —— 仅收独立零售五金成品；装配件不得归本族
+  { code: "N09-01", name: "建筑与家具五金", parent_code: "N09" },
+  { code: "N09-01-01", name: "金属合页（独立零售）", parent_code: "N09-01" },
+  { code: "N09-02", name: "零售紧固件", parent_code: "N09" },
+  { code: "N09-02-01", name: "紧固件零售包", parent_code: "N09-02" },
+  // 机械设备 N10
   { code: "N10-01", name: "加工设备", parent_code: "N10" },
   { code: "N10-01-01", name: "数控加工设备", parent_code: "N10-01" },
-  { code: "N15-01", name: "竹木藤制品", parent_code: "N15" },
-  { code: "N15-01-01", name: "藤编收纳", parent_code: "N15-01" },
+  // 机械零部件 N11 —— 裁定 G：材料与工艺只作属性，节点名不得带工艺
+  { code: "N11-01", name: "连接与固定件", parent_code: "N11" },
+  { code: "N11-01-01", name: "卡扣", parent_code: "N11-01" },
+  { code: "N11-02", name: "结构支撑件", parent_code: "N11" },
+  { code: "N11-02-01", name: "支架", parent_code: "N11-02" },
+  { code: "N11-03", name: "传动件", parent_code: "N11" },
+  { code: "N11-03-01", name: "轴类零件", parent_code: "N11-03" },
+  { code: "N11-04", name: "标准紧固件", parent_code: "N11" },
+  { code: "N11-04-01", name: "装配用标准紧固件", parent_code: "N11-04" },
+  // 竹木藤与工艺制品 N15 —— 只收工艺摆件成品；家居收纳编织成品归 N06
+  { code: "N15-01", name: "工艺摆件", parent_code: "N15" },
+  { code: "N15-01-01", name: "藤编摆件", parent_code: "N15-01" },
 ];
+
+/**
+ * 待运营评审占位子类。
+ *
+ * 规范 §3.3-裁定 C 与 §12 第 5 条要求：工业周转筐/物料箱这类可重复使用物流器具，
+ * V1 只在 N14 下设**待运营评审占位**，不分配正式编码、不进种子目录、不可检索、
+ * 不供企业入库选择。因此它**不进入分类树**，也不能被包装成一个 N14-xx 编码：
+ * 这里只保留可展示的规则说明，供界面提示与测试断言「不可选择」。
+ */
+export const TAXONOMY_PENDING_REVIEW = [{
+  parent_code: "N14",
+  parent_label: "纸品与包装",
+  label: "工业周转筐（塑料/金属物料箱）",
+  reason: "规范 §3.3-裁定 C / §12 第 5 条：可重复使用物流器具在 V1 仅设待运营评审占位子类，不分配正式编码、不进种子目录、不可作为可检索主分类，也不供企业入库选择；评审通过前此类产品进待分类队列。",
+}] as const;
 
 export const NOMI_TAXONOMY_FIXTURE: NomiCategory[] = [
   ...TOP_LEVEL.map((item) => ({ ...item, parent_code: null, scheme_code: "NOMI" as const, scheme_version: "v1" as const, is_active: true })),
@@ -193,20 +304,52 @@ const ATTRIBUTE_TEMPLATES: Record<string, ProductAttributeDefinition[]> = {
     ] },
   ],
   "N08-01-01": [
-    { attribute_code: "material_grade", label: "材料牌号", data_type: "text", required: true, description: "如 PP-H、ABS-757" },
+    { attribute_code: "material_grade", label: "材料牌号", data_type: "text", required: true, description: "如 PP-H、HDPE；材料是属性，不决定分类" },
     { attribute_code: "forming", label: "成型方式", data_type: "single_select", required: true, options: [
       { value: "injection", label: "注塑" }, { value: "blow", label: "吹塑" }, { value: "other", label: "其他" },
     ] },
+    { attribute_code: "volume", label: "容量", data_type: "measurement", required: false, unit: "L" },
     { attribute_code: "wall_thickness", label: "壁厚", data_type: "measurement", required: false, unit: "mm" },
     { attribute_code: "heat_resistance", label: "耐温", data_type: "measurement", required: false, unit: "°C" },
     { attribute_code: "color", label: "颜色", data_type: "text", required: false },
   ],
-  "N09-02-01": [
+  "N09-01-01": [
     { attribute_code: "base_material", label: "基材", data_type: "text", required: true },
-    { attribute_code: "grade", label: "牌号", data_type: "text", required: false },
     { attribute_code: "surface", label: "表面处理", data_type: "text", required: false },
+    { attribute_code: "size", label: "尺寸", data_type: "text", required: false, description: "长×宽×高或规格型号，保留企业原始写法" },
     { attribute_code: "tolerance", label: "公差", data_type: "measurement", required: false, unit: "mm" },
     { attribute_code: "strength_grade", label: "强度等级", data_type: "text", required: false },
+  ],
+  "N11-01-01": [
+    { attribute_code: "material", label: "材料", data_type: "single_select", required: true, description: "材料只作属性：PP/PA 不改变分类归属", options: [
+      { value: "pp", label: "PP" }, { value: "pa", label: "PA" }, { value: "pom", label: "POM" }, { value: "other", label: "其他" },
+    ] },
+    { attribute_code: "forming", label: "成型工艺", data_type: "single_select", required: false, description: "工艺只作属性，不形成分类节点", options: [
+      { value: "injection", label: "注塑" }, { value: "machining", label: "机加工" }, { value: "other", label: "其他" },
+    ] },
+    { attribute_code: "tolerance", label: "公差", data_type: "measurement", required: false, unit: "mm" },
+    { attribute_code: "color", label: "颜色", data_type: "text", required: false },
+  ],
+  "N11-02-01": [
+    { attribute_code: "material", label: "材料", data_type: "single_select", required: true, description: "金属/塑料只作属性，不改变分类归属", options: [
+      { value: "steel", label: "钢" }, { value: "stainless", label: "不锈钢" }, { value: "aluminum", label: "铝" }, { value: "plastic", label: "塑料" },
+    ] },
+    { attribute_code: "forming", label: "成型工艺", data_type: "single_select", required: false, description: "冲压/焊接/机加工均为工艺属性", options: [
+      { value: "stamping", label: "冲压" }, { value: "welding", label: "焊接" }, { value: "machining", label: "机加工" },
+    ] },
+    { attribute_code: "surface", label: "表面处理", data_type: "text", required: false },
+    { attribute_code: "tolerance", label: "公差", data_type: "measurement", required: false, unit: "mm" },
+  ],
+  "N11-03-01": [
+    { attribute_code: "material", label: "材料", data_type: "single_select", required: true, options: [
+      { value: "steel", label: "钢" }, { value: "stainless", label: "不锈钢" }, { value: "aluminum", label: "铝" },
+    ] },
+    { attribute_code: "machining", label: "加工工艺", data_type: "single_select", required: false, description: "车削/磨削是工艺属性；加工服务本身不进入产品分类", options: [
+      { value: "turning", label: "车削" }, { value: "milling", label: "铣削" }, { value: "grinding", label: "磨削" },
+    ] },
+    { attribute_code: "diameter", label: "直径", data_type: "measurement", required: false, unit: "mm" },
+    { attribute_code: "tolerance", label: "公差", data_type: "measurement", required: false, unit: "mm" },
+    { attribute_code: "hardness", label: "硬度", data_type: "text", required: false },
   ],
   "N10-01-01": [
     { attribute_code: "equipment_type", label: "设备类型", data_type: "text", required: true },

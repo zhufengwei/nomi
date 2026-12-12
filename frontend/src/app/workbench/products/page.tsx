@@ -18,8 +18,12 @@ import {
   NOMI_TAXONOMY_FIXTURE,
   TAXONOMY_SOURCE_LABEL,
   attributeTemplateFor,
+  canPersistCategory,
+  categoryOverwriteWarning,
   categoryPathLabel,
+  categoryPersistBlockReason,
   loadProductTaxonomy,
+  type CategoryOverwriteWarning,
   type CategorySourceKind,
   type NomiCategory,
   type ProcessStep,
@@ -159,6 +163,8 @@ export default function ProductsPage() {
   });
   const [createCategoryCode, setCreateCategoryCode] = useState<string | null>(null);
   const [editCategoryCode, setEditCategoryCode] = useState<string | null>(null);
+  /** 待确认的「选 NOMI 分类会替换企业原分类」提示（UI-RV-02），非空时弹确认框。 */
+  const [pendingOverwrite, setPendingOverwrite] = useState<CategoryOverwriteWarning | null>(null);
   const [createAttributes, setCreateAttributes] = useState<Record<string, string>>({});
   const [editAttributes, setEditAttributes] = useState<Record<string, string>>({});
   const [detailCategoryCode, setDetailCategoryCode] = useState<string | null>(null);
@@ -232,6 +238,11 @@ export default function ProductsPage() {
       message.warning("请选择 NOMI 主分类，或填写企业自定义分类");
       return;
     }
+    // 硬门禁（UI-RV-03）：契约样例/未发布分类不得写入正式档案，即便界面被绕过。
+    if (createCategoryCode && !canPersistCategory(taxonomy.source)) {
+      message.warning(categoryPersistBlockReason(taxonomy.source));
+      return;
+    }
     setCreateLoading(true);
     try {
       const categorySnapshot = createCategoryCode
@@ -294,6 +305,25 @@ export default function ProductsPage() {
       message.warning("请选择 NOMI 主分类，或保留企业自定义分类");
       return;
     }
+    if (editCategoryCode && !canPersistCategory(taxonomy.source)) {
+      message.warning(categoryPersistBlockReason(taxonomy.source));
+      return;
+    }
+    // UI-RV-02：选 NOMI 分类保存会替换企业原分类（后端先 DELETE 再写入），必须显式确认。
+    const overwrite = categoryOverwriteWarning(
+      detail.categories.map((item) => item.category_name),
+      editCategoryCode,
+      taxonomy.categories,
+    );
+    if (overwrite) {
+      setPendingOverwrite(overwrite);
+      return;
+    }
+    await persistProductBasics(false);
+  }
+
+  async function persistProductBasics(replacedLegacyCategory: boolean) {
+    if (!selectedEnterpriseId || !detail) return;
     setEditLoading(true);
     try {
       const categorySnapshot = editCategoryCode
@@ -315,11 +345,16 @@ export default function ProductsPage() {
       });
       setEditOpen(false);
       setEditContextEnterpriseId(null);
+      setPendingOverwrite(null);
       setEditCategoryCode(null);
       setEditAttributes({});
       await loadProducts(selectedEnterpriseId);
       await openProduct(detail.product_id);
-      message.success("产品基本资料已更新（仅保存兼容分类名称，NOMI 分类代码/版本未写入）");
+      message.success(
+        replacedLegacyCategory
+          ? "产品基本资料已更新：已按确认结果把分类替换为所选 NOMI 分类路径（企业原自定义分类关联已被覆盖）"
+          : "产品基本资料已更新（仅保存兼容分类名称，NOMI 分类代码/版本未写入）",
+      );
     } catch (reason) {
       message.error(apiErrorMessage(reason));
     } finally {
@@ -817,9 +852,13 @@ export default function ProductsPage() {
         />
       </div>
       <div className="content-panel">
+        {/* key 用企业 ID：WorkbenchShell 切换企业时不会重挂 children，能力声明草稿会串到下一家企业（UI-RV-01）。 */}
         <EnterpriseProductCapability
+          key={selectedEnterpriseId || "no-enterprise"}
+          enterpriseId={selectedEnterpriseId || null}
           categories={taxonomy.categories}
           sourceLabel={TAXONOMY_SOURCE_LABEL[taxonomy.source]}
+          source={taxonomy.source}
           canWrite={canWrite}
           factories={factories}
         />
@@ -851,6 +890,7 @@ export default function ProductsPage() {
                 onChange={(code) => { setDetailCategoryCode(code); setDetailAttributes({}); }}
                 disabled={!canWrite}
                 sourceLabel={TAXONOMY_SOURCE_LABEL[taxonomy.source]}
+                source={taxonomy.source}
                 idPrefix={`detail-category-${detail.product_id}`}
               />
               <ProductAttributeTemplate
@@ -1088,6 +1128,26 @@ export default function ProductsPage() {
         </div>
         <Typography.Paragraph className="page-note">上传后必须通过安全扫描才可绑定和展示。图片由企业自主提交，不代表平台核验产品真实性。</Typography.Paragraph>
       </Modal>
+      <Modal
+        title="确认替换企业自定义分类"
+        open={Boolean(pendingOverwrite)}
+        onCancel={() => setPendingOverwrite(null)}
+        onOk={() => void persistProductBasics(true)}
+        okText={pendingOverwrite?.confirm_text || "确认替换并保存"}
+        cancelText="取消，保留原分类"
+        confirmLoading={editLoading}
+        okButtonProps={{ danger: true }}
+        width={560}
+      >
+        <Typography.Paragraph className="category-overwrite-warning">
+          {pendingOverwrite?.detail}
+        </Typography.Paragraph>
+        <Typography.Paragraph className="page-note">
+          若需同时保留企业原分类与平台分类，请等后端支持「原分类 + NOMI 关联」双字段后再操作；本页不会调用未就绪的
+          <code> PUT /workbench/products/&#123;id&#125;/classification </code>
+          接口。
+        </Typography.Paragraph>
+      </Modal>
       <Modal title="新建产品档案" open={createOpen && createContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setCreateOpen(false); setCreateContextEnterpriseId(null); }} onOk={() => void createProduct()} confirmLoading={createLoading} okText="创建产品" width={620}>
         <div className="invite-field"><Typography.Text strong>产品名称</Typography.Text><Input value={createName} onChange={(event) => setCreateName(event.target.value)} maxLength={300} /></div>
         <ProductCategorySelect
@@ -1097,6 +1157,7 @@ export default function ProductsPage() {
           legacyValue={createCategory}
           onLegacyChange={setCreateCategory}
           sourceLabel={TAXONOMY_SOURCE_LABEL[taxonomy.source]}
+          source={taxonomy.source}
           idPrefix="create-category"
           writebackPending
         />
@@ -1125,6 +1186,7 @@ export default function ProductsPage() {
           legacyValue={editCategory}
           onLegacyChange={setEditCategory}
           sourceLabel={TAXONOMY_SOURCE_LABEL[taxonomy.source]}
+          source={taxonomy.source}
           idPrefix="edit-category"
           writebackPending
         />

@@ -4,8 +4,12 @@ import { Alert, Button, Input, Space, TreeSelect, Typography } from "antd";
 
 import {
   buildCategoryTree,
+  canPersistCategory,
   categoryPathLabel,
+  categoryPersistBlockReason,
   legacyCategoryCompat,
+  TAXONOMY_PENDING_REVIEW,
+  type CategorySourceKind,
   type NomiCategory,
 } from "@/lib/product-taxonomy";
 import { CATEGORY_WRITEBACK_BADGE, CATEGORY_WRITEBACK_NOTICE } from "@/lib/product-save-payload";
@@ -19,6 +23,11 @@ interface ProductCategorySelectProps {
   onLegacyChange?: (value: string) => void;
   disabled?: boolean;
   sourceLabel?: string;
+  /**
+   * 分类数据源。非 `api` 时（契约样例 / 尚未发布）选择器直接禁用 ——
+   * 样例分类不可写入正式档案，允许选中只会把用户带进「选了也存不了」的死角。
+   */
+  source?: CategorySourceKind;
   idPrefix?: string;
   /**
    * 当调用方仍只能提交兼容分类名称（NOMI code/version 写入端点未就绪）时置为
@@ -39,12 +48,25 @@ export function ProductCategorySelect({
   onLegacyChange,
   disabled,
   sourceLabel,
+  source,
   idPrefix = "product-category",
   writebackPending = false,
 }: ProductCategorySelectProps) {
   const treeData = buildCategoryTree(categories);
   const selectedPath = categoryPathLabel(value, categories);
   const legacy = legacyCategoryCompat(legacyValue, categories);
+  const persistBlocked = source ? !canPersistCategory(source) : false;
+  const blockedReason = source ? categoryPersistBlockReason(source) : "";
+  /**
+   * 把下拉挂到当前容器（抽屉/弹窗）而不是 body：
+   * 窄抽屉里 select 靠近底部时，body 定位的下拉会被视口边缘逼成向上翻转、
+   * 直接压在 trigger 上，列表首屏被自身输入框遮住（P3，真实用户也难点）。
+   * 挂到容器内后下拉跟随容器滚动，也不会被视口边界裁切。
+   */
+  const popupContainer = (node: HTMLElement | null) => {
+    const host = node?.closest(".ant-drawer-body, .ant-modal-body, .ant-modal-content, .ant-modal-wrap");
+    return (host as HTMLElement | null) || document.body;
+  };
 
   return (
     <div className="product-category-select">
@@ -62,10 +84,21 @@ export function ProductCategorySelect({
           virtual={false}
           treeNodeFilterProp="title"
           allowClear
-          disabled={disabled}
-          placeholder="按 NOMI 分类树选择"
+          listHeight={240}
+          getPopupContainer={popupContainer}
+          disabled={disabled || persistBlocked}
+          placeholder={persistBlocked ? "平台分类未发布，暂不可选择" : "按 NOMI 分类树选择"}
           style={{ width: "100%" }}
         />
+        {persistBlocked && (
+          <Alert
+            className="category-persist-blocked"
+            type="error"
+            showIcon
+            message="NOMI 分类暂不可写入正式档案"
+            description={blockedReason}
+          />
+        )}
         {selectedPath && (
           <Typography.Text type="secondary">
             已选路径：{selectedPath}
@@ -73,6 +106,11 @@ export function ProductCategorySelect({
           </Typography.Text>
         )}
         {sourceLabel && <Typography.Text className="page-note">分类数据源：{sourceLabel}</Typography.Text>}
+        {TAXONOMY_PENDING_REVIEW.map((item) => (
+          <Typography.Text className="page-note taxonomy-pending-note" key={item.label}>
+            「{item.label}」属 {item.parent_label}（{item.parent_code}）的待运营评审占位子类：不分配正式编码、不可选择、不进入入库选择范围。
+          </Typography.Text>
+        ))}
         {writebackPending && (
           <Alert
             className="category-writeback-notice"
