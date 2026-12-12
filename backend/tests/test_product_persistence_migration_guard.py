@@ -150,11 +150,15 @@ def _exercise_product_guard(
                     text("SELECT to_regclass(:table_name)"),
                     {"table_name": f"public.{protected_table}"},
                 ).scalar_one()
+                protected_rows = connection.execute(
+                    text(f"SELECT count(*) FROM {protected_table}")
+                ).scalar_one()
         finally:
             verification_engine.dispose()
 
         assert version == HEAD
         assert protected_table_exists is not None
+        assert protected_rows == 1
     finally:
         with admin_engine.connect() as connection:
             connection.execute(text(f'DROP DATABASE IF EXISTS "{database_name}" WITH (FORCE)'))
