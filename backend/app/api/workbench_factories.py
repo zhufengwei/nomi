@@ -150,18 +150,34 @@ async def _require_factory_access(
     session: AsyncSession,
     enterprise_id: UUID,
     factory_id: UUID,
+    *,
+    allow_archived: bool = False,
 ) -> None:
+    """Require an active enterprise relation to a live (non-archived) factory.
+
+    Ordinary maintenance read/write paths use the default, so an archived
+    factory is invisible to them. Only the factory archive/edit lifecycle
+    endpoints opt out, which keeps their explicit 409 semantics and leaves
+    room for a future restore flow.
+    """
     result = await session.execute(
         text(
             """
             SELECT 1
-            FROM enterprise_factory_relation
-            WHERE enterprise_id = :enterprise_id
-              AND factory_profile_id = :factory_id
-              AND relation_status = 'active'
+            FROM enterprise_factory_relation relation
+            JOIN factory_profile factory
+              ON factory.id = relation.factory_profile_id
+            WHERE relation.enterprise_id = :enterprise_id
+              AND relation.factory_profile_id = :factory_id
+              AND relation.relation_status = 'active'
+              AND (:allow_archived OR factory.profile_status <> 'archived')
             """
         ),
-        {"enterprise_id": enterprise_id, "factory_id": factory_id},
+        {
+            "enterprise_id": enterprise_id,
+            "factory_id": factory_id,
+            "allow_archived": allow_archived,
+        },
     )
     if result.scalar_one_or_none() is None:
         raise HTTPException(status_code=404, detail="Factory not found for this enterprise")
@@ -171,6 +187,8 @@ async def _require_factory_owner(
     session: AsyncSession,
     enterprise_id: UUID,
     factory_id: UUID,
+    *,
+    allow_archived: bool = False,
 ) -> None:
     """Require the enterprise to hold the owner relation for a shared factory.
 
@@ -179,18 +197,29 @@ async def _require_factory_owner(
     them: only the owner relation may edit or archive the global record.
     Operator/authorized_manager access stays read-only until a field-level
     maintenance policy is defined explicitly.
+
+    Like ``_require_factory_access``, an archived factory is invisible unless
+    the factory edit/archive lifecycle endpoint opts out to keep its explicit
+    409 semantics.
     """
     result = await session.execute(
         text(
             """
-            SELECT relation_type
-            FROM enterprise_factory_relation
-            WHERE enterprise_id = :enterprise_id
-              AND factory_profile_id = :factory_id
-              AND relation_status = 'active'
+            SELECT relation.relation_type
+            FROM enterprise_factory_relation relation
+            JOIN factory_profile factory
+              ON factory.id = relation.factory_profile_id
+            WHERE relation.enterprise_id = :enterprise_id
+              AND relation.factory_profile_id = :factory_id
+              AND relation.relation_status = 'active'
+              AND (:allow_archived OR factory.profile_status <> 'archived')
             """
         ),
-        {"enterprise_id": enterprise_id, "factory_id": factory_id},
+        {
+            "enterprise_id": enterprise_id,
+            "factory_id": factory_id,
+            "allow_archived": allow_archived,
+        },
     )
     relation_type = result.scalar_one_or_none()
     if relation_type is None:
