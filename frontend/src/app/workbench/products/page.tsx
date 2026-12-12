@@ -13,6 +13,7 @@ import { ProductAttributeTemplate } from "@/components/product-attribute-templat
 import { ProductCategorySelect } from "@/components/product-category-select";
 import { ProductMaterialEditor, type MaterialDraft } from "@/components/product-material-editor";
 import { ProductProcessRoute } from "@/components/product-process-route";
+import { buildProductCreatePayload, buildProductUpdatePayload } from "@/lib/product-save-payload";
 import {
   NOMI_TAXONOMY_FIXTURE,
   TAXONOMY_SOURCE_LABEL,
@@ -236,17 +237,20 @@ export default function ProductsPage() {
       const categorySnapshot = createCategoryCode
         ? categoryPathLabel(createCategoryCode, taxonomy.categories)
         : createCategory.trim();
+      const payload = buildProductCreatePayload({
+        enterpriseId: selectedEnterpriseId,
+        productName: createName,
+        categoryName: categorySnapshot,
+        categoryCode: createCategoryCode,
+        material: createMaterial,
+        brandName: createBrand,
+        description: createDescription,
+        factoryId: createFactoryId,
+        attributes: createAttributes,
+      });
       const result = await apiFetch<{ product_id: string }>("workbench/products", {
         method: "POST",
-        body: JSON.stringify({
-          enterprise_id: selectedEnterpriseId,
-          product_name: createName.trim(),
-          category_name: categorySnapshot || null,
-          material: createMaterial.trim() || null,
-          brand_name: createBrand.trim() || null,
-          description: createDescription.trim() || null,
-          factory_relations: [{ factory_id: createFactoryId, production_relation_type: "self_manufactured" }],
-        }),
+        body: JSON.stringify(payload.body),
       });
       setCreateOpen(false);
       setCreateContextEnterpriseId(null);
@@ -260,7 +264,7 @@ export default function ProductsPage() {
       setCreateFactoryId(undefined);
       await loadProducts(selectedEnterpriseId);
       await openProduct(result.product_id);
-      message.success("产品档案已创建");
+      message.success("产品档案已创建（仅保存兼容分类名称，NOMI 分类代码/版本未写入）");
     } catch (reason) {
       message.error(apiErrorMessage(reason));
     } finally {
@@ -295,16 +299,19 @@ export default function ProductsPage() {
       const categorySnapshot = editCategoryCode
         ? categoryPathLabel(editCategoryCode, taxonomy.categories)
         : editCategory.trim();
+      const payload = buildProductUpdatePayload({
+        enterpriseId: selectedEnterpriseId,
+        productName: editName,
+        categoryName: categorySnapshot,
+        categoryCode: editCategoryCode,
+        material: editMaterial,
+        brandName: editBrand,
+        description: editDescription,
+        attributes: editAttributes,
+      });
       await apiFetch(`workbench/products/${detail.product_id}`, {
         method: "PUT",
-        body: JSON.stringify({
-          enterprise_id: selectedEnterpriseId,
-          product_name: editName.trim(),
-          category_name: categorySnapshot || null,
-          material: editMaterial.trim() || null,
-          brand_name: editBrand.trim() || null,
-          description: editDescription.trim() || null,
-        }),
+        body: JSON.stringify(payload.body),
       });
       setEditOpen(false);
       setEditContextEnterpriseId(null);
@@ -312,7 +319,7 @@ export default function ProductsPage() {
       setEditAttributes({});
       await loadProducts(selectedEnterpriseId);
       await openProduct(detail.product_id);
-      message.success("产品基本资料已更新");
+      message.success("产品基本资料已更新（仅保存兼容分类名称，NOMI 分类代码/版本未写入）");
     } catch (reason) {
       message.error(apiErrorMessage(reason));
     } finally {
@@ -1091,6 +1098,7 @@ export default function ProductsPage() {
           onLegacyChange={setCreateCategory}
           sourceLabel={TAXONOMY_SOURCE_LABEL[taxonomy.source]}
           idPrefix="create-category"
+          writebackPending
         />
         {createCategoryCode && (
           <ProductAttributeTemplate
@@ -1118,6 +1126,7 @@ export default function ProductsPage() {
           onLegacyChange={setEditCategory}
           sourceLabel={TAXONOMY_SOURCE_LABEL[taxonomy.source]}
           idPrefix="edit-category"
+          writebackPending
         />
         {editCategoryCode && (
           <ProductAttributeTemplate

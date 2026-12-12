@@ -8,6 +8,7 @@ import {
   legacyCategoryCompat,
   type NomiCategory,
 } from "@/lib/product-taxonomy";
+import { CATEGORY_WRITEBACK_BADGE, CATEGORY_WRITEBACK_NOTICE } from "@/lib/product-save-payload";
 
 interface ProductCategorySelectProps {
   categories: NomiCategory[];
@@ -19,6 +20,11 @@ interface ProductCategorySelectProps {
   disabled?: boolean;
   sourceLabel?: string;
   idPrefix?: string;
+  /**
+   * 当调用方仍只能提交兼容分类名称（NOMI code/version 写入端点未就绪）时置为
+   * `true`，在选择器旁常驻警示，避免用户误以为已保存正式 NOMI 主分类。
+   */
+  writebackPending?: boolean;
 }
 
 /**
@@ -34,6 +40,7 @@ export function ProductCategorySelect({
   disabled,
   sourceLabel,
   idPrefix = "product-category",
+  writebackPending = false,
 }: ProductCategorySelectProps) {
   const treeData = buildCategoryTree(categories);
   const selectedPath = categoryPathLabel(value, categories);
@@ -59,8 +66,22 @@ export function ProductCategorySelect({
           placeholder="按 NOMI 分类树选择"
           style={{ width: "100%" }}
         />
-        {selectedPath && <Typography.Text type="secondary">已选路径：{selectedPath}</Typography.Text>}
+        {selectedPath && (
+          <Typography.Text type="secondary">
+            已选路径：{selectedPath}
+            {writebackPending ? `（${CATEGORY_WRITEBACK_BADGE}）` : ""}
+          </Typography.Text>
+        )}
         {sourceLabel && <Typography.Text className="page-note">分类数据源：{sourceLabel}</Typography.Text>}
+        {writebackPending && (
+          <Alert
+            className="category-writeback-notice"
+            type="warning"
+            showIcon
+            message={CATEGORY_WRITEBACK_BADGE}
+            description={CATEGORY_WRITEBACK_NOTICE}
+          />
+        )}
       </div>
       {onLegacyChange && (
         <div className="invite-field">
