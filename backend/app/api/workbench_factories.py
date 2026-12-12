@@ -167,6 +167,47 @@ async def _require_factory_access(
         raise HTTPException(status_code=404, detail="Factory not found for this enterprise")
 
 
+async def _require_factory_owner(
+    session: AsyncSession,
+    enterprise_id: UUID,
+    factory_id: UUID,
+) -> None:
+    """Require the enterprise to hold the owner relation for a shared factory.
+
+    ``factory_profile`` and ``facility`` rows are global objects shared by every
+    related enterprise. Membership writing rights are not enough to change
+    them: only the owner relation may edit or archive the global record.
+    Operator/authorized_manager access stays read-only until a field-level
+    maintenance policy is defined explicitly.
+    """
+    result = await session.execute(
+        text(
+            """
+            SELECT relation_type
+            FROM enterprise_factory_relation
+            WHERE enterprise_id = :enterprise_id
+              AND factory_profile_id = :factory_id
+              AND relation_status = 'active'
+            """
+        ),
+        {"enterprise_id": enterprise_id, "factory_id": factory_id},
+    )
+    relation_type = result.scalar_one_or_none()
+    if relation_type is None:
+        raise HTTPException(
+            status_code=404, detail="Factory not found for this enterprise"
+        )
+    if relation_type != "owner":
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Only the owner enterprise relation may edit or archive the shared "
+                "factory profile or facility"
+            ),
+        )
+
+
+
 @router.get("")
 async def list_factories(
     enterprise_id: UUID,
