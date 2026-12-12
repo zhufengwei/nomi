@@ -38,9 +38,20 @@ const ORGS = {
     },
   ],
 };
+// 工厂档案页的「生产地点」列直接对 facilities 做 .map()，字段不能缺省；
+// 这里补齐列所需的最小字段，供 S14 的「工厂档案可达」用例使用。
+// 这是修测试夹具，不是放宽产品断言，也不代表真实后端一定返回这些字段。
 const FACTORIES = { items: [
-  { factory_id: "fac-1", profile_name: "苏州一号工厂" },
-  { factory_id: "fac-2", profile_name: "越南协作工厂" },
+  {
+    factory_id: "fac-1", profile_name: "苏州一号工厂",
+    profile_description: "示例自有工厂", relation_type: "自有", facilities: [],
+    equipment_count: 0, capacity_record_count: 0, profile_status: "已发布",
+  },
+  {
+    factory_id: "fac-2", profile_name: "越南协作工厂",
+    profile_description: "示例合作工厂", relation_type: "合作", facilities: [],
+    equipment_count: 0, capacity_record_count: 0, profile_status: "已发布",
+  },
 ]};
 const PRODUCTS = { items: [{
   product_id: "prod-1",

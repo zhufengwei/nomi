@@ -38,6 +38,9 @@ const MOCK_PORT = Number(process.env.E2E_MOCK_PORT || 18091);
 const NEXT_PORT = Number(process.env.E2E_PORT || 3113);
 const BASE = `http://127.0.0.1:${NEXT_PORT}`;
 const KEEP = process.env.E2E_KEEP === "1";
+/** 单点复跑：E2E_ONLY=S14（+ 可选 E2E_VIEWPORT=375x667）只跑移动导航用例，不作为完整回归结论。 */
+const ONLY = String(process.env.E2E_ONLY || "").trim();
+const ONLY_VIEWPORT = String(process.env.E2E_VIEWPORT || "").trim();
 
 const results = [];
 const cleanupTasks = [];
@@ -1538,6 +1541,37 @@ async function scenario12(cdp, vp) {
   await sleep(350);
   await fetch(`http://127.0.0.1:${MOCK_PORT}/__reset`, { method: "POST" });
   await navigate(cdp, vp.path);
+  if (vp.mobileNav) {
+    // ≤900px 桌面侧栏不再渲染（改由顶栏可访问按钮 + Drawer 承载），
+    // 「末项与 footer 不重叠」在该形态下不适用；改断言入口语义与菜单项不丢失。
+    await waitFor(async () => cdp.eval(`!!document.querySelector(".mobile-nav-trigger")`), 20000, `移动入口 ${vp.label}`);
+    const entry = await cdp.eval(`(() => {
+      const t = document.querySelector(".mobile-nav-trigger");
+      return {
+        tag: t.tagName, ariaLabel: t.getAttribute("aria-label"),
+        ariaExpanded: t.getAttribute("aria-expanded"),
+        desktopSider: !!document.querySelector(".app-sider"),
+        visibleFooter: !!document.querySelector(".sider-footer"),
+        zeroWidthTrigger: !!document.querySelector(".ant-layout-sider-zero-width-trigger"),
+      };
+    })()`);
+    await clickSelector(cdp, ".mobile-nav-trigger");
+    await waitFor(() => mobileNavIsOpen(cdp), 8000, `移动抽屉 ${vp.label}`);
+    const menu = await cdp.eval(`(() => {
+      const items = Array.from(document.querySelectorAll("#workbench-nav-mobile .ant-menu-item"));
+      return { itemCount: items.length, lastItem: items.length ? items[items.length - 1].innerText.trim() : null };
+    })()`);
+    record(
+      `S12 ${vp.label}：≤900px 不渲染桌面侧栏/footer，导航由可访问入口承载且末项仍为「企业文件」`,
+      entry.tag === "BUTTON" && !!entry.ariaLabel && entry.ariaExpanded === "false"
+        && entry.desktopSider === false && entry.visibleFooter === false && entry.zeroWidthTrigger === false
+        && menu.itemCount === 9 && menu.lastItem === "企业文件",
+      { ...entry, ...menu },
+    );
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
+    await sleep(250);
+    return;
+  }
   await waitFor(
     async () => cdp.eval(`!!document.querySelector(".workbench-menu .ant-menu-item")`),
     20000, `侧栏 ${vp.label}`,
@@ -1592,6 +1626,218 @@ async function scenario12(cdp, vp) {
 }
 
 /* ------------------------------------------------------------------ *
+ * S14：移动端一级导航可达性（键盘 / aria / 遮罩 / 三视口 × 9 个模块）
+ * ------------------------------------------------------------------ */
+const MOBILE_NAV_VIEWPORTS = [
+  { label: "375x667", width: 375, height: 667, mobile: true },
+  { label: "390x844", width: 390, height: 844, mobile: true },
+  { label: "768x1024", width: 768, height: 1024, mobile: false },
+];
+const NAV_ROUTES = [
+  ["/workbench", "工作台概览"],
+  ["/workbench/products", "产品中心"],
+  ["/workbench/search", "企业搜索"],
+  ["/workbench/factories", "工厂档案"],
+  ["/workbench/group-productions", "生产拼单"],
+  ["/workbench/messages", "合作消息"],
+  ["/workbench/partners", "客户与合作伙伴"],
+  ["/workbench/members", "组织成员"],
+  ["/workbench/files", "企业文件"],
+];
+
+/** antd 关闭后节点仍留在 DOM，必须用「打开态类名」判定，不能只看 querySelector。 */
+function mobileNavIsOpen(cdp) {
+  return cdp.eval(`!!document.querySelector(".ant-drawer-open #workbench-nav-mobile")`);
+}
+
+/** 桌面形态的菜单文字与字号作为对照，证明移动端没有靠删项/缩字号来「达成可达」。 */
+async function captureDesktopNav(cdp) {
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false,
+  });
+  await sleep(350);
+  await navigate(cdp, "/workbench");
+  await waitFor(
+    async () => cdp.eval(`document.querySelectorAll(".app-sider .workbench-menu .ant-menu-item").length > 0`),
+    20000, "桌面侧栏菜单",
+  );
+  return cdp.eval(`(() => {
+    const items = Array.from(document.querySelectorAll(".app-sider .workbench-menu .ant-menu-item"));
+    return {
+      labels: items.map((n) => n.innerText.trim()),
+      fontSize: items[0] ? getComputedStyle(items[0]).fontSize : null,
+      itemCount: items.length,
+      hasMobileTrigger: !!document.querySelector(".mobile-nav-trigger"),
+    };
+  })()`);
+}
+
+async function scenario14(cdp, vp, expected) {
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: vp.width, height: vp.height, deviceScaleFactor: 1, mobile: vp.mobile,
+  });
+  await sleep(350);
+  await fetch(`http://127.0.0.1:${MOCK_PORT}/__reset`, { method: "POST" });
+  await navigate(cdp, "/workbench");
+  await waitFor(async () => cdp.eval(`!!document.querySelector(".mobile-nav-trigger")`), 20000, `移动导航入口 ${vp.label}`);
+
+  const initial = await cdp.eval(`(() => {
+    const t = document.querySelector(".mobile-nav-trigger");
+    const topbar = document.querySelector(".app-topbar");
+    const content = document.querySelector(".app-content");
+    const r = t.getBoundingClientRect();
+    return {
+      tag: t.tagName,
+      ariaLabel: t.getAttribute("aria-label"),
+      ariaExpanded: t.getAttribute("aria-expanded"),
+      ariaControls: t.getAttribute("aria-controls"),
+      rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
+      insideViewport: r.left >= -1 && r.right <= window.innerWidth + 1 && r.top >= -1 && r.bottom <= window.innerHeight + 1,
+      desktopSider: !!document.querySelector(".app-sider"),
+      zeroWidthTrigger: !!document.querySelector(".ant-layout-sider-zero-width-trigger"),
+      drawerOpen: !!document.querySelector(".ant-drawer-open #workbench-nav-mobile"),
+      topbarScrollWidth: topbar ? topbar.scrollWidth : null,
+      topbarClientWidth: topbar ? topbar.clientWidth : null,
+      contentWidth: content ? Math.round(content.getBoundingClientRect().width) : null,
+      clientWidth: document.documentElement.clientWidth,
+      viewport: [window.innerWidth, window.innerHeight],
+    };
+  })()`);
+
+  // 键盘：Tab 序列里应能聚焦到这个 <button>（这里直接 focus 验证可聚焦性），Enter 打开抽屉。
+  const focus = await cdp.eval(`(() => {
+    const t = document.querySelector(".mobile-nav-trigger");
+    t.focus();
+    return { focusable: document.activeElement === t, matchesFocus: t.matches(":focus") };
+  })()`);
+  // CDP 的 keyDown 不带 text 时不会触发 <button> 的 Enter 默认动作（实测三种形态：
+  // keyDown / rawKeyDown 都无 click，keyDown + text:"\\r" 才触发）。这是驱动层细节，
+  // 真实浏览器按 Enter 会带文本，不属于产品缺陷。
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: "\r" });
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
+  await waitFor(() => mobileNavIsOpen(cdp), 8000, `Enter 打开导航抽屉 ${vp.label}`);
+  await sleep(450);
+
+  const opened = await cdp.eval(`(() => {
+    const nav = document.querySelector("#workbench-nav-mobile");
+    const items = Array.from(nav.querySelectorAll(".ant-menu-item"));
+    const mask = document.querySelector(".ant-drawer-mask");
+    const drawer = document.querySelector(".ant-drawer.mobile-nav-drawer .ant-drawer-content-wrapper")
+      || document.querySelector(".ant-drawer-open .ant-drawer-content-wrapper");
+    const t = document.querySelector(".mobile-nav-trigger");
+    const dr = drawer ? drawer.getBoundingClientRect() : null;
+    return {
+      hasMask: !!mask,
+      maskOpacity: mask ? getComputedStyle(mask).opacity : null,
+      drawerRect: dr ? [Math.round(dr.x), Math.round(dr.y), Math.round(dr.width), Math.round(dr.height)] : null,
+      drawerInsideViewport: dr ? (dr.left >= -1 && dr.right <= window.innerWidth + 1 && dr.top >= -1 && dr.bottom <= window.innerHeight + 1) : false,
+      labels: items.map((n) => n.innerText.trim()),
+      fontSize: items[0] ? getComputedStyle(items[0]).fontSize : null,
+      itemCount: items.length,
+      itemsInViewport: items.filter((n) => { const r = n.getBoundingClientRect(); return r.left >= -1 && r.right <= window.innerWidth + 1 && r.top >= -1 && r.bottom <= window.innerHeight + 1; }).length,
+      ariaExpanded: t ? t.getAttribute("aria-expanded") : null,
+      ariaControlsTarget: !!document.getElementById(t ? t.getAttribute("aria-controls") : ""),
+    };
+  })()`);
+
+  // Esc 关闭 + 焦点回到触发器
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+  await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
+  await sleep(800);
+  const afterEsc = await cdp.eval(`(() => {
+    const t = document.querySelector(".mobile-nav-trigger");
+    return {
+      drawerOpen: !!document.querySelector(".ant-drawer-open #workbench-nav-mobile"),
+      ariaExpanded: t ? t.getAttribute("aria-expanded") : null,
+      focusBack: document.activeElement === t,
+    };
+  })()`);
+
+  // 点遮罩关闭（真实鼠标）
+  await clickSelector(cdp, ".mobile-nav-trigger");
+  await waitFor(() => mobileNavIsOpen(cdp), 8000, `再次打开抽屉 ${vp.label}`);
+  await sleep(450);
+  await clickPoint(cdp, vp.width - 20, Math.round(vp.height / 2));
+  await sleep(800);
+  const afterMask = await cdp.eval(`({ drawerOpen: !!document.querySelector(".ant-drawer-open #workbench-nav-mobile"), ariaExpanded: document.querySelector(".mobile-nav-trigger").getAttribute("aria-expanded") })`);
+
+  record(
+    `S14a ${vp.label}：移动入口为可聚焦 <button>、Enter 打开 / Esc 与遮罩关闭、菜单项与字号和桌面完全一致`,
+    initial.tag === "BUTTON" && !!initial.ariaLabel && initial.ariaExpanded === "false"
+      && initial.ariaControls === "workbench-nav-mobile" && initial.rect[2] >= 44 && initial.rect[3] >= 44
+      && initial.insideViewport && initial.desktopSider === false && initial.zeroWidthTrigger === false
+      && initial.drawerOpen === false
+      && initial.topbarScrollWidth <= initial.topbarClientWidth + 1
+      // 长内容页会有 15px 滚动条，正确口径是「铺满可用宽度」而不是「等于 window.innerWidth」。
+      && initial.clientWidth >= vp.width - 20 && initial.contentWidth >= initial.clientWidth - 1
+      // 只判 activeElement：headless 窗口 document.hasFocus() 为 false，
+      // :focus 伪类因此不匹配（matchesFocus=false 是驱动伪影，不是元素不可聚焦）。
+      && focus.focusable
+      && opened.hasMask && opened.drawerInsideViewport
+      && opened.itemCount === expected.itemCount
+      && JSON.stringify(opened.labels) === JSON.stringify(expected.labels)
+      && opened.fontSize === expected.fontSize
+      && opened.itemsInViewport === opened.itemCount
+      && opened.ariaExpanded === "true" && opened.ariaControlsTarget
+      && afterEsc.drawerOpen === false && afterEsc.ariaExpanded === "false" && afterEsc.focusBack
+      && afterMask.drawerOpen === false && afterMask.ariaExpanded === "false"
+      && expected.hasMobileTrigger === false,
+    { viewport: vp.label, initial, focus, opened, afterEsc, afterMask, expected },
+  );
+
+  // 逐个一级模块：真实坐标点击菜单项 → 客户端路由 → 页面标题 → 抽屉自动收起、内容恢复满宽
+  const navResults = [];
+  for (const [path, label] of NAV_ROUTES) {
+    const openedAgain = await clickSelector(cdp, ".mobile-nav-trigger");
+    await waitFor(() => mobileNavIsOpen(cdp), 8000, `打开抽屉准备点 ${label}`).catch(() => null);
+    await sleep(250);
+    const point = await cdp.eval(`(() => {
+      const items = Array.from(document.querySelectorAll("#workbench-nav-mobile .ant-menu-item"));
+      const t = items.find((n) => n.innerText.trim() === ${JSON.stringify(label)});
+      if (!t) return null;
+      const r = t.getBoundingClientRect();
+      return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) };
+    })()`);
+    if (!point) {
+      navResults.push({ label, path, clicked: "no-item" });
+      continue;
+    }
+    await clickPoint(cdp, point.x, point.y);
+    await waitFor(async () => cdp.eval(`location.pathname === ${JSON.stringify(path)}`), 12000, `路由 ${label}`).catch(() => null);
+    await sleep(1100);
+    const state = await cdp.eval(`(() => {
+      const h = document.querySelector(".page-heading h2, .page-heading h1");
+      const content = document.querySelector(".app-content");
+      const t = document.querySelector(".mobile-nav-trigger");
+      return {
+        pathname: location.pathname,
+        heading: h ? h.innerText.trim() : null,
+        contentWidth: content ? Math.round(content.getBoundingClientRect().width) : null,
+        clientWidth: document.documentElement.clientWidth,
+        drawerOpen: !!document.querySelector(".ant-drawer-open #workbench-nav-mobile"),
+        ariaExpanded: t ? t.getAttribute("aria-expanded") : null,
+        errorPage: document.body.innerText.includes("couldn't load") || document.body.innerText.includes("couldn’t load"),
+      };
+    })()`);
+    navResults.push({ label, path, clicked: openedAgain, ...state });
+  }
+
+  const allOk = navResults.length === NAV_ROUTES.length && navResults.every((n) => (
+    n.pathname === n.path && n.heading === n.label && !n.errorPage
+    && n.drawerOpen === false && n.ariaExpanded === "false"
+    && n.clientWidth >= vp.width - 20 && n.contentWidth >= n.clientWidth - 1
+  ));
+  record(
+    `S14b ${vp.label}：9 个一级模块均可由菜单真实点击到达，选中即收起且内容恢复满宽`,
+    allOk,
+    { viewport: vp.label, allOk, navResults },
+  );
+
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await sleep(250);
+}
+
+/* ------------------------------------------------------------------ *
  * 主流程
  * ------------------------------------------------------------------ */
 async function main() {
@@ -1632,6 +1878,7 @@ async function main() {
     await navigate(cdp, "/workbench/products");
     await waitFor(async () => cdp.eval(`document.querySelectorAll("tbody tr.ant-table-row").length > 0`), 15000, "产品列表行");
 
+    if (ONLY !== "S14") {
     await scenario1c(cdp);
     await scenario1(cdp);
     await scenario2(cdp);
@@ -1666,7 +1913,7 @@ async function main() {
       { label: "1280x675 首页", width: 1280, height: 675, mobile: false, path: "/workbench", expectFooterHidden: false },
       { label: "1280x600 首页", width: 1280, height: 600, mobile: false, path: "/workbench", expectFooterHidden: false },
       { label: "1280x675 长内容页", width: 1280, height: 675, mobile: false, path: "/workbench/products", expectFooterHidden: false },
-      { label: "375x667 移动断点", width: 375, height: 667, mobile: true, path: "/workbench", expectFooterHidden: true },
+      { label: "375x667 移动断点", width: 375, height: 667, mobile: true, path: "/workbench", expectFooterHidden: true, mobileNav: true },
     ];
     for (const vp of SIDEBAR_VIEWPORTS) {
       try {
@@ -1676,11 +1923,35 @@ async function main() {
       }
     }
 
+    } // end ONLY !== "S14"
+
+    // S14 必须在 S9 重启 mock 之前跑（S9 会把分类端点切成 empty / error 形态）。
+    if (ONLY === "" || ONLY === "S14") {
+      const expected = await captureDesktopNav(cdp);
+      record(
+        "S14 桌面对照：>900px 仍为 228px 常驻侧栏，9 项菜单与字号不变、不渲染移动触发器",
+        expected.itemCount === NAV_ROUTES.length
+          && JSON.stringify(expected.labels) === JSON.stringify(NAV_ROUTES.map((item) => item[1]))
+          && !!expected.fontSize && expected.hasMobileTrigger === false,
+        expected,
+      );
+      for (const vp of MOBILE_NAV_VIEWPORTS) {
+        if (ONLY_VIEWPORT && vp.label !== ONLY_VIEWPORT) continue;
+        try {
+          await scenario14(cdp, vp, expected);
+        } catch (error) {
+          record(`S14 ${vp.label} 执行异常`, false, { error: String(error && error.message || error) });
+        }
+      }
+    }
+
     // 分类数据源失败/未发布的 fail-closed 用例：同一脚本切两种 mock 形态各跑一遍。
-    await restartMockWithTaxonomy(tmp, "empty");
-    await scenario9(cdp, "empty");
-    await restartMockWithTaxonomy(tmp, "error");
-    await scenario9(cdp, "error");
+    if (ONLY === "") {
+      await restartMockWithTaxonomy(tmp, "empty");
+      await scenario9(cdp, "empty");
+      await restartMockWithTaxonomy(tmp, "error");
+      await scenario9(cdp, "error");
+    }
   } catch (error) {
     record("E2E 执行中断", false, { error: String(error && error.message || error) });
   } finally {
@@ -1702,6 +1973,7 @@ async function main() {
   }
 
   const passed = results.filter((item) => item.result === "PASS").length;
+  if (ONLY) console.log(`\n注意：E2E_ONLY=${ONLY}${ONLY_VIEWPORT ? ` / E2E_VIEWPORT=${ONLY_VIEWPORT}` : ""} 为单点复跑，不代表完整回归`);
   console.log(`\nSUMMARY ${passed}/${results.length} PASS`);
   if (treeElementFallbacks.length) {
     console.log(`树节点元素级兜底：${treeElementFallbacks.join(", ")}（真实鼠标未点中，已降级为元素 click）`);

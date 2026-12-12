@@ -18,7 +18,7 @@
 ```bash
 cd frontend
 npm run build      # 首次或代码变更后
-npm run e2e        # 一轮跑完 S1c/S1/S1b/S2-S8 + S11(5 个视口) + S9(empty/error 两遍)
+npm run e2e        # 一轮跑完 S1c/S1/S1b/S2-S8 + S11(5 个视口) + S12(5 个视口) + S14(3 个视口) + S9(empty/error 两遍)
 ```
 
 S9 阶段会重启 mock（同一端口、不同分类形态）。脚本会等旧进程真正退出、端口释放后再起新进程，
@@ -33,6 +33,8 @@ S9 阶段会重启 mock（同一端口、不同分类形态）。脚本会等旧
   手动传可用于单独复现某一种数据源形态
 - `E2E_VERBOSE=1`：打印子进程日志与每项断言明细
 - `E2E_KEEP=1`：保留临时目录（含 Chrome profile、测试 PNG）便于排查
+- `E2E_ONLY=S14`：只跑移动导航用例（用于单点复现），SUMMARY 前会打印「不代表完整回归」；
+  `E2E_VIEWPORT=375x667` 可再限定单个视口（可选值 `375x667` / `390x844` / `768x1024`）
 
 运行结果同时打印到 stdout 并写入 `frontend/e2e/last-report.json`（已 gitignore）。
 
@@ -64,7 +66,10 @@ S9 阶段会重启 mock（同一端口、不同分类形态）。脚本会等旧
 | S9b | `empty`：入库快照清洗 + 自定义文本保留 | 入库产品步骤分类控件同样禁用；保存草稿后 `payload.products[0]` 的 `category_code`/`category_version` 为 `null`，且**企业自定义文本「家居与收纳用品」（与一级分类同名）原样保留** |
 | S9a | `error`（接口 503 → 契约样例）：入口 fail-closed | 与前一条同组断言，另外「采用建议分类」入口**存在但被禁用**——它是绕过禁用状态的显式路径，必须与提交门禁一致 |
 | S9b | `error`：入库快照清洗 + 自定义文本保留 | 同上 |
-| S12 | 侧栏底部导航与 footer 布局 | 逐个视口（1440×1000 / 1280×675 / 1280×600 首页、1280×675 长内容页、375×667 移动断点）：末项「企业文件」底边不得越过 footer 顶边（`overlapPx = 0`），footer 必须完整落在侧栏矩形内；≤900px 时 footer 隐藏且不参与断言。历史缺陷是 footer `position:absolute;bottom:18px` 压住末项 14px，修复后 footer 回到文档流、菜单承担滚动，**不允许用隐藏文字/缩小字号/删导航项规避** |
+| S12 | 侧栏底部导航与 footer 布局 | 桌面 4 个视口（1440×1000 / 1280×675 / 1280×600 首页、1280×675 长内容页）：末项「企业文件」底边不得越过 footer 顶边（`overlapPx = 0`），footer 必须完整落在侧栏矩形内。历史缺陷是 footer `position:absolute;bottom:18px` 压住末项 14px，修复后 footer 回到文档流、菜单承担滚动。375×667 移动断点走单独分支：≤900px 已不渲染桌面侧栏，故改断言「无桌面侧栏/无 footer/无零宽触发器 + 顶栏为带 aria-label 的 `<button>` + 抽屉内 9 项且末项仍为「企业文件」」，**不允许用隐藏文字/缩小字号/删导航项规避** |
+| S14 桌面对照 | 移动改造不得损伤桌面 | >900px（1440×1000）：`.app-sider` 常驻 228px、菜单 9 项文字与字号记录为对照，`hasMobileTrigger=false`；移动抽屉的标签数组与字号必须与此完全一致（证明没有删项、缩字号、隐藏模块） |
+| S14a | 移动入口可访问性与抽屉交互 | 375×667 / 390×844 / 768×1024：`<button class="mobile-nav-trigger">` 有 `aria-label` / `aria-expanded` / `aria-controls`，尺寸 ≥44×44、在视口内；无桌面侧栏、无 `span.ant-layout-sider-zero-width-trigger`；顶栏无横向溢出、内容铺满可用宽度（`documentElement.clientWidth`，容许 15px 滚动条）。`focus()` 后 `activeElement` 命中（headless 窗口 `hasFocus()` 为 false，`:focus` 伪类不匹配属驱动伪影，不作断言）；Enter 打开、Esc 关闭且焦点回到触发器、点遮罩关闭；抽屉有 `.ant-drawer-mask` 且矩形在视口内，9 项全在视口内、`aria-controls` 目标存在 |
+| S14b | 三视口 × 9 个一级模块真实可达 | 逐个视口用**真实坐标点击**抽屉菜单项 → `location.pathname` 匹配 → `.page-heading` 标题匹配 → 无 Next error boundary → 抽屉自动收起（`aria-expanded=false`）→ 内容恢复满宽。不是「URL 能手输」：全部由菜单点击产生，走客户端路由、不整页 reload |
 
 ## 多视口矩阵与降级边界
 
@@ -91,13 +96,22 @@ S11 对 5 个视口逐个跑。每轮先 `POST /__reset` 再重新导航，避�
 - 分类接口按 PR #19 契约真实形状返回：**扁平列表 + `parent_id`，故意不带 `parent_code`**，因此 S1 同时验证了「客户端自行建树」这条契约
 - 分类节点集合与 PR #18 规范核对过的样例一致（见 `tests/product-taxonomy-spec.test.mts`）；**工业周转筐故意不在列表里**，S1c 据此断言它不可选——mock 不替规范「补造」编码。注意 mock 树与 `tests` 里的 fixture 是**两份数据**：单测验 fixture 的编码/父级身份，S1c 验 mock 契约形状下的渲染与层级，二者互补但不能互相代替，也不构成本地数据等于正式后端数据的结论
 - 两家企业（`ent-1` 有产品、`ent-2` 为空），用于 S7 的企业切换与目录隔离
+- `FACTORIES.items` 补齐列所需的最小字段（含 `facilities: []`）：工厂档案页的「生产地点」列直接对 `facilities` 做 `.map()`，夹具缺字段会让整条路由变成 Next error boundary，S14b 的「工厂档案可达」就无从验证。这是**修测试夹具**，不是放宽产品断言，也不代表真实后端一定返回这些字段
 - 捕获所有写请求（创建/更新产品、入库步骤、图片三段链路），通过 `/__requests` 提供给 driver 断言；`/__reset` 清空
 - 未实现的路径统一返 404，**不会伪造成功**；`supplier-applications/app-1` 下的未知子路径同样 404（不做前缀兜底）
 - `TAXONOMY_MODE` 支持三种分类数据源形态：默认（正常返回）、`empty`（`items: []` → 前端 `not_published`）、`error`（503 → 前端回退 `contract_fixture`）。S9 阶段会在同一轮里**重启 mock** 切到后两种各跑一遍，切换后脚本会直接读分类端点确认形态真的生效（拿到 401/旧数据都会报错退出，不静默继续）
 
+## S14 的驱动层口径（避免把工具伪影写成产品缺陷）
+
+- CDP 的 `Input.dispatchKeyEvent` 对 `<button>` 的 Enter 默认动作需要 `type:"keyDown"` 且带 `text:"\r"`：实测 `keyDown` 裸发、`rawKeyDown` 都不会触发 click，只有带 `text` 才会。真实浏览器按 Enter 带文本，因此这条属驱动细节，不是可访问性缺陷。
+- headless 窗口 `document.hasFocus()` 为 `false`，`:focus` 伪类因此不匹配；键盘可聚焦性只以 `document.activeElement === trigger` 判定。
+- antd Drawer/Modal 关闭后节点仍留在 DOM，用 `.ant-drawer-open #workbench-nav-mobile` 判定打开态，不用 `querySelector` 判存在。
+- 长内容页有 15px 滚动条，「内容恢复满宽」的正确口径是 `contentWidth >= documentElement.clientWidth - 1`，不是等于 `window.innerWidth`。
+
 ## NOT RUN（本脚本不覆盖）
 
 - 真实后端联调、真实数据库、权限/租户隔离
+- 真实读屏器（NVDA / VoiceOver / TalkBack）与真实移动设备；S14 只验 DOM 语义、键盘事件与几何，不等价于 AT 实际朗读结果
 - 正式后端返回的分类数据下的层级一致性（S1c 只验 mock 树）
 - Firefox / Safari / WebKit（脚本走 Chromium CDP）；Node 20 下跑本脚本
 - 分类写入接口 `PUT /workbench/products/{id}/classification`（前端尚未接入，界面常驻「分类代码未写入档案」提示）
