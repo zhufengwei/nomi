@@ -67,6 +67,7 @@ class ProductClassificationUpdate(BaseModel):
 
     enterprise_id: UUID
     primary_category_id: UUID
+    expected_configuration_version: int | None = Field(default=None, ge=1)
 
 
 class EnterpriseCapabilityCreate(BaseModel):
@@ -185,6 +186,67 @@ async def _require_active_nomi_category(
     return dict(row)
 
 
+async def _claim_classification_version(
+    session: AsyncSession,
+    product_id: UUID,
+    enterprise_id: UUID,
+    expected_configuration_version: int | None,
+) -> dict[str, Any]:
+    """Bump the product revision in the same transaction as the classification write.
+
+    Classification is part of the product configuration, so it must advance
+    ``configuration_version`` and ``updated_at`` just like structure and
+    commercial terms. An optional expected version lets clients opt into
+    optimistic concurrency without breaking existing callers.
+    """
+    conditions = "id = :product_id AND enterprise_id = :enterprise_id"
+    params: dict[str, Any] = {
+        "product_id": product_id,
+        "enterprise_id": enterprise_id,
+    }
+    if expected_configuration_version is not None:
+        conditions += " AND configuration_version = :expected_version"
+        params["expected_version"] = expected_configuration_version
+    result = await session.execute(
+        text(
+            f"""
+            UPDATE product
+            SET updated_at = now(),
+                configuration_version = configuration_version + 1
+            WHERE {conditions}
+            RETURNING configuration_version, updated_at
+            """
+        ),
+        params,
+    )
+    row = result.mappings().one_or_none()
+    if row is not None:
+        return dict(row)
+    current = await session.execute(
+        text(
+            """
+            SELECT configuration_version
+            FROM product
+            WHERE id = :product_id AND enterprise_id = :enterprise_id
+            """
+        ),
+        {"product_id": product_id, "enterprise_id": enterprise_id},
+    )
+    current_version = current.scalar_one_or_none()
+    if current_version is None:
+        raise HTTPException(
+            status_code=404, detail="Product not found for this enterprise"
+        )
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "code": "product_version_conflict",
+            "message": "Product configuration changed; reload before saving",
+            "current_configuration_version": current_version,
+        },
+    )
+
+
 async def _resolve_owned_factories(
     session: AsyncSession,
     enterprise_id: UUID,
@@ -282,6 +344,96 @@ async def list_product_categories(
     }
 
 
+@products_router.get("/{product_id}/classification")
+async def get_product_classification(
+    product_id: UUID,
+    enterprise_id: UUID,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    await _membership_role(session, account["id"], enterprise_id)
+    await _ensure_product(session, enterprise_id, product_id)
+    product_result = await session.execute(
+        text(
+            """
+            SELECT configuration_version, updated_at
+            FROM product
+            WHERE id = :product_id AND enterprise_id = :enterprise_id
+            """
+        ),
+        {"product_id": product_id, "enterprise_id": enterprise_id},
+    )
+    product = product_result.mappings().one_or_none()
+    if product is None:
+        raise HTTPException(
+            status_code=404, detail="Product not found for this enterprise"
+        )
+    platform_result = await session.execute(
+        text(
+            """
+            SELECT category.id::text AS category_id,
+                   category.scheme_code,
+                   category.scheme_version,
+                   category.category_code,
+                   category.category_name,
+                   link.is_primary,
+                   link.confirmed_by_enterprise,
+                   link.confirmed_at
+            FROM product_gnb_category link
+            JOIN gnb_product_category category ON category.id = link.category_id
+            WHERE link.product_id = :product_id
+            ORDER BY link.is_primary DESC, category.category_code
+            """
+        ),
+        {"product_id": product_id},
+    )
+    platform_categories = [dict(row) for row in platform_result.mappings().all()]
+    enterprise_result = await session.execute(
+        text(
+            """
+            SELECT category.id::text AS category_id, category.category_name
+            FROM product_enterprise_category link
+            JOIN enterprise_product_category category
+              ON category.id = link.category_id
+             AND category.enterprise_id = link.enterprise_id
+            WHERE link.product_id = :product_id
+              AND link.enterprise_id = :enterprise_id
+            ORDER BY category.sort_order, category.category_name
+            """
+        ),
+        {"product_id": product_id, "enterprise_id": enterprise_id},
+    )
+    enterprise_categories = [dict(row) for row in enterprise_result.mappings().all()]
+    primary = next(
+        (row for row in platform_categories if row["is_primary"]),
+        None,
+    ) or next(
+        (
+            row
+            for row in platform_categories
+            if row["scheme_code"] == NOMI_SCHEME_CODE
+            and row["scheme_version"] == NOMI_SCHEME_VERSION
+        ),
+        None,
+    )
+    if primary is not None:
+        classification_status = "platform_classified"
+    elif enterprise_categories:
+        classification_status = "enterprise_only"
+    else:
+        classification_status = "unclassified"
+    return {
+        "product_id": str(product_id),
+        "enterprise_id": str(enterprise_id),
+        "primary_platform_category": primary,
+        "platform_categories": platform_categories,
+        "enterprise_categories": enterprise_categories,
+        "classification_status": classification_status,
+        "configuration_version": product["configuration_version"],
+        "updated_at": product["updated_at"],
+    }
+
+
 @products_router.put("/{product_id}/classification")
 async def update_product_classification(
     product_id: UUID,
@@ -336,6 +488,17 @@ async def update_product_classification(
                 },
             )
             confirmed_at = confirmed.scalar_one()
+            # The revision bump is the last write in the same transaction. It
+            # keeps the product-row lock after the classification locks, so a
+            # concurrent product deletion still hits the foreign key first (and
+            # is not misreported as a retryable conflict), while a failed
+            # category validation or unique conflict still rolls the bump back.
+            claimed = await _claim_classification_version(
+                session,
+                product_id,
+                payload.enterprise_id,
+                payload.expected_configuration_version,
+            )
     except IntegrityError as exc:
         if _is_primary_category_conflict(exc):
             raise HTTPException(
@@ -354,6 +517,8 @@ async def update_product_classification(
         "primary_category_id": str(payload.primary_category_id),
         "confirmed_by_enterprise": True,
         "confirmed_at": confirmed_at,
+        "configuration_version": claimed["configuration_version"],
+        "updated_at": claimed["updated_at"],
     }
 
 

@@ -120,6 +120,11 @@ def test_taxonomy_downgrade_is_allowed_only_without_declaration_data() -> None:
         finally:
             temporary_engine.dispose()
 
+        # Newer revisions must be able to step back onto the taxonomy head
+        # before the guard under test runs. The 0026 tables are empty here.
+        cleared = run_alembic("downgrade", "0025_nomi_product_taxonomy_v1")
+        assert cleared.returncode == 0, cleared.stdout + cleared.stderr
+
         blocked = run_alembic("downgrade", "0024_file_visibility_shared")
         assert blocked.returncode != 0
         output = (blocked.stdout + blocked.stderr).lower()
