@@ -5,7 +5,7 @@ import {
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useEffect, useState } from "react";
-import { ApiError, apiErrorMessage, apiFetch, uploadToIntent } from "@/lib/api";
+import { ApiError, apiErrorServerDetail, apiErrorMessage, apiFetch, uploadToIntent } from "@/lib/api";
 import { productVersionConflict } from "@/lib/product-conflict";
 import { useAuth } from "@/components/auth-provider";
 import { EnterpriseProductCapability } from "@/components/enterprise-product-capability";
@@ -19,10 +19,13 @@ import {
   TAXONOMY_SOURCE_LABEL,
   attributeTemplateFor,
   canPersistCategory,
+  categoryIdOf,
   categoryOverwriteWarning,
   categoryPathLabel,
   categoryPersistBlockReason,
+  loadCategoryAttributeTemplate,
   loadProductTaxonomy,
+  type AttributeTemplate,
   type CategoryOverwriteWarning,
   type CategorySourceKind,
   type NomiCategory,
@@ -92,6 +95,14 @@ interface PendingOverwrite {
   productId: string;
 }
 
+interface PlatformCategory {
+  category_id: string;
+  category_code?: string | null;
+  category_name?: string | null;
+  is_primary?: boolean;
+  confirmed_by_enterprise?: boolean;
+  confirmed_at?: string | null;
+}
 interface ProductDetail {
   product_id: string;
   product_name: string;
@@ -101,6 +112,9 @@ interface ProductDetail {
   material?: string | null;
   brand_name?: string | null;
   categories: { category_id: string; category_name: string }[];
+  /** PR #21：平台主分类与分类状态（enterprise_only / platform_classified / unclassified）。 */
+  primary_platform_category?: PlatformCategory | null;
+  classification_status?: "platform_classified" | "enterprise_only" | "unclassified" | string;
   factories: { factory_id: string; factory_name: string; production_relation_type: string; relation_status: string }[];
   models: ProductModel[];
   moqs: { moq_id: string; model_id?: string | null; variant_id?: string | null; minimum_quantity: string | number; unit_code: string; note?: string | null }[];
@@ -112,6 +126,44 @@ interface ProductState {
   items: ProductRow[];
   error: string;
 }
+
+/**
+ * 属性值 → 输入框文本：
+ * 服务端存的是强类型列（text / numeric / boolean / jsonb），多选是数组、
+ * range 是 {min,max}。直接 String() 会渲染成「a,b」或「[object Object]」，
+ * 用户看到的就不是自己填过的东西。这里统一还原成与填写格式一致的文本。
+ */
+function attributeValueToText(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (Array.isArray(value)) return value.map((item) => String(item)).join(",");
+  if (typeof value === "object") {
+    const range = value as { min?: unknown; max?: unknown };
+    if ("min" in range || "max" in range) return `${range.min ?? ""}~${range.max ?? ""}`;
+    return JSON.stringify(value);
+  }
+  return String(value);
+}
+
+/**
+ * 产品-工厂关系类型：只展示**企业申报的关系类型与来源**。
+ * 不因产品关联推导所有权：`partner` 不能显示成「自有工厂」。
+ */
+const RELATION_TYPE_LABELS: Record<string, string> = {
+  self_manufactured: "自行生产",
+  owner: "自有工厂",
+  operator: "运营管理",
+  authorized_manager: "授权管理",
+  partner: "合作工厂",
+  contract_manufacturing: "受托生产",
+  other: "其他（企业申报）",
+};
+
+const CLASSIFICATION_STATUS_LABELS: Record<string, string> = {
+  platform_classified: "已关联平台主分类",
+  enterprise_only: "仅企业自定义分类（enterprise_only）",
+  unclassified: "未分类",
+};
 
 export default function ProductsPage() {
   const { selectedEnterpriseId, organizations } = useAuth();
@@ -155,6 +207,8 @@ export default function ProductsPage() {
   const [structureContextEnterpriseId, setStructureContextEnterpriseId] = useState<string | null>(null);
   const [structureContextProductId, setStructureContextProductId] = useState<string | null>(null);
   const [structureBusy, setStructureBusy] = useState(false);
+  /** 打开编辑器时服务端快照里的工厂关系；保存时原样回传，避免用过期列表把新增关系替换掉。 */
+  const [structureFactories, setStructureFactories] = useState<ProductDetail["factories"]>([]);
   const [modelDrafts, setModelDrafts] = useState<ModelDraft[]>([]);
   const [termsOpen, setTermsOpen] = useState(false);
   const [termsContextEnterpriseId, setTermsContextEnterpriseId] = useState<string | null>(null);
@@ -180,10 +234,18 @@ export default function ProductsPage() {
   const [pendingOverwrite, setPendingOverwrite] = useState<PendingOverwrite | null>(null);
   const [createAttributes, setCreateAttributes] = useState<Record<string, string>>({});
   const [editAttributes, setEditAttributes] = useState<Record<string, string>>({});
-  const [detailCategoryCode, setDetailCategoryCode] = useState<string | null>(null);
-  const [detailAttributes, setDetailAttributes] = useState<Record<string, string>>({});
   const [materialDrafts, setMaterialDrafts] = useState<MaterialDraft[]>([]);
   const [processSteps, setProcessSteps] = useState<ProcessStep[]>([]);
+  /** 已落库的属性值（GET /products/{id}/attributes）；与编辑草稿分开，避免看起来像已保存。 */
+  const [persistedAttributes, setPersistedAttributes] = useState<{
+    productId: string | null;
+    items: { attribute_code: string; label: string; value_text: string; unit_code?: string | null }[];
+    error: string;
+  }>({ productId: null, items: [], error: "" });
+  const [materialsBusy, setMaterialsBusy] = useState(false);
+  const [materialsNote, setMaterialsNote] = useState("");
+  const [createTemplate, setCreateTemplate] = useState<AttributeTemplate | null>(null);
+  const [editTemplate, setEditTemplate] = useState<AttributeTemplate | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -198,10 +260,10 @@ export default function ProductsPage() {
   }, []);
 
   useEffect(() => {
-    setDetailCategoryCode(null);
-    setDetailAttributes({});
     setMaterialDrafts([]);
+    setMaterialsNote("");
     setProcessSteps([]);
+    setPersistedAttributes({ productId: null, items: [], error: "" });
   }, [detailState.productId]);
 
   /**
@@ -211,6 +273,82 @@ export default function ProductsPage() {
   useEffect(() => {
     setPendingOverwrite(null);
   }, [selectedEnterpriseId, detailState.productId]);
+
+  /**
+   * 已落库的属性值：直接读服务端，不拿编辑草稿冒充已保存。
+   * 页面首次进入详情时必须显示真实值，否则用户无从判断上次是否真的存进去了。
+   */
+  useEffect(() => {
+    const activeDetail = detailState.detail && detailState.enterpriseId === selectedEnterpriseId ? detailState.detail : null;
+    if (!selectedEnterpriseId || !activeDetail) {
+      setPersistedAttributes({ productId: null, items: [], error: "" });
+      return;
+    }
+    let active = true;
+    const productId = activeDetail.product_id;
+    apiFetch<{ items: { attribute_code: string; default_label?: string; value: unknown; unit_code?: string | null }[] }>(
+      `workbench/products/${productId}/attributes?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`,
+    )
+      .then((data) => {
+        if (!active) return;
+        setPersistedAttributes({
+          productId,
+          items: (data.items || []).map((item) => ({
+            attribute_code: item.attribute_code,
+            label: item.default_label || item.attribute_code,
+            value_text: attributeValueToText(item.value),
+            unit_code: item.unit_code || null,
+          })),
+          error: "",
+        });
+      })
+      .catch((reason: unknown) => {
+        if (active) setPersistedAttributes({ productId, items: [], error: apiErrorMessage(reason) });
+      });
+    return () => { active = false; };
+  }, [selectedEnterpriseId, detailState.detail, detailState.enterpriseId]);
+
+  /** 材料明细：读服务端已落库的整批快照，作为下一次整批替换的基线。 */
+  useEffect(() => {
+    const activeDetail = detailState.detail && detailState.enterpriseId === selectedEnterpriseId ? detailState.detail : null;
+    if (!selectedEnterpriseId || !activeDetail) return;
+    let active = true;
+    const productId = activeDetail.product_id;
+    apiFetch<{ items: { material_name: string; material_role: "main" | "auxiliary"; note?: string | null }[] }>(
+      `workbench/products/${productId}/materials?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`,
+    )
+      .then((data) => {
+        if (!active) return;
+        setMaterialDrafts((data.items || []).map((item) => ({
+          material_name: item.material_name,
+          material_role: item.material_role,
+          note: item.note || "",
+        })));
+      })
+      .catch(() => { /* 读取失败时保留空草稿，保存前会重新读取；不静默伪造 */ });
+    return () => { active = false; };
+  }, [selectedEnterpriseId, detailState.detail, detailState.enterpriseId]);
+
+  /** 新建/编辑弹窗的属性模板：平台分类走真实接口，契约样例只做本地预览。 */
+  useEffect(() => {
+    if (!createCategoryCode) { setCreateTemplate(null); return; }
+    if (taxonomy.source !== "api") { setCreateTemplate(attributeTemplateFor(createCategoryCode, taxonomy.categories)); return; }
+    let active = true;
+    loadCategoryAttributeTemplate(apiFetch, categoryIdOf(createCategoryCode, taxonomy.categories), createCategoryCode)
+      .then((template) => { if (active) setCreateTemplate(template); })
+      .catch(() => { if (active) setCreateTemplate(null); });
+    return () => { active = false; };
+  }, [createCategoryCode, taxonomy.source, taxonomy.categories]);
+
+  useEffect(() => {
+    if (!editCategoryCode) { setEditTemplate(null); return; }
+    if (taxonomy.source !== "api") { setEditTemplate(attributeTemplateFor(editCategoryCode, taxonomy.categories)); return; }
+    let active = true;
+    loadCategoryAttributeTemplate(apiFetch, categoryIdOf(editCategoryCode, taxonomy.categories), editCategoryCode)
+      .then((template) => { if (active) setEditTemplate(template); })
+      .catch(() => { if (active) setEditTemplate(null); });
+    return () => { active = false; };
+  }, [editCategoryCode, taxonomy.source, taxonomy.categories]);
 
   useEffect(() => {
     if (!selectedEnterpriseId) return;
@@ -255,53 +393,95 @@ export default function ProductsPage() {
       message.warning("请填写产品名称并选择实际生产工厂");
       return;
     }
-    if (!createCategoryCode && !createCategory.trim()) {
-      message.warning("请选择 NOMI 主分类，或填写企业自定义分类");
-      return;
-    }
     // 硬门禁（UI-RV-03）：契约样例/未发布分类不得写入正式档案，即便界面被绕过。
+    // 注意这里**不要求必须分类**：D-8 裁定「分类不可用不得阻断企业维护」，
+    // 用户可只填企业自定义分类，或不填分类先建档案。
     if (createCategoryCode && !canPersistCategory(taxonomy.source)) {
       message.warning(categoryPersistBlockReason(taxonomy.source));
       return;
     }
     setCreateLoading(true);
     try {
-      const categorySnapshot = createCategoryCode
-        ? categoryPathLabel(createCategoryCode, taxonomy.categories)
-        : createCategory.trim();
       const payload = buildProductCreatePayload({
         enterpriseId: selectedEnterpriseId,
         productName: createName,
-        categoryName: categorySnapshot,
-        categoryCode: createCategoryCode,
+        // 兼容分类名称只承载企业自定义文本；平台分类走 /classification，不写路径快照。
+        categoryName: createCategory,
         material: createMaterial,
         brandName: createBrand,
         description: createDescription,
         factoryId: createFactoryId,
-        attributes: createAttributes,
       });
       const result = await apiFetch<{ product_id: string }>("workbench/products", {
         method: "POST",
         body: JSON.stringify(payload.body),
       });
+      let classificationSaved = false;
+      let attributesSaved = false;
+      if (createCategoryCode) {
+        const categoryId = categoryIdOf(createCategoryCode, taxonomy.categories);
+        if (categoryId) {
+          await apiFetch(`workbench/products/${result.product_id}/classification`, {
+            method: "PUT",
+            body: JSON.stringify({
+              enterprise_id: selectedEnterpriseId,
+              primary_category_id: categoryId,
+            }),
+          });
+          classificationSaved = true;
+          const values = attributeValuesPayload(createAttributes);
+          if (values.length && createTemplate?.items.length) {
+            // 分类写入会推进 configuration_version，属性写入必须用推进后的版本，
+            // 否则必然撞乐观锁；这里显式回读一次，不猜版本号。
+            const fresh = await apiFetch<{ configuration_version: number }>(
+              `workbench/products/${result.product_id}?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`,
+            );
+            await apiFetch(`workbench/products/${result.product_id}/attributes`, {
+              method: "PUT",
+              body: JSON.stringify({
+                enterprise_id: selectedEnterpriseId,
+                expected_configuration_version: fresh.configuration_version,
+                values,
+              }),
+            });
+            attributesSaved = true;
+          }
+        }
+      }
       setCreateOpen(false);
       setCreateContextEnterpriseId(null);
       setCreateName("");
       setCreateCategory("");
       setCreateCategoryCode(null);
       setCreateAttributes({});
+      setCreateTemplate(null);
       setCreateMaterial("");
       setCreateBrand("");
       setCreateDescription("");
       setCreateFactoryId(undefined);
       await loadProducts(selectedEnterpriseId);
       await openProduct(result.product_id);
-      message.success("产品档案已创建（仅保存兼容分类名称，NOMI 分类代码/版本未写入）");
+      message.success(createSuccessMessage({ classificationSaved, attributesSaved, hasEnterpriseText: Boolean(createCategory.trim()) }));
     } catch (reason) {
-      message.error(apiErrorMessage(reason));
+      const serverDetail = apiErrorServerDetail(reason);
+      message.error(serverDetail ? `创建失败：${serverDetail}` : apiErrorMessage(reason));
     } finally {
       setCreateLoading(false);
     }
+  }
+
+  /** 只提交非空属性值；空值留给服务端按「未填写」处理，不伪装成空串。 */
+  function attributeValuesPayload(values: Record<string, string>) {
+    return Object.entries(values)
+      .map(([attribute_code, value]) => ({ attribute_code, value: value.trim() }))
+      .filter((item) => item.value.length > 0);
+  }
+
+  function createSuccessMessage(input: { classificationSaved: boolean; attributesSaved: boolean; hasEnterpriseText: boolean }): string {
+    if (input.classificationSaved && input.attributesSaved) return "产品已创建；平台主分类与属性值已写入。";
+    if (input.classificationSaved) return "产品已创建；平台主分类已写入（该分类暂无属性模板，未提交属性值）。";
+    if (input.hasEnterpriseText) return "产品已创建；企业自定义分类已按 enterprise_only 保存。";
+    return "产品已创建（未设置分类，可稍后补充）。";
   }
 
   function startEditBasics() {
@@ -363,41 +543,83 @@ export default function ProductsPage() {
     if (!selectedEnterpriseId || !detail) return;
     setEditLoading(true);
     try {
-      const categorySnapshot = editCategoryCode
-        ? categoryPathLabel(editCategoryCode, taxonomy.categories)
-        : editCategory.trim();
       const payload = buildProductUpdatePayload({
         enterpriseId: selectedEnterpriseId,
         productName: editName,
-        categoryName: categorySnapshot,
-        categoryCode: editCategoryCode,
+        // 平台分类不再写进 category_name：这条通道只承载企业自定义文本（enterprise_only），
+        // 平台主分类由 /classification 独立记录，避免顺带新增企业分类字典项。
+        categoryName: editCategory,
         material: editMaterial,
         brandName: editBrand,
         description: editDescription,
-        attributes: editAttributes,
       });
-      await apiFetch(`workbench/products/${detail.product_id}`, {
+      const updated = await apiFetch<{ configuration_version?: number }>(`workbench/products/${detail.product_id}`, {
         method: "PUT",
         body: JSON.stringify(payload.body),
       });
+      let classificationSaved = false;
+      let attributesSaved = false;
+      if (editCategoryCode) {
+        const categoryId = categoryIdOf(editCategoryCode, taxonomy.categories);
+        if (categoryId) {
+          const version = typeof updated?.configuration_version === "number" ? updated.configuration_version : null;
+          const classification = await apiFetch<{ configuration_version: number }>(
+            `workbench/products/${detail.product_id}/classification`,
+            {
+              method: "PUT",
+              body: JSON.stringify({
+                enterprise_id: selectedEnterpriseId,
+                primary_category_id: categoryId,
+                ...(version === null ? {} : { expected_configuration_version: version }),
+              }),
+            },
+          );
+          classificationSaved = true;
+          const values = attributeValuesPayload(editAttributes);
+          if (values.length && editTemplate?.items.length) {
+            await apiFetch(`workbench/products/${detail.product_id}/attributes`, {
+              method: "PUT",
+              body: JSON.stringify({
+                enterprise_id: selectedEnterpriseId,
+                expected_configuration_version: classification.configuration_version,
+                values,
+              }),
+            });
+            attributesSaved = true;
+          }
+        }
+      }
       setEditOpen(false);
       setEditContextEnterpriseId(null);
       setPendingOverwrite(null);
       setEditCategoryCode(null);
       setEditAttributes({});
+      setEditTemplate(null);
       await loadProducts(selectedEnterpriseId);
       await openProduct(detail.product_id);
-      message.success(
-        replacedLegacyCategory
-          ? "产品基本资料已更新：分类已替换为所选 NOMI 分类路径，企业原自定义分类关联已被覆盖；" +
-            "企业分类字典中已新增或复用该 NOMI 路径名称（可能影响企业内其他产品可见的字典项）"
-          : "产品基本资料已更新（仅保存兼容分类名称，NOMI 分类代码/版本未写入）",
-      );
+      message.success(updateSuccessMessage({ classificationSaved, attributesSaved, replacedLegacyCategory }));
     } catch (reason) {
-      message.error(apiErrorMessage(reason));
+      const serverDetail = apiErrorServerDetail(reason);
+      if (!confirmProductVersionReload(reason, detail.product_id, () => {
+        setEditCategoryCode(null);
+        setEditAttributes({});
+      })) {
+        message.error(serverDetail ? `保存失败，服务端原因：${serverDetail}` : apiErrorMessage(reason));
+      }
     } finally {
       setEditLoading(false);
     }
+  }
+
+  function updateSuccessMessage(input: { classificationSaved: boolean; attributesSaved: boolean; replacedLegacyCategory: boolean }): string {
+    if (input.classificationSaved && input.attributesSaved) {
+      return "产品基本资料与平台主分类、属性值已更新；企业自定义分类保持不变。";
+    }
+    if (input.classificationSaved) {
+      return "产品基本资料与平台主分类已更新（该分类暂无属性模板，未提交属性值）；企业自定义分类保持不变。";
+    }
+    if (input.replacedLegacyCategory) return "产品基本资料已更新。";
+    return "产品基本资料已更新。";
   }
 
   async function loadProducts(enterpriseId: string) {
@@ -462,9 +684,11 @@ export default function ProductsPage() {
     const versionNote = conflict.currentConfigurationVersion === null
       ? ""
       : `（当前配置版本 ${conflict.currentConfigurationVersion}）`;
+    const serverDetail = apiErrorServerDetail(reason);
     modal.confirm({
       title: "产品资料已被其他成员修改",
-      content: `你保存的编辑基于旧版本${versionNote}。重新加载会放弃当前未保存的草稿，并以最新 configuration_version 作为新的编辑基线。`,
+      content: `你保存的编辑基于旧版本${versionNote}。重新加载会放弃当前未保存的草稿，并以最新 configuration_version 作为新的编辑基线。` +
+        (serverDetail ? `服务端原因：${serverDetail}` : ""),
       okText: "放弃草稿并重新加载",
       cancelText: "保留当前草稿",
       onOk: async () => {
@@ -541,11 +765,39 @@ export default function ProductsPage() {
     }
   }
 
-  function openStructureEditor() {
-    if (!detail) return;
-    setStructureContextEnterpriseId(selectedEnterpriseId);
-    setStructureContextProductId(detail.product_id);
-    setModelDrafts(detail.models.map((model) => ({
+  /**
+   * 打开结构编辑器前先读一次完整结构快照。
+   *
+   * `PUT /{id}/structure` 是整批替换：请求体里没带的型号/规格会被删除。
+   * 若拿页面里可能已过期的 `detail` 当基线（例如另一标签页刚加了一个型号），
+   * 保存就会把别人的新增静默抹掉。这里以服务端刚返回的快照作为草稿起点，
+   * 并把版本号变化告诉用户。
+   */
+  async function openStructureEditor() {
+    if (!detail || !selectedEnterpriseId) return;
+    setStructureBusy(true);
+    try {
+      const fresh = await apiFetch<ProductDetail>(
+        `workbench/products/${detail.product_id}?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`,
+      );
+      setStructureContextEnterpriseId(selectedEnterpriseId);
+      setStructureContextProductId(fresh.product_id);
+      setStructureFactories(fresh.factories || []);
+      setModelDrafts(modelsToDrafts(fresh.models));
+      setStructureOpen(true);
+      if (fresh.configuration_version !== detail.configuration_version) {
+        message.info(`已按最新结构快照（配置版本 ${fresh.configuration_version}）打开编辑器。`);
+      }
+    } catch (reason) {
+      const serverDetail = apiErrorServerDetail(reason);
+      message.error(serverDetail ? `读取结构快照失败：${serverDetail}` : apiErrorMessage(reason));
+    } finally {
+      setStructureBusy(false);
+    }
+  }
+
+  function modelsToDrafts(models: ProductModel[]): ModelDraft[] {
+    return models.map((model) => ({
       model_id: model.model_id,
       model_code: model.model_code || "",
       model_name: model.model_name || "",
@@ -560,8 +812,7 @@ export default function ProductsPage() {
           sort_order: spec.sort_order,
         })),
       })),
-    })));
-    setStructureOpen(true);
+    }));
   }
 
   function updateModelDraft(index: number, patch: Partial<ModelDraft>) {
@@ -621,7 +872,7 @@ export default function ProductsPage() {
         body: JSON.stringify({
           enterprise_id: selectedEnterpriseId,
           expected_configuration_version: detail.configuration_version,
-          factory_relations: detail.factories.map((factory) => ({
+          factory_relations: structureFactories.map((factory) => ({
             factory_id: factory.factory_id,
             production_relation_type: factory.production_relation_type,
           })),
@@ -649,15 +900,64 @@ export default function ProductsPage() {
       await openProduct(detail.product_id);
       message.success("型号与规格已保存");
     } catch (reason) {
+      const serverDetail = apiErrorServerDetail(reason);
       if (!confirmProductVersionReload(reason, detail.product_id, () => {
         setStructureOpen(false);
         setStructureContextEnterpriseId(null);
         setStructureContextProductId(null);
       })) {
-        message.error(apiErrorMessage(reason));
+        // 被引用的型号/规格不能删除：必须把服务端原因如实说出来，
+        // 否则用户只会看到「操作不允许」，不知道要先去解哪条引用。
+        message.error(serverDetail ? `保存失败，服务端原因：${serverDetail}` : apiErrorMessage(reason));
       }
     } finally {
       setStructureBusy(false);
+    }
+  }
+
+  /** 材料明细整批替换：先以服务端快照为基线，保存带 expected_configuration_version。 */
+  async function saveMaterials() {
+    if (!selectedEnterpriseId || !detail || !canWrite) return;
+    if (materialDrafts.some((item) => !item.material_name.trim())) {
+      message.warning("材料名称不能为空；如需删除请点「删除」而不是留空");
+      return;
+    }
+    const duplicate = materialDrafts.find((item, index) => materialDrafts.findIndex(
+      (other) => other.material_name.trim().toLowerCase() === item.material_name.trim().toLowerCase()
+        && other.material_role === item.material_role,
+    ) !== index);
+    if (duplicate) {
+      message.warning(`材料「${duplicate.material_name.trim()}」在同一角色下重复，服务端会拒绝整批提交`);
+      return;
+    }
+    setMaterialsBusy(true);
+    setMaterialsNote("");
+    try {
+      const result = await apiFetch<{ configuration_version: number }>(
+        `workbench/products/${detail.product_id}/materials`,
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            enterprise_id: selectedEnterpriseId,
+            expected_configuration_version: detail.configuration_version,
+            materials: materialDrafts.map((item) => ({
+              material_name: item.material_name.trim(),
+              material_role: item.material_role,
+              note: item.note?.trim() || null,
+            })),
+          }),
+        },
+      );
+      setMaterialsNote(`材料明细已按整批替换保存（共 ${materialDrafts.length} 条，配置版本 ${result.configuration_version}）。`);
+      await openProduct(detail.product_id);
+      message.success("材料明细已保存");
+    } catch (reason) {
+      const serverDetail = apiErrorServerDetail(reason);
+      if (!confirmProductVersionReload(reason, detail.product_id, () => setMaterialDrafts([]))) {
+        message.error(serverDetail ? `保存失败，服务端原因：${serverDetail}` : apiErrorMessage(reason));
+      }
+    } finally {
+      setMaterialsBusy(false);
     }
   }
 
@@ -843,9 +1143,6 @@ export default function ProductsPage() {
   const detailError = detailMatches ? detailState.error : "";
   const organization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
   const canWrite = ["owner", "admin", "editor"].includes(organization?.membership_role || "viewer");
-  const createTemplate = attributeTemplateFor(createCategoryCode, taxonomy.categories);
-  const editTemplate = attributeTemplateFor(editCategoryCode, taxonomy.categories);
-  const detailTemplate = attributeTemplateFor(detailCategoryCode, taxonomy.categories);
   const taxonomyNotice = taxonomy.source === "api" ? "" : taxonomy.notice;
   const current = state.enterpriseId === selectedEnterpriseId;
   const items = current ? state.items : [];
@@ -918,26 +1215,38 @@ export default function ProductsPage() {
               { key: "description", label: "产品描述", children: detail.description || "未填写" },
             ]} />
             <section>
-              <Typography.Title level={5}>NOMI 分类与属性模板</Typography.Title>
+              <Typography.Title level={5}>平台分类与属性</Typography.Title>
+              <Space wrap>
+                <Tag color={detail.classification_status === "platform_classified" ? "green" : "default"}>
+                  {CLASSIFICATION_STATUS_LABELS[detail.classification_status || "unclassified"] || detail.classification_status}
+                </Tag>
+                {detail.primary_platform_category ? (
+                  <Typography.Text>
+                    平台主分类：
+                    {categoryPathLabel(
+                      taxonomy.categories.find((item) => item.category_id === detail.primary_platform_category?.category_id)?.code,
+                      taxonomy.categories,
+                    ) || detail.primary_platform_category.category_name || detail.primary_platform_category.category_code || "（未知分类）"}
+                  </Typography.Text>
+                ) : <Typography.Text type="secondary">尚未关联平台主分类</Typography.Text>}
+              </Space>
               <Typography.Paragraph className="page-note">
-                当前企业自定义分类：{detail.categories.map((item) => item.category_name).join("、") || "未分类"}。平台主分类写入接口（PUT /workbench/products/&#123;id&#125;/classification）尚未就绪，本区块选择与属性不会提交。
+                企业自定义分类：{detail.categories.map((item) => item.category_name).join("、") || "未设置"}。
+                平台主分类由 PUT /workbench/products/&#123;id&#125;/classification 单独记录，不改写企业自定义分类，也不新增企业分类字典项。
+                分类与属性值的编辑入口在「编辑基本资料」。
               </Typography.Paragraph>
-              <ProductCategorySelect
-                categories={taxonomy.categories}
-                value={detailCategoryCode}
-                onChange={(code) => { setDetailCategoryCode(code); setDetailAttributes({}); }}
-                disabled={!canWrite}
-                sourceLabel={TAXONOMY_SOURCE_LABEL[taxonomy.source]}
-                source={taxonomy.source}
-                idPrefix={`detail-category-${detail.product_id}`}
-              />
-              <ProductAttributeTemplate
-                template={detailTemplate}
-                values={detailAttributes}
-                onChange={(code, value) => setDetailAttributes((current) => ({ ...current, [code]: value }))}
-                disabled={!canWrite}
-                categoryLabel={detailCategoryCode ? categoryPathLabel(detailCategoryCode, taxonomy.categories) : undefined}
-              />
+              <Typography.Text strong>已保存的属性值</Typography.Text>
+              {persistedAttributes.error ? (
+                <Alert type="error" showIcon message={`属性值读取失败：${persistedAttributes.error}`} />
+              ) : persistedAttributes.items.length ? (
+                <Descriptions column={1} size="small" bordered items={persistedAttributes.items.map((item) => ({
+                  key: item.attribute_code,
+                  label: item.label,
+                  children: `${item.value_text}${item.unit_code ? ` ${item.unit_code}` : ""}`,
+                }))} />
+              ) : (
+                <Typography.Text type="secondary">该产品尚未保存属性值（属性只能在其分类已有已发布模板时写入）。</Typography.Text>
+              )}
             </section>
             <section>
               <Typography.Title level={5}>材料明细</Typography.Title>
@@ -946,15 +1255,37 @@ export default function ProductsPage() {
                 materials={materialDrafts}
                 onChange={setMaterialDrafts}
                 disabled={!canWrite}
+                pendingBackend={false}
               />
+              {materialsNote && <Alert className="materials-saved-note" type="success" showIcon message={materialsNote} />}
+              {canWrite && (
+                <Space>
+                  <Button loading={materialsBusy} onClick={() => void saveMaterials()}>保存材料明细</Button>
+                  <Typography.Text className="page-note">
+                    PUT /workbench/products/&#123;id&#125;/materials 为整批替换：提交的列表就是保存后的全部材料。
+                  </Typography.Text>
+                </Space>
+              )}
             </section>
             <section>
               <Typography.Title level={5}>产品工艺路线</Typography.Title>
-              <ProductProcessRoute steps={processSteps} onChange={setProcessSteps} disabled={!canWrite} />
+              <ProductProcessRoute steps={processSteps} onChange={setProcessSteps} disabled />
             </section>
             <section>
               <Typography.Title level={5}>实际生产工厂</Typography.Title>
-              {detail.factories.length ? <List size="small" dataSource={detail.factories} renderItem={(item) => <List.Item>{item.factory_name}<Tag>{item.production_relation_type}</Tag></List.Item>} /> : <Typography.Text type="secondary">尚未关联工厂</Typography.Text>}
+              {detail.factories.length ? (
+                <List size="small" dataSource={detail.factories} renderItem={(item) => (
+                  <List.Item>
+                    {item.factory_name}
+                    <Tag>{RELATION_TYPE_LABELS[item.production_relation_type] || item.production_relation_type}</Tag>
+                    <Typography.Text className="table-subtext">关系状态：{item.relation_status}</Typography.Text>
+                  </List.Item>
+                )} />
+              ) : <Typography.Text type="secondary">尚未关联工厂</Typography.Text>}
+              <Typography.Paragraph className="page-note">
+                关系类型与资料来源以企业/工厂申报为准：产品关联不推导工厂所有权，也不代表 NOMI 认证。
+                供应商资料池按企业主动提交的展示资料向采购客户呈现，不要求采购客户逐个工厂申请授权。
+              </Typography.Paragraph>
             </section>
             <section>
               <Space style={{ width: "100%", justifyContent: "space-between" }}>
@@ -1013,7 +1344,10 @@ export default function ProductsPage() {
             <section>
               <Typography.Title level={5}>价格阶梯</Typography.Title>
               {detail.price_tiers.length ? <List size="small" dataSource={detail.price_tiers} renderItem={(item) => <List.Item><Space wrap>{item.minimum_quantity}{item.maximum_quantity ? `–${item.maximum_quantity}` : "+"} · {item.currency_code} {item.price_amount}/{item.price_unit_code}<Tag>{item.visibility_scope}</Tag></Space></List.Item>} /> : <Typography.Text type="secondary">未设置价格阶梯</Typography.Text>}
-              <Typography.Paragraph className="page-note">价格信息仅按企业设置的披露范围对外展示。</Typography.Paragraph>
+              <Typography.Paragraph className="page-note">
+                价格阶梯属企业内部商业条款：产品对外档案（采购客户可见）只展示 MOQ，不展示阶梯价格。
+                本区块的可见性是内部数据范围，不是对外披露开关。
+              </Typography.Paragraph>
             </section>
           </Space>
         ) : null}
@@ -1076,7 +1410,8 @@ export default function ProductsPage() {
         width={980}
       >
         <Typography.Paragraph className="page-note">
-          不关联型号表示适用于整个产品。价格披露默认私有；只有明确授权后才选择平台或指定合作伙伴可见。
+          不关联型号表示适用于整个产品。MOQ 可进入产品对外档案；价格阶梯仅企业内部维护、不对外展示。
+          价格披露范围默认私有，只有明确授权后才选择平台或指定合作伙伴可见。
         </Typography.Paragraph>
         <section>
           <div className="panel-toolbar"><strong>最小起订量（MOQ）</strong><Button size="small" onClick={addMoqDraft}>添加 MOQ</Button></div>
@@ -1167,7 +1502,7 @@ export default function ProductsPage() {
         <Typography.Paragraph className="page-note">上传后必须通过安全扫描才可绑定和展示。图片由企业自主提交，不代表平台核验产品真实性。</Typography.Paragraph>
       </Modal>
       <Modal
-        title="确认替换企业自定义分类"
+        title="确认设为平台主分类"
         open={Boolean(pendingOverwrite)}
         onCancel={() => setPendingOverwrite(null)}
         onOk={() => void confirmOverwriteAndSave()}
@@ -1181,9 +1516,8 @@ export default function ProductsPage() {
           {pendingOverwrite?.warning.detail}
         </Typography.Paragraph>
         <Typography.Paragraph className="page-note">
-          若需同时保留企业原分类与平台分类，请等后端支持「原分类 + NOMI 关联」双字段后再操作；本页不会调用未就绪的
-          <code> PUT /workbench/products/&#123;id&#125;/classification </code>
-          接口。
+          保存会调用 <code>PUT /workbench/products/&#123;id&#125;/classification</code> 把该分类记为平台主分类。
+          企业自定义分类不会被删除，也不会新增或复用企业分类字典项；两者并行保留。
         </Typography.Paragraph>
       </Modal>
       <Modal title="新建产品档案" open={createOpen && createContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setCreateOpen(false); setCreateContextEnterpriseId(null); }} onOk={() => void createProduct()} confirmLoading={createLoading} okText="创建产品" width={620}>
@@ -1205,6 +1539,7 @@ export default function ProductsPage() {
             values={createAttributes}
             onChange={(code, value) => setCreateAttributes((current) => ({ ...current, [code]: value }))}
             categoryLabel={categoryPathLabel(createCategoryCode, taxonomy.categories)}
+            pendingBackend={false}
           />
         )}
         <div className="form-grid-two">
@@ -1234,6 +1569,7 @@ export default function ProductsPage() {
             values={editAttributes}
             onChange={(code, value) => setEditAttributes((current) => ({ ...current, [code]: value }))}
             categoryLabel={categoryPathLabel(editCategoryCode, taxonomy.categories)}
+            pendingBackend={false}
           />
         )}
         <div className="form-grid-two">

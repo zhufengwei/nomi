@@ -38,6 +38,15 @@ const MOCK_PORT = Number(process.env.E2E_MOCK_PORT || 18091);
 const NEXT_PORT = Number(process.env.E2E_PORT || 3113);
 const BASE = `http://127.0.0.1:${NEXT_PORT}`;
 const KEEP = process.env.E2E_KEEP === "1";
+/**
+ * 只跑指定场景（例：`E2E_ONLY=S11 npm run e2e` 做窄屏矩阵单点复现）。
+ * 完整回归仍是不带该变量的默认行为；这里只是缩短「改一处断言 → 复跑」的回路，
+ * 不改变任何用例内容，也不允许用它跑出「全绿」结论（SUMMARY 行会标出过滤状态）。
+ */
+const ONLY = (process.env.E2E_ONLY || "").split(",").map((item) => item.trim()).filter(Boolean);
+/** 只跑指定视口标签（例：`E2E_VIEWPORT=320x568`）。 */
+const VIEWPORT_FILTER = (process.env.E2E_VIEWPORT || "").trim();
+const runs = (tag) => ONLY.length === 0 || ONLY.includes(tag);
 
 const results = [];
 const cleanupTasks = [];
@@ -343,16 +352,6 @@ async function clickText(cdp, text, scope = "document") {
   })()`);
 }
 
-async function clickSelector(cdp, selector) {
-  return cdp.eval(`(() => {
-    const node = document.querySelector(${JSON.stringify(selector)});
-    if (!node) return "no-node";
-    if (node.disabled) return "disabled";
-    node.click();
-    return "ok";
-  })()`);
-}
-
 async function scrollTo(cdp, selector) {
   await cdp.eval(`(() => {
     const node = document.querySelector(${JSON.stringify(selector)});
@@ -573,8 +572,41 @@ async function modalText(cdp, title) {
   })()`);
 }
 
+/**
+ * 页面内「真的可见」判定片段（可以直接嵌进 cdp.eval 的模板里当函数用）。
+ *
+ * antd 关闭 Modal/Drawer 后节点仍留在 DOM，`.ant-modal` / `.ant-drawer-body` 这类
+ * 选择器命中的可能是上一轮已经关掉的残影。只用 querySelector 判断「有没有」会
+ * 把「已关闭」当成「已打开」，进而点到隐藏节点、读到上一条文案 —— 必须按几何 +
+ * 计算样式判定。
+ */
+const VISIBLE_FN = `(node) => {
+  if (!node) return false;
+  const rect = node.getBoundingClientRect();
+  if (!(rect.width > 0 && rect.height > 0)) return false;
+  const host = node.closest(".ant-modal-wrap") || node.closest(".ant-drawer");
+  const style = host ? window.getComputedStyle(host) : null;
+  if (style && style.display === "none") return false;
+  if (style && (style.visibility === "hidden" || style.opacity === "0")) return false;
+  return rect.right > 0 && rect.bottom > 0
+    && rect.left < window.innerWidth && rect.top < window.innerHeight;
+}`;
+
+/** 抽屉是否真的打开：关掉的抽屉仍留着 `.ant-drawer-body`，必须量 wrapper 几何。 */
+async function drawerIsOpen(cdp) {
+  return cdp.eval(`(() => {
+    const visible = ${VISIBLE_FN};
+    const wrapper = document.querySelector(".ant-drawer-content-wrapper")
+      || document.querySelector(".ant-drawer-content");
+    if (!wrapper) return false;
+    if (!visible(wrapper)) return false;
+    const body = document.querySelector(".ant-drawer-body");
+    return visible(body);
+  })()`);
+}
+
 async function openDrawer(cdp) {
-  if (await cdp.eval("!!document.querySelector('.ant-drawer-body')")) return "already";
+  if (await drawerIsOpen(cdp)) return "already";
   const box = await cdp.eval(`(() => {
     const row = document.querySelector("tbody tr.ant-table-row");
     if (!row) return { err: "no-row" };
@@ -583,10 +615,53 @@ async function openDrawer(cdp) {
   })()`);
   if (box.err) return box.err;
   await clickPoint(cdp, box.x, box.y);
-  await waitFor(async () => cdp.eval("!!document.querySelector('.ant-drawer-body')"), 8000, "产品详情抽屉");
+  const opened = await waitFor(async () => drawerIsOpen(cdp), 8000, "产品详情抽屉").catch(() => false);
+  if (!opened) return "no-drawer";
   // 抽屉滑入动画结束后再操作内部控件，否则下拉定位仍在动，点击会落空
   await sleep(700);
   return "ok";
+}
+
+/** 关掉当前打开的抽屉（只点真的可见的那个关闭按钮）。 */
+async function closeDrawer(cdp) {
+  const clicked = await cdp.eval(`(() => {
+    const visible = ${VISIBLE_FN};
+    const close = Array.from(document.querySelectorAll(".ant-drawer-close")).find(visible);
+    if (!close) return "no-close";
+    close.click();
+    return "ok";
+  })()`);
+  if (clicked === "ok") {
+    await waitFor(async () => (await drawerIsOpen(cdp)) === false, 6000, "抽屉关闭").catch(() => false);
+    await sleep(300);
+  }
+  return clicked;
+}
+
+/** 取「当前可见」的那个 Modal 的文案；needle 用于区分同页多个弹窗。 */
+async function visibleModalText(cdp, needle) {
+  return cdp.eval(`(() => {
+    const visible = ${VISIBLE_FN};
+    const modal = Array.from(document.querySelectorAll(".ant-modal"))
+      .find((node) => visible(node) && node.innerText.includes(${JSON.stringify(needle)}));
+    return modal ? modal.innerText.replace(/\\s+/g, " ") : "";
+  })()`);
+}
+
+/** 点「当前可见」弹窗里的按钮：隐藏残影里的同名按钮点下去不会产生任何真实交互。 */
+async function clickVisibleButton(cdp, text, needle) {
+  return cdp.eval(`(() => {
+    const visible = ${VISIBLE_FN};
+    const modal = Array.from(document.querySelectorAll(".ant-modal"))
+      .find((node) => visible(node) && node.innerText.includes(${JSON.stringify(needle)}));
+    if (!modal) return "no-modal";
+    const target = Array.from(modal.querySelectorAll("button"))
+      .find((node) => node.innerText.replace(/\\s/g, "") === ${JSON.stringify(text.replace(/\s/g, ""))});
+    if (!target) return "no-button";
+    if (target.disabled) return "disabled";
+    target.click();
+    return "ok";
+  })()`);
 }
 
 async function mockRequests() {
@@ -613,89 +688,77 @@ async function navigate(cdp, path) {
  * ------------------------------------------------------------------ */
 async function scenario1(cdp) {
   const drawer = await openDrawer(cdp);
-  await scrollTo(cdp, ".ant-drawer-body .product-category-select");
-  // P3 观测：记录下拉展开瞬间与触发器的几何关系（是否压在 trigger 上、是否被视口裁切）
-  const openGeometry = await (async () => {
-    const opened = await openTree(cdp, "detail-category-prod-1-tree");
-    if (opened !== "opened") return { opened };
-    const shape = await cdp.eval(`(() => {
-      const input = document.querySelector("#detail-category-prod-1-tree");
-      const root = input && input.closest(".ant-select");
-      const dropdown = Array.from(document.querySelectorAll(".ant-select-dropdown"))
-        .find((node) => !node.className.includes("hidden"));
-      if (!root || !dropdown) return { err: "no-shape" };
-      const trigger = root.getBoundingClientRect();
-      const box = dropdown.getBoundingClientRect();
-      return {
-        trigger: [Math.round(trigger.x), Math.round(trigger.y), Math.round(trigger.height)],
-        dropdown: [Math.round(box.x), Math.round(box.y), Math.round(box.height)],
-        overlapPx: Math.round(Math.max(0, Math.min(trigger.bottom, box.bottom) - Math.max(trigger.top, box.top))),
-        insideViewport: box.top >= 0 && box.bottom <= window.innerHeight,
-        parent: dropdown.parentElement ? String(dropdown.parentElement.className).slice(0, 60) : null,
-      };
-    })()`);
-    return { opened, ...shape };
-  })();
-  const basketPick = await pickTree(cdp, "detail-category-prod-1-tree", "洗衣篮");
+  // 属性模板现在跟随「编辑基本资料」里的平台分类选择（详情区块只读展示已保存值），
+  // 所以模板切换的用例搬进编辑弹窗，而不是在抽屉里点树。
+  const edit = await clickText(cdp, "编辑基本资料", "document.querySelector('.ant-drawer-body') || document");
+  await waitFor(async () => cdp.eval(`!!document.querySelector("#edit-category-tree")`), 12000, "编辑弹窗分类选择器");
+  await sleep(300);
+
+  const basketPick = await pickTree(cdp, "edit-category-tree", "洗衣篮");
+  const basketTemplateReady = await waitFor(
+    async () => cdp.eval(`!!document.querySelector("#attr-N06-02-01-stackable")`), 10000, "洗衣篮属性模板",
+  ).then(() => true).catch(() => false);
   const basket = await cdp.eval(`(() => {
-    const body = document.querySelector(".ant-drawer-body");
-    const template = body && body.querySelector(".product-attribute-template");
-    const input = document.querySelector("#detail-category-prod-1-tree");
+    const modal = Array.from(document.querySelectorAll(".ant-modal")).find((node) => node.innerText.includes("编辑产品基本资料"));
+    const template = modal && modal.querySelector(".product-attribute-template");
+    const input = document.querySelector("#edit-category-tree");
     const root = input && input.closest(".ant-select");
-    const dropdowns = Array.from(document.querySelectorAll(".ant-select-dropdown"))
-      .filter((node) => !node.className.includes("hidden"));
-    const triggerRect = root ? root.getBoundingClientRect() : null;
-    const dropdownBox = dropdowns[0] ? dropdowns[0].getBoundingClientRect() : null;
-    // P3 量化指标：下拉与触发器在纵向的重叠像素（>0 表示下拉压住了触发器本身）
-    const overlapPx = triggerRect && dropdownBox
-      ? Math.round(Math.max(0, Math.min(triggerRect.bottom, dropdownBox.bottom) - Math.max(triggerRect.top, dropdownBox.top)))
-      : null;
+    const dropdowns = Array.from(document.querySelectorAll(".ant-select-dropdown")).filter((node) => !node.className.includes("hidden"));
     return {
       exists: !!template,
-      text: template ? template.innerText.replace(/\\n/g, " ") : "",
-      selected: root ? root.innerText.replace(/\\n/g, " ").trim().slice(0, 40) : "",
+      text: modal ? modal.innerText.replace(/\\s+/g, " ") : "",
+      selected: root ? root.innerText.replace(/\\s+/g, " ").trim().slice(0, 40) : "",
       dropdownOpen: dropdowns.length,
-      dropdownRect: dropdownBox ? [Math.round(dropdownBox.x), Math.round(dropdownBox.y), Math.round(dropdownBox.height)] : null,
-      triggerRect: triggerRect ? [Math.round(triggerRect.x), Math.round(triggerRect.y), Math.round(triggerRect.height)] : null,
-      overlapPx,
-      drawerScroll: body ? Math.round(body.scrollTop) : null,
-      activeEl: document.activeElement ? String(document.activeElement.className).slice(0, 40) : null,
     };
   })()`);
-  await scrollTo(cdp, ".ant-drawer-body .product-category-select");
-  const tshirtPick = await pickTree(cdp, "detail-category-prod-1-tree", "T 恤");
+
+  const tshirtPick = await pickTree(cdp, "edit-category-tree", "T 恤");
+  const tshirtTemplateSettled = await waitFor(
+    async () => cdp.eval(`(() => {
+      const modal = Array.from(document.querySelectorAll(".ant-modal")).find((node) => node.innerText.includes("编辑产品基本资料"));
+      return !!modal && (!!modal.querySelector(".product-attribute-template") || modal.innerText.includes("该分类尚未配置属性模板"));
+    })()`), 10000, "T 恤属性模板状态",
+  ).then(() => true).catch(() => false);
   const tshirt = await cdp.eval(`(() => {
-    const body = document.querySelector(".ant-drawer-body");
-    const template = body && body.querySelector(".product-attribute-template");
-    const input = document.querySelector("#detail-category-prod-1-tree");
+    const modal = Array.from(document.querySelectorAll(".ant-modal")).find((node) => node.innerText.includes("编辑产品基本资料"));
+    const template = modal && modal.querySelector(".product-attribute-template");
+    const input = document.querySelector("#edit-category-tree");
     const root = input && input.closest(".ant-select");
     return {
-      exists: !!template,
-      text: template ? template.innerText.replace(/\\n/g, " ") : "",
-      selected: root ? root.innerText.replace(/\\n/g, " ").trim().slice(0, 40) : "",
+      templateExists: !!template,
+      text: modal ? modal.innerText.replace(/\\s+/g, " ") : "",
+      selected: root ? root.innerText.replace(/\\s+/g, " ").trim().slice(0, 40) : "",
     };
   })()`);
+
   record(
-    "S1 分类树选择后属性模板随之切换",
-    drawer === "ok" || drawer === "already",
-    { drawer, basketPick, tshirtPick, basketExists: basket.exists, basketSelected: basket.selected, tshirtSelected: tshirt.selected,
-      firstPickState: {
-        drawerOpenGeometry: openGeometry,
-        dropdownOpen: basket.dropdownOpen,
-        triggerRect: basket.triggerRect,
-        drawerScroll: basket.drawerScroll,
-        activeEl: basket.activeEl,
-      } },
-  );
-  record(
-    "S1b 洗衣篮模板含可叠放、T 恤模板含面料成分且互不串台",
-    basketPick === "ok" && tshirtPick === "ok"
+    "S1 编辑弹窗里选分类后属性模板随之切换（两棵分类读到不同模板）",
+    (drawer === "ok" || drawer === "already") && edit === "ok"
+      && basketPick === "ok" && tshirtPick === "ok" && tshirtTemplateSettled === true
       && basket.selected.includes("洗衣篮") && tshirt.selected.includes("T 恤")
-      && basket.exists && tshirt.exists
-      && basket.text.includes("可叠放") && !basket.text.includes("面料成分")
-      && tshirt.text.includes("面料成分") && !tshirt.text.includes("可叠放"),
-    { basketPick, tshirtPick, basketText: basket.text.slice(0, 160), tshirtText: tshirt.text.slice(0, 160) },
+      && basket.text !== tshirt.text,
+    { drawer, edit, basketPick, tshirtPick, basketTemplateReady, tshirtTemplateSettled,
+      basketSelected: basket.selected, tshirtSelected: tshirt.selected,
+      basketText: basket.text.slice(0, 160), tshirtText: tshirt.text.slice(0, 160) },
   );
+  record(
+    "S1b 洗衣篮模板含「可叠放」；平台未配置模板的分类显示未配置，不回退契约样例字段",
+    basketPick === "ok" && tshirtPick === "ok" && basketTemplateReady === true
+      && basket.exists === true
+      && basket.text.includes("可叠放") && !basket.text.includes("面料成分")
+      // T 恤在平台侧没有已发布模板：必须明确说未配置，不得把 fixture 的面料成分当成平台配置
+      && tshirt.templateExists === false
+      && tshirt.text.includes("该分类尚未配置属性模板")
+      && !tshirt.text.includes("面料成分"),
+    { basketPick, tshirtPick, basketText: basket.text.slice(0, 200), tshirtText: tshirt.text.slice(0, 200), tshirtTemplateExists: tshirt.templateExists },
+  );
+
+  await cdp.eval(`(() => {
+    const modal = Array.from(document.querySelectorAll(".ant-modal")).find((node) => node.innerText.includes("编辑产品基本资料"));
+    const cancel = modal && Array.from(modal.querySelectorAll("button")).find((b) => b.innerText.includes("取消"));
+    if (cancel) cancel.click();
+  })()`);
+  await sleep(500);
 }
 
 async function scenario2(cdp) {
@@ -736,28 +799,32 @@ async function scenario2(cdp) {
 
 async function scenario3(cdp) {
   await scrollTo(cdp, ".ant-drawer-body .product-process-route");
-  // 抽屉里工艺路线初始为空：先按企业实际操作「添加工序」再填名称
-  for (let index = 0; index < 3; index += 1) {
-    await clickText(cdp, "添加工序", "document.querySelector('.ant-drawer-body .product-process-route')");
-    await sleep(450);
-  }
-  const names = ["裁剪", "缝制", "质检"];
-  for (let index = 0; index < names.length; index += 1) {
-    await setInput(cdp, `.ant-drawer-body input[aria-label="第 ${index + 1} 道工序名称"]`, names[index]);
-    await sleep(200);
-  }
-  await sleep(500);
-  const readOrder = () => cdp.eval(`(() => Array.from(
-    document.querySelectorAll(".ant-drawer-body .process-step-row input[aria-label$='工序名称']"))
-    .map((node) => node.value).filter(Boolean))()`);
-  const before = await readOrder();
-  const move = await clickSelector(cdp, ".ant-drawer-body button[aria-label='上移第 3 道工序']");
-  await sleep(900);
-  const after = await readOrder();
+  // 工艺路线在 PR #19/#21/#22 都没有字段或端点：界面必须显式「暂不支持」并禁用编辑，
+  // 而不是让用户以为填了会保存。这里断言的是这条状态，不是工序排序交互。
+  const state = await cdp.eval(`(() => {
+    const root = document.querySelector(".ant-drawer-body .product-process-route");
+    if (!root) return { err: "no-route" };
+    const alert = root.querySelector(".process-route-unsupported");
+    const add = Array.from(root.querySelectorAll("button")).find((b) => b.innerText.includes("添加工序"));
+    return {
+      alertText: alert ? alert.innerText.replace(/\\s+/g, " ") : "",
+      addExists: !!add,
+      addDisabled: add ? add.disabled : null,
+      hasSteps: root.querySelectorAll(".process-step-row").length,
+    };
+  })()`);
+  const requests = await mockRequests();
+  const wroteProcess = requests.filter((item) => /process/.test(String(item.path)));
+
   record(
-    "S3 工序上移后显示顺序与数据顺序一致",
-    move === "ok" && before.join(",") === "裁剪,缝制,质检" && after.join(",") === "裁剪,质检,缝制",
-    { before, after, move },
+    "S3 工艺路线：无后端字段/端点时显示「暂不支持」并禁用编辑，不发写入请求",
+    state.err === undefined
+      && state.alertText.includes("暂不支持")
+      && state.alertText.includes("工艺路线无法保存")
+      && state.addDisabled === true
+      && state.hasSteps === 0
+      && wroteProcess.length === 0,
+    { ...state, wroteProcess: wroteProcess.length },
   );
 }
 
@@ -767,7 +834,9 @@ async function scenario4(cdp) {
     if (close) close.click();
   })()`);
   await sleep(900);
-  const add = await clickText(cdp, "添加到本地清单", "document");
+  const capabilityPick = await pickTree(cdp, "capability-category-tree", "洗衣篮");
+  const add = await clickText(cdp, "提交能力声明", "document.querySelector('.enterprise-capability-panel') || document");
+  const capabilityRequest = await waitForMock((item) => item.kind === "capability-create", "能力声明提交").catch(() => null);
   await sleep(700);
   const openCreate = await clickText(cdp, "新建产品", "document");
   await waitFor(async () => cdp.eval("!!document.querySelector('.ant-modal .category-writeback-notice')"), 12000, "新建产品弹窗");
@@ -819,13 +888,20 @@ async function scenario4(cdp) {
   const created = await waitForMock((item) => item.kind === "product-create", "产品创建请求").catch(() => null);
   const keys = created && created.body ? Object.keys(created.body).sort() : [];
   const forbidden = keys.filter((key) => /capabilit|declaration|attribute|process_step|material_list/.test(key));
+  const capabilityBody = capabilityRequest && capabilityRequest.body ? capabilityRequest.body : {};
+  // 反向检查：能力声明请求里也不得混入产品档案字段（两边是独立事实）
+  const capabilityLeaks = Object.keys(capabilityBody).filter((key) => /product|model|variant|moq|image/.test(key));
   const modalAfter = keys.length ? "" : await modalText(cdp, "新建产品档案");
   record(
-    "S4 企业能力声明草稿与产品创建请求隔离（请求体无能力/属性字段）",
-    add === "ok" && openCreate === "ok" && filled === "ok" && pick === "ok" && factory === "ok"
+    "S4 能力声明（独立端点）与产品创建请求互不夹带字段",
+    add === "ok" && !!capabilityRequest && capabilityPick === "ok"
+      && openCreate === "ok" && filled === "ok" && pick === "ok" && factory === "ok"
       && keys.join(",") === "brand_name,category_name,description,enterprise_id,factory_relations,material,product_name"
-      && forbidden.length === 0,
-    { add, createClick, filled, pick, factory, formState, keys, forbidden,
+      && forbidden.length === 0
+      && capabilityLeaks.length === 0
+      && capabilityBody.category_id === "cat-N06-02-01",
+    { add, capabilityPick, capabilityBody, capabilityLeaks,
+      createClick, filled, pick, factory, formState, keys, forbidden,
       categoryName: created && created.body ? created.body.category_name : null,
       toast, modalAfter: modalAfter.slice(0, 200) },
   );
@@ -1024,7 +1100,7 @@ async function scenario7(cdp) {
 
   await scrollTo(cdp, ".enterprise-capability-panel");
   const pick = await pickTree(cdp, "capability-category-tree", "洗衣篮");
-  const add = await clickText(cdp, "添加到本地清单", "document.querySelector('.enterprise-capability-panel') || document");
+  const add = await clickText(cdp, "提交能力声明", "document.querySelector('.enterprise-capability-panel') || document");
   await waitFor(async () => cdp.eval(`document.querySelectorAll(".enterprise-capability-panel .ant-list-item").length > 0`), 8000, "企业 A 能力声明条目");
   const before = await cdp.eval(`(() => Array.from(document.querySelectorAll(".enterprise-capability-panel .ant-list-item"))
     .map((node) => node.innerText.replace(/\\n/g, " ").trim()))()`);
@@ -1063,7 +1139,7 @@ async function scenario7(cdp) {
     "S7 切换企业后声明清单、备注、工厂、分类输入全部清空（无「未提交」残留）",
     pick === "ok" && add === "ok" && noteFilled === "ok" && factoryPicked === "ok"
       && filled.note.includes("企业 A 的备注") && filled.factory.includes("苏州一号工厂")
-      && before.some((item) => item.includes("未提交"))
+      && before.some((item) => item.includes("已提交"))
       && switched === "ok" && settled === true
       && after.items.length === 0 && after.pendingDraft === false
       // 备注控件必须仍在（只是被清空），否则「清空」可能是控件被卸载而不是重置
@@ -1091,20 +1167,19 @@ async function scenario8(cdp) {
   await scrollTo(cdp, ".ant-modal .product-category-select");
   const pick = await pickTree(cdp, "edit-category-tree", "洗衣篮");
   const save = await clickText(cdp, "保存", `Array.from(document.querySelectorAll(".ant-modal")).find((node) => node.innerText.includes("编辑产品基本资料"))`);
-  const confirmText = await waitFor(async () => cdp.eval(`(() => {
-    const modal = Array.from(document.querySelectorAll(".ant-modal"))
-      .find((node) => node.innerText.includes("确认替换企业自定义分类"));
-    return modal ? modal.innerText.replace(/\\n/g, " | ") : "";
-  })()`), 8000, "分类替换确认框").catch(() => "");
-  const sentBeforeConfirm = (await mockRequests()).filter((item) => item.kind === "product-update").length;
+  const confirmText = await waitFor(
+    async () => (await visibleModalText(cdp, "确认设为平台主分类")) || "",
+    8000, "分类替换确认框",
+  ).catch(() => "");
+  const sentBeforeConfirm = (await mockRequests()).filter((item) => item.kind === "product-update" || item.kind === "product-classification").length;
 
   // 第一段：取消 → 必须零请求，且企业原分类不变
-  const cancelled = await clickText(cdp, "取消，保留原分类", `Array.from(document.querySelectorAll(".ant-modal")).find((node) => node.innerText.includes("确认替换企业自定义分类"))`);
+  const cancelled = await clickVisibleButton(cdp, "取消，保留原分类", "确认设为平台主分类");
   await sleep(1200);
-  const afterCancel = (await mockRequests()).filter((item) => item.kind === "product-update").length;
+  const afterCancel = (await mockRequests()).filter((item) => item.kind === "product-update" || item.kind === "product-classification").length;
   const cancelState = await cdp.eval(`(() => {
     const modal = Array.from(document.querySelectorAll(".ant-modal"))
-      .find((node) => node.innerText.includes("确认替换企业自定义分类"));
+      .find((node) => node.innerText.includes("确认设为平台主分类"));
     // antd 关闭后节点仍留在 DOM，判定必须看实际可见性而不是 class 名
     const visible = (node) => {
       if (!node) return false;
@@ -1121,16 +1196,24 @@ async function scenario8(cdp) {
     };
   })()`);
 
-  // 第二段：再次保存并确认 → 只发一次 PUT，payload 是 NOMI 路径名称，且确认框已披露字典副作用
+  // 第二段：再次保存并确认 → 只发一次 PUT，category_name 只带企业自定义文本（不带 NOMI 路径），
+  // 平台主分类走 /classification，且确认框不再声称「会新增或复用企业分类字典」。
   const saveAgain = await clickText(cdp, "保存", `Array.from(document.querySelectorAll(".ant-modal")).find((node) => node.innerText.includes("编辑产品基本资料"))`);
-  const confirmAgain = await waitFor(async () => cdp.eval(`(() => {
-    const modal = Array.from(document.querySelectorAll(".ant-modal"))
-      .find((node) => node.innerText.includes("确认替换企业自定义分类"));
-    return modal ? modal.innerText.replace(/\\s+/g, " ") : "";
-  })()`), 8000, "二次确认框").catch(() => "");
-  const inferred = await clickText(cdp, "确认替换并保存", `Array.from(document.querySelectorAll(".ant-modal")).find((node) => node.innerText.includes("确认替换企业自定义分类"))`);
+  const confirmAgain = await waitFor(
+    async () => (await visibleModalText(cdp, "确认设为平台主分类")) || "",
+    8000, "二次确认框",
+  ).catch(() => "");
+  const inferred = await clickVisibleButton(cdp, "确认并保存平台分类", "确认设为平台主分类");
   const update = await waitForMock((item) => item.kind === "product-update", "产品更新请求").catch(() => null);
+  const classification = await waitForMock((item) => item.kind === "product-classification", "分类写入请求").catch(() => null);
+  await sleep(1200);
   const afterConfirm = (await mockRequests()).filter((item) => item.kind === "product-update");
+  const classificationRequests = (await mockRequests()).filter((item) => item.kind === "product-classification");
+  // category_name 通道只承载企业自定义文本（enterprise_only）。选了平台分类时它既不能变成
+  // NOMI 路径（那会顺带新增企业分类字典项），也不能被清空（那会丢掉企业自己的分类）。
+  const updateCategoryName = update && update.body ? update.body.category_name : undefined;
+  const categoryNameIsEnterpriseOnly = updateCategoryName === "企业自有分类：塑料收纳"
+    && !updateCategoryName.includes("/");
   record(
     "S8a 取消替换：零请求、原企业分类保留、确认框关闭",
     drawer === "ok" && edit === "ok" && pick === "ok" && save === "ok"
@@ -1140,17 +1223,30 @@ async function scenario8(cdp) {
     { drawer, edit, pick, save, sentBeforeConfirm, cancelled, afterCancel, ...cancelState },
   );
   record(
-    "S8b 确认替换：只发一次 PUT，payload 为 NOMI 路径，确认框披露企业分类字典副作用",
-    saveAgain === "ok" && inferred === "ok" && !!update && update.body
+    "S8b 确认后：基本资料走 PUT、平台主分类走 /classification（primary_category_id），企业分类不被覆盖",
+    saveAgain === "ok" && inferred === "ok" && !!update && update.body && !!classification && classification.body
       && afterConfirm.length === 1
-      && update.body.category_name === "家居与收纳用品 / 洗衣收纳 / 洗衣篮"
+      && classificationRequests.length === 1
+      // 兼容分类名称通道只带企业自定义文本：不含 NOMI 路径（/），也不是平台分类名
+      && categoryNameIsEnterpriseOnly
       && !Object.prototype.hasOwnProperty.call(update.body, "category_code")
-      && confirmAgain.includes("企业分类字典")
-      && confirmAgain.includes("新增或复用"),
+      && classification.body.primary_category_id === "cat-N06-02-01"
+      && classification.body.enterprise_id === "ent-1"
+      // 旧文案「会覆盖企业分类 / 会在企业分类字典中新增或复用」在新契约下不成立；
+      // 新文案必须显式否认（「也不会新增或复用」），而不是回避不提
+      && !confirmAgain.includes("会在企业分类字典中新增或复用")
+      && !confirmAgain.includes("覆盖企业自定义分类")
+      && confirmAgain.includes("企业自定义分类不会被删除")
+      && confirmAgain.includes("也不会新增或复用企业分类字典项")
+      && confirmAgain.includes("平台主分类"),
     {
       saveAgain, inferred, updateCount: afterConfirm.length,
-      categoryName: update && update.body ? update.body.category_name : null,
-      confirmsDictionary: confirmAgain.includes("企业分类字典"),
+      categoryName: updateCategoryName === undefined ? null : updateCategoryName,
+      categoryNameIsEnterpriseOnly,
+      classificationCount: classificationRequests.length,
+      primaryCategoryId: classification && classification.body ? classification.body.primary_category_id : null,
+      claimsWillWriteDictionary: confirmAgain.includes("会在企业分类字典中新增或复用"),
+      deniesDictionaryWrite: confirmAgain.includes("也不会新增或复用企业分类字典项"),
       confirmAgain: confirmAgain.slice(0, 260),
     },
   );
@@ -1239,8 +1335,14 @@ async function scenario9(cdp, mode) {
     const host = document.querySelector(".ant-message");
     return host ? host.innerText.replace(/\\s+/g, " ").trim().slice(0, 200) : "";
   })()`);
-  // 拦截原因必须正好是「没有可用的主分类」，而不是别的表单校验
-  const blockedByCategory = /请选择 NOMI 主分类/.test(messageText);
+  /**
+   * D-8 裁定：分类不可用**不得阻断**企业维护。
+   * 所以这里断言的不是「被拦住」，而是「能建、但绝不写平台分类」：
+   * 请求里没有 product-classification，category_name 也不带 fixture 路径。
+   */
+  const createBody = afterSubmit.find((item) => item.kind === "product-create")?.body || null;
+  const classificationCount = afterSubmit.filter((item) => item.kind === "product-classification").length;
+  const createdAtAll = /产品已创建/.test(messageText);
 
   /**
    * 再验证「采用建议分类」这类显式绕过入口：
@@ -1248,7 +1350,11 @@ async function scenario9(cdp, mode) {
    *   否则用户能绕开禁用状态把样例编码塞进表单；
    * - `not_published`：分类列表为空，本就不该出现该入口 —— 断言「不存在」而不是等它。
    * legacyCategoryCompat 精确匹配**节点名**（不是路径），所以填「洗衣篮」。
+   * 创建成功后弹窗已关闭，这里重新打开才能检查建议入口。
    */
+  await clickText(cdp, "新建产品", "document");
+  await waitFor(async () => cdp.eval(`Array.from(document.querySelectorAll(".ant-modal")).some((m) => m.innerText.includes("新建产品档案"))`), 10000, "重新打开新建弹窗");
+  await sleep(400);
   await setInput(cdp, "#create-category-legacy", "洗衣篮");
   const suggestionShown = mode === "error"
     ? await waitFor(async () => cdp.eval(`(() => {
@@ -1274,18 +1380,22 @@ async function scenario9(cdp, mode) {
     : suggestState.exists === false;
 
   record(
-    `S9a ${label}：产品中心分类选择器禁用、建议按钮不可用、创建请求为零`,
+    `S9a ${label}：分类选择器禁用 + 建档案不被阻断 + 零平台分类写入`,
     openCreate === "ok" && gate.disabledClass === true
       && gate.selectorText.includes("平台分类未发布，暂不可选择")
       && gate.alertText.includes("NOMI 分类暂不可写入正式档案")
       && gate.alertText.includes(alertText)
       && gate.sourceNote.includes(sourceText)
       && factoryPick === "ok" && suggestState.categoryDisabled === true
-      && submitted === "ok" && createCount === 0 && blockedByCategory === true
+      && submitted === "ok" && createCount === 1 && createdAtAll === true
+      && classificationCount === 0
+      // fixture 路径不得以任何形式进入 category_name
+      && createBody !== null && createBody.category_name === null
+      && !Object.prototype.hasOwnProperty.call(createBody, "category_code")
       && suggestionGateOk === true,
     {
-      openCreate, ...gate, factoryPick, submitted, createCount, messageText, blockedByCategory,
-      suggestionShown, suggestState, suggestionGateOk,
+      openCreate, ...gate, factoryPick, submitted, createCount, classificationCount,
+      messageText, createdAtAll, createBody, suggestState, suggestionGateOk,
     },
   );
 
@@ -1394,54 +1504,130 @@ async function scenario11(cdp, viewport) {
     };
   })()`);
 
+  // 详情区块已改为只读（属性模板跟随「编辑基本资料」），下拉几何改在「新建产品」弹窗里量；
+  // 抽屉仍单独断言不被视口裁切。
+  const drawerClosed = await closeDrawer(cdp);
+  const openCreate = await clickText(cdp, "新建产品", "document");
+  await waitFor(async () => cdp.eval(`Array.from(document.querySelectorAll(".ant-modal")).some((m) => m.innerText.includes("新建产品档案"))`), 12000, `窄屏新建弹窗 ${vp.label}`);
+
   // 几何必须在**下拉展开时**取：选完节点 antd 会立即收起，事后再量只能得到 null
-  const openedTree = await openTree(cdp, "detail-category-prod-1-tree");
+  // 展开前先量一次控件自身宽度：用于区分「控件本身就被撑开」与「下拉定位越界」。
+  const selectBeforeOpen = await cdp.eval(`(() => {
+    const input = document.querySelector("#create-category-tree");
+    const root = input && input.closest(".ant-select");
+    if (!root) return null;
+    const r = root.getBoundingClientRect();
+    const style = window.getComputedStyle(root);
+    return {
+      rect: [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)],
+      width: style.width,
+      minWidth: style.minWidth,
+      maxWidth: style.maxWidth,
+      inline: root.getAttribute("style"),
+      dropdownAttached: document.querySelectorAll(".product-category-select .ant-select-dropdown").length,
+    };
+  })()`);
+  const openedTree = await openTree(cdp, "create-category-tree");
   const pickGeom = await cdp.eval(`(() => {
-    const input = document.querySelector("#detail-category-prod-1-tree");
+    const input = document.querySelector("#create-category-tree");
     const root = input && input.closest(".ant-select");
     const dropdown = Array.from(document.querySelectorAll(".ant-select-dropdown"))
       .find((n) => !n.className.includes("hidden"));
     const trigger = root ? (root.querySelector(".ant-select-content") || root) : null;
-    const d = dropdown ? dropdown.getBoundingClientRect() : null;
-    const t = trigger ? trigger.getBoundingClientRect() : null;
+    const modal = root ? root.closest(".ant-modal") : null;
+    const content = modal ? (modal.querySelector(".ant-modal-content") || modal) : null;
+    const box = (node) => {
+      if (!node) return null;
+      const r = node.getBoundingClientRect();
+      return [Math.round(r.x), Math.round(r.y), Math.round(r.width), Math.round(r.height)];
+    };
+    const style = root ? window.getComputedStyle(root) : null;
     return {
-      hasDropdown: !!d,
-      dropdown: d ? [Math.round(d.x), Math.round(d.y), Math.round(d.width), Math.round(d.height)] : null,
-      trigger: t ? [Math.round(t.x), Math.round(t.y), Math.round(t.width), Math.round(t.height)] : null,
-      overlapPx: d && t ? Math.round(Math.max(0, Math.min(d.bottom, t.bottom) - Math.max(d.top, t.top))) : null,
-      insideViewport: d ? (d.left >= -1 && d.right <= window.innerWidth + 1 && d.top >= -1 && d.bottom <= window.innerHeight + 1) : false,
+      hasDropdown: !!dropdown,
+      dropdown: box(dropdown),
+      trigger: box(trigger),
+      // 越界定位证据：先看控件本身是否已经超出视口，再判断下拉
+      selectRoot: box(root),
+      selectRootWidthStyle: style ? style.width : null,
+      modal: box(modal),
+      modalContent: box(content),
+      documentScrollWidth: document.documentElement.scrollWidth,
+      // 祖先链宽度：控件自身过宽（而非下拉定位）时，靠这条链定位是哪一层把宽度撑开
+      ancestors: (() => {
+        const chain = [];
+        let node = root ? root.parentElement : null;
+        for (let depth = 0; node && depth < 6; depth += 1) {
+          const style = window.getComputedStyle(node);
+          const r = node.getBoundingClientRect();
+          chain.push({
+            cls: String(node.className || node.tagName).slice(0, 60),
+            w: Math.round(r.width),
+            display: style.display,
+            overflowX: style.overflowX,
+            scrollW: node.scrollWidth,
+          });
+          if (node === modal) break;
+          node = node.parentElement;
+        }
+        return chain;
+      })(),
+      overlapPx: (() => {
+        if (!dropdown || !trigger) return null;
+        const d = dropdown.getBoundingClientRect();
+        const t = trigger.getBoundingClientRect();
+        return Math.round(Math.max(0, Math.min(d.bottom, t.bottom) - Math.max(d.top, t.top)));
+      })(),
+      insideViewport: (() => {
+        if (!dropdown) return false;
+        const r = dropdown.getBoundingClientRect();
+        return r.left >= -1 && r.right <= window.innerWidth + 1 && r.top >= -1 && r.bottom <= window.innerHeight + 1;
+      })(),
       viewport: [window.innerWidth, window.innerHeight],
     };
   })()`);
   const picked = await clickTreeNode(cdp, "洗衣篮");
   const selectedText = await cdp.eval(`(() => {
-    const input = document.querySelector("#detail-category-prod-1-tree");
+    const input = document.querySelector("#create-category-tree");
     const root = input && input.closest(".ant-select");
     return root ? root.innerText.replace(/\\s+/g, " ").trim() : "";
   })()`);
 
   record(
-    `S11a ${vp.width}×${vp.height}：抽屉不被视口裁切，且分类下拉可选中、不与 trigger 重叠、不出视口`,
+    `S11a ${vp.width}×${vp.height}：抽屉不被视口裁切；新建弹窗的分类下拉可选中、不与 trigger 重叠、不出视口`,
     drawer === "ok" && drawerGeom.err === undefined && drawerGeom.insideViewport === true
       && drawerGeom.horizontalOverflow === false
-      && openedTree === "opened" && pickGeom.hasDropdown === true
+      && openCreate === "ok" && drawerClosed === "ok" && openedTree === "opened" && pickGeom.hasDropdown === true
       && pickGeom.overlapPx === 0 && pickGeom.insideViewport === true
       && picked === "ok" && selectedText.includes("洗衣篮"),
-    { viewport: vp.label, drawer, drawerGeom, openedTree, pickGeom, picked, selectedText },
+    { viewport: vp.label, drawer, drawerClosed, drawerGeom, openCreate, openedTree, selectBeforeOpen, pickGeom, picked, selectedText },
   );
 
-  // 窄屏下的覆盖确认弹窗：按钮必须可点（这里用元素级点击，README 已注明该差异）
-  await clickText(cdp, "编辑基本资料", "document.querySelector('.ant-drawer-body') || document");
+  // 关掉新建弹窗，重新打开抽屉做确认弹窗的窄屏可达性
+  await cdp.eval(`(() => {
+    const modal = Array.from(document.querySelectorAll(".ant-modal")).find((m) => m.innerText.includes("新建产品档案"));
+    const close = modal && modal.querySelector("button.ant-modal-close");
+    if (close) close.click();
+  })()`);
+  await sleep(600);
+  const redrawer = await openDrawer(cdp);
+
+  // 窄屏下的确认弹窗：按钮必须可点（这里用元素级点击，README 已注明该差异）
+  const editEntry = redrawer === "ok"
+    ? await clickText(cdp, "编辑基本资料", "document.querySelector('.ant-drawer-body') || document")
+    : "drawer-not-open";
   await waitFor(async () => cdp.eval(`!!document.querySelector('#edit-category-tree')`), 12000, `窄屏编辑弹窗 ${vp.label}`);
   const pickEdit = await pickTree(cdp, "edit-category-tree", "洗衣篮");
   const saveEdit = await clickText(cdp, "保存", `Array.from(document.querySelectorAll(".ant-modal")).find((n) => n.innerText.includes("编辑产品基本资料"))`);
   const confirmGeom = await waitFor(async () => cdp.eval(`(() => {
-    const modal = Array.from(document.querySelectorAll(".ant-modal")).find((n) => n.innerText.includes("确认替换企业自定义分类"));
+    const visible = ${VISIBLE_FN};
+    // 多视口连跑时上一轮关掉的弹窗仍留在 DOM，必须只取当前可见的那个
+    const modal = Array.from(document.querySelectorAll(".ant-modal"))
+      .find((n) => visible(n) && n.innerText.includes("确认设为平台主分类"));
     if (!modal) return null;
     const content = modal.querySelector(".ant-modal-content") || modal;
     const wrap = modal.closest(".ant-modal-wrap");
     const rect = content.getBoundingClientRect();
-    const ok = Array.from(modal.querySelectorAll("button")).find((b) => b.innerText.includes("确认替换并保存"));
+    const ok = Array.from(modal.querySelectorAll("button")).find((b) => b.innerText.includes("确认并保存平台分类"));
     const cancel = Array.from(modal.querySelectorAll("button")).find((b) => b.innerText.includes("取消"));
     const fullyVisible = (node) => {
       if (!node) return false;
@@ -1464,10 +1650,12 @@ async function scenario11(cdp, viewport) {
   // 模拟这次滚动，再测按钮是否完整进入视口 —— 区分「需滚动但可达」与「不可达」。
   const reached = confirmGeom && !(confirmGeom.okInitiallyVisible && confirmGeom.cancelInitiallyVisible)
     ? await cdp.eval(`(() => {
-        const modal = Array.from(document.querySelectorAll(".ant-modal")).find((n) => n.innerText.includes("确认替换企业自定义分类"));
+        const visible = ${VISIBLE_FN};
+        const modal = Array.from(document.querySelectorAll(".ant-modal"))
+          .find((n) => visible(n) && n.innerText.includes("确认设为平台主分类"));
         if (!modal) return { err: "modal-gone" };
         const wrap = modal.closest(".ant-modal-wrap");
-        const ok = Array.from(modal.querySelectorAll("button")).find((b) => b.innerText.includes("确认替换并保存"));
+        const ok = Array.from(modal.querySelectorAll("button")).find((b) => b.innerText.includes("确认并保存平台分类"));
         const cancel = Array.from(modal.querySelectorAll("button")).find((b) => b.innerText.includes("取消"));
         const before = wrap ? wrap.scrollTop : 0;
         if (ok) ok.scrollIntoView({ block: "center" });
@@ -1490,18 +1678,20 @@ async function scenario11(cdp, viewport) {
     || (!!reached && reached.cancelVisibleAfterScroll === true));
 
   const beforeCancel = (await mockRequests()).filter((item) => item.kind === "product-update").length;
-  const cancelled = await clickText(cdp, "取消，保留原分类", `Array.from(document.querySelectorAll(".ant-modal")).find((n) => n.innerText.includes("确认替换企业自定义分类"))`);
+  const cancelled = await clickVisibleButton(cdp, "取消，保留原分类", "确认设为平台主分类");
   await sleep(1000);
-  const afterCancel = (await mockRequests()).filter((item) => item.kind === "product-update").length;
+  const afterCancel = (await mockRequests()).filter((item) => item.kind === "product-update" || item.kind === "product-classification").length;
 
   record(
     `S11b ${vp.width}×${vp.height}：确认弹窗横向不出视口、确认/取消按钮可达（初始可见或滚动可达），取消后零请求`,
-    pickEdit === "ok" && saveEdit === "ok" && !!confirmGeom
+    redrawer === "ok" && editEntry === "ok" && pickEdit === "ok" && saveEdit === "ok" && !!confirmGeom
       && confirmGeom.rect[0] >= -1 && confirmGeom.rect[0] + confirmGeom.rect[2] <= vp.width + 1
       && okReachable && cancelReachable
       && cancelled === "ok" && beforeCancel === 0 && afterCancel === 0,
     {
       viewport: vp.label,
+      redrawer,
+      editEntry,
       pickEdit,
       saveEdit,
       confirmGeom,
@@ -1518,7 +1708,187 @@ async function scenario11(cdp, viewport) {
 
   // 还原视口，避免影响后续清理与报告
   await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
-  await cdp.eval(`(() => { const close = document.querySelector(".ant-drawer-close"); if (close) close.click(); })()`);
+  await closeDrawer(cdp);
+  await sleep(300);
+}
+
+/* ------------------------------------------------------------------ *
+ * S13 真实 API 接线（PR #21 契约，mock 承载）
+ *
+ * 断言的是「前端到底发了什么」：分类写 /classification 且带 primary_category_id、
+ * 属性值随分类一起写、材料整批替换、能力声明走独立 CRUD、结构删除被引用型号时
+ * 服务端原因必须露出来且草稿不丢。mock 不是真实后端，证据等级在 README 注明。
+ * ------------------------------------------------------------------ */
+async function scenario13(cdp) {
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await fetch(`http://127.0.0.1:${MOCK_PORT}/__reset`, { method: "POST" });
+  await navigate(cdp, "/workbench/products");
+  await waitFor(async () => cdp.eval(`document.querySelectorAll("tbody tr.ant-table-row").length > 0`), 20000, "产品列表");
+
+  // ---- S13a：编辑基本资料 → 平台分类 + 属性 ----
+  const drawer = await openDrawer(cdp);
+  await clickText(cdp, "编辑基本资料", "document.querySelector('.ant-drawer-body') || document");
+  await waitFor(async () => cdp.eval(`!!document.querySelector('#edit-category-tree')`), 12000, "编辑弹窗");
+  const pick = await pickTree(cdp, "edit-category-tree", "洗衣篮");
+  const templateReady = await waitFor(async () => cdp.eval(`!!document.querySelector("#attr-N06-02-01-material")`), 12000, "属性模板字段").then(() => true).catch(() => false);
+  const materialPick = await selectOption(cdp, `document.querySelector("#attr-N06-02-01-material").closest(".ant-select")`, "PP");
+  const formingPick = await selectOption(cdp, `document.querySelector("#attr-N06-02-01-forming").closest(".ant-select")`, "注塑");
+  const volumeSet = await setInput(cdp, "#attr-N06-02-01-volume", "40");
+  const saved = await clickText(cdp, "保存", `Array.from(document.querySelectorAll(".ant-modal")).find((node) => node.innerText.includes("编辑产品基本资料"))`);
+  const confirmed = await clickVisibleButton(cdp, "确认并保存平台分类", "确认设为平台主分类");
+  const attributesRequest = await waitForMock((item) => item.kind === "product-attributes", "属性写入请求").catch(() => null);
+  await sleep(1200);
+  const requests = await mockRequests();
+  const classificationRequests = requests.filter((item) => item.kind === "product-classification");
+  const updateRequests = requests.filter((item) => item.kind === "product-update");
+  const attributeBody = attributesRequest && attributesRequest.body ? attributesRequest.body : null;
+  const attributeValues = attributeBody ? (attributeBody.values || []) : [];
+  const updateCategoryName = updateRequests[0] && updateRequests[0].body ? updateRequests[0].body.category_name : undefined;
+  // 企业自定义文本通道保留，但不得携带 NOMI 路径（选平台分类 ≠ 改企业分类字典）
+  const categoryNameIsEnterpriseOnly = typeof updateCategoryName === "string"
+    && updateCategoryName.trim().length > 0 && !updateCategoryName.includes("/");
+  const drawerText = await cdp.eval(`(() => {
+    const body = document.querySelector(".ant-drawer-body");
+    return body ? body.innerText.replace(/\\s+/g, " ") : "";
+  })()`);
+
+  record(
+    "S13a 平台分类与属性：/classification 带 primary_category_id，属性值随分类一次写入，企业分类保留",
+    drawer === "ok" && pick === "ok" && templateReady === true
+      && materialPick === "ok" && formingPick === "ok" && volumeSet === "ok"
+      && saved === "ok" && confirmed === "ok" && !!attributeBody
+      && classificationRequests.length === 1
+      && classificationRequests[0].body.primary_category_id === "cat-N06-02-01"
+      && classificationRequests[0].body.enterprise_id === "ent-1"
+      // 分类写入推进版本后，属性写入必须用新版本号，不能沿用旧值
+      && typeof attributeBody.expected_configuration_version === "number"
+      && attributeBody.expected_configuration_version === 5
+      && attributeValues.some((item) => item.attribute_code === "material" && item.value === "pp")
+      && attributeValues.some((item) => item.attribute_code === "forming" && item.value === "injection")
+      && attributeValues.some((item) => item.attribute_code === "volume" && item.value === "40")
+      // 企业自定义分类文本通道仍存在，且不带 NOMI 路径
+      && updateRequests.length === 1 && categoryNameIsEnterpriseOnly
+      && drawerText.includes("已关联平台主分类"),
+    {
+      drawer, pick, templateReady, materialPick, formingPick, volumeSet, saved, confirmed,
+      classificationCount: classificationRequests.length,
+      expectedVersion: attributeBody ? attributeBody.expected_configuration_version : null,
+      attributeValues, updateCategoryName: updateCategoryName === undefined ? null : updateCategoryName,
+      categoryNameIsEnterpriseOnly,
+      drawerHasStatus: drawerText.includes("已关联平台主分类"),
+    },
+  );
+
+  // ---- S13b：材料明细整批替换 ----
+  await clickText(cdp, "添加材料", "document.querySelector('.ant-drawer-body') || document");
+  await sleep(300);
+  const materialName = await setInput(cdp, ".material-row input", "PP 再生料");
+  const materialSave = await clickText(cdp, "保存材料明细", "document.querySelector('.ant-drawer-body') || document");
+  const materialsRequest = await waitForMock((item) => item.kind === "product-materials", "材料写入请求").catch(() => null);
+  await sleep(800);
+  const materialsBody = materialsRequest && materialsRequest.body ? materialsRequest.body : null;
+  const materialRows = materialsBody ? (materialsBody.materials || []) : [];
+  const materialNote = await cdp.eval(`(() => {
+    const node = document.querySelector(".materials-saved-note");
+    return node ? node.innerText.replace(/\\s+/g, " ") : "";
+  })()`);
+
+  record(
+    "S13b 材料明细：PUT /materials 整批替换（不是逐条增量），保存后回读服务端结果",
+    materialName === "ok" && materialSave === "ok" && !!materialsBody
+      && materialRows.length === 1
+      && materialRows[0].material_name === "PP 再生料"
+      && materialRows[0].material_role === "main"
+      && typeof materialsBody.expected_configuration_version === "number"
+      && materialNote.includes("整批替换"),
+    { materialName, materialSave, materialRows, materialNote },
+  );
+
+  // 关闭抽屉，能力声明在页面上（不被抽屉遮罩挡住）
+  const drawerClosed = await closeDrawer(cdp);
+
+  // ---- S13c：企业能力声明 CRUD ----
+  const capabilityPick = await pickTree(cdp, "capability-category-tree", "洗衣篮");
+  const capabilitySubmit = await clickText(cdp, "提交能力声明", "document");
+  const capabilityRequest = await waitForMock((item) => item.kind === "capability-create", "能力声明提交").catch(() => null);
+  await waitFor(async () => cdp.eval(`(() => {
+    const panel = document.querySelector(".enterprise-capability-panel");
+    return !!panel && panel.innerText.includes("已提交");
+  })()`), 8000, "能力声明列表").catch(() => false);
+  const capabilityText = await cdp.eval(`(() => {
+    const panel = document.querySelector(".enterprise-capability-panel");
+    return panel ? panel.innerText.replace(/\\s+/g, " ") : "";
+  })()`);
+  const withdraw = await clickText(cdp, "撤回", "document.querySelector('.enterprise-capability-panel') || document");
+  const withdrawRequest = await waitForMock((item) => item.kind === "capability-withdraw", "能力声明撤回").catch(() => null);
+  await sleep(600);
+  const capabilityBody = capabilityRequest && capabilityRequest.body ? capabilityRequest.body : null;
+
+  record(
+    "S13c 能力声明：POST 带 category_id + factory_ids，撤回走 DELETE 而不是本地移除",
+    drawerClosed === "ok" && capabilityPick === "ok" && capabilitySubmit === "ok" && !!capabilityBody
+      && capabilityBody.category_id === "cat-N06-02-01"
+      && capabilityBody.enterprise_id === "ent-1"
+      && capabilityBody.capability_scope === "self_performed"
+      && Array.isArray(capabilityBody.factory_ids)
+      && capabilityText.includes("已提交")
+      && withdraw === "ok" && !!withdrawRequest,
+    { drawerClosed, capabilityPick, capabilitySubmit, capabilityBody, capabilityText: capabilityText.slice(0, 160), withdraw, withdrew: !!withdrawRequest },
+  );
+
+  // ---- S13d：整批替换结构时删除被引用型号 → 服务端原因必须露出，草稿不丢 ----
+  // 抽屉在 S13b 结束后已关闭，这里必须真的重新打开（关掉的抽屉仍留 DOM，只看
+  // querySelector 会误判成「已打开」而点到隐藏按钮）。
+  const redrawer = await openDrawer(cdp);
+  const structureEntry = await waitFor(async () => cdp.eval(`(() => {
+    const visible = ${VISIBLE_FN};
+    const body = document.querySelector(".ant-drawer-body");
+    if (!body || !visible(body)) return false;
+    return Array.from(body.querySelectorAll("button"))
+      .some((node) => node.innerText.replace(/\\s/g, "") === "编辑型号与规格");
+  })()`), 10000, "编辑型号与规格按钮").catch(() => false);
+  const entryClick = structureEntry
+    ? await clickText(cdp, "编辑型号与规格", "document.querySelector('.ant-drawer-body') || document")
+    : "no-button";
+  const structureOpened = await waitFor(async () => cdp.eval(`!!document.querySelector(".model-editor")`), 12000, "结构编辑器").catch(() => false);
+  const removed = await clickText(cdp, "删除型号", `Array.from(document.querySelectorAll(".ant-modal")).find((node) => node.innerText.includes("编辑型号与规格"))`);
+  const structureSave = await clickText(cdp, "保存型号与规格", `Array.from(document.querySelectorAll(".ant-modal")).find((node) => node.innerText.includes("编辑型号与规格"))`);
+  await sleep(1500);
+  const structureMessage = await cdp.eval(`(() => {
+    const host = document.querySelector(".ant-message");
+    return host ? host.innerText.replace(/\\s+/g, " ") : "";
+  })()`);
+  const modalState = await cdp.eval(`(() => {
+    const modal = Array.from(document.querySelectorAll(".ant-modal")).find((node) => node.innerText.includes("编辑型号与规格"));
+    if (!modal) return { open: false };
+    const wrap = modal.closest(".ant-modal-wrap");
+    const style = wrap ? window.getComputedStyle(wrap) : null;
+    const rect = modal.getBoundingClientRect();
+    return {
+      open: rect.width > 0 && (!style || style.display !== "none"),
+      modelEditorCount: modal.querySelectorAll(".model-editor").length,
+    };
+  })()`);
+
+  record(
+    "S13d 结构整批替换：删除被引用型号时展示服务端原因，弹窗保留用户草稿（不自动覆盖/不自动关闭）",
+    redrawer === "ok" && entryClick === "ok" && structureOpened === true
+      && removed === "ok" && structureSave === "ok"
+      && structureMessage.includes("服务端原因")
+      && structureMessage.includes("cannot be removed")
+      && modalState.open === true
+      && modalState.modelEditorCount === 0,
+    { redrawer, entryClick, structureOpened, removed, structureSave, structureMessage, modalState },
+  );
+
+  await cdp.eval(`(() => {
+    const visible = ${VISIBLE_FN};
+    const modal = Array.from(document.querySelectorAll(".ant-modal"))
+      .find((node) => visible(node) && node.innerText.includes("编辑型号与规格"));
+    const cancel = modal && Array.from(modal.querySelectorAll("button")).find((b) => b.innerText.includes("取消"));
+    if (cancel) cancel.click();
+  })()`);
+  await closeDrawer(cdp);
   await sleep(400);
 }
 
@@ -1563,38 +1933,48 @@ async function main() {
     await navigate(cdp, "/workbench/products");
     await waitFor(async () => cdp.eval(`document.querySelectorAll("tbody tr.ant-table-row").length > 0`), 15000, "产品列表行");
 
-    await scenario1c(cdp);
-    await scenario1(cdp);
-    await scenario2(cdp);
-    await scenario3(cdp);
-    await scenario4(cdp);
-    await scenario5(cdp);
-    await scenario6(cdp, tmp);
-    await scenario7(cdp);
-    await scenario8(cdp);
-
-    // 多视口矩阵：320/375/414/768 竖屏 + 667×375 横屏。每轮独立 reset + navigate，
-    // 避免上一轮的滚动位置与草稿状态串到下一轮；单轮异常不阻断其余视口。
-    const VIEWPORTS = [
-      { label: "320x568", width: 320, height: 568, mobile: true },
-      { label: "375x667", width: 375, height: 667, mobile: true },
-      { label: "414x896", width: 414, height: 896, mobile: true },
-      { label: "768x1024", width: 768, height: 1024, mobile: false },
-      { label: "667x375-landscape", width: 667, height: 375, mobile: false },
+    // 顺序有依赖：S13 依赖 S8 之后的可写状态；S9 依赖 restartMockWithTaxonomy，必须最后跑。
+    const sequence = [
+      ["S1c", () => scenario1c(cdp)],
+      ["S1", () => scenario1(cdp)],
+      ["S2", () => scenario2(cdp)],
+      ["S3", () => scenario3(cdp)],
+      ["S4", () => scenario4(cdp)],
+      ["S5", () => scenario5(cdp)],
+      ["S6", () => scenario6(cdp, tmp)],
+      ["S7", () => scenario7(cdp)],
+      ["S8", () => scenario8(cdp)],
+      ["S11", async () => {
+        // 多视口矩阵：320/375/414/768 竖屏 + 667×375 横屏。每轮独立 reset + navigate，
+        // 避免上一轮的滚动位置与草稿状态串到下一轮；单轮异常不阻断其余视口。
+        const VIEWPORTS = [
+          { label: "320x568", width: 320, height: 568, mobile: true },
+          { label: "375x667", width: 375, height: 667, mobile: true },
+          { label: "414x896", width: 414, height: 896, mobile: true },
+          { label: "768x1024", width: 768, height: 1024, mobile: false },
+          { label: "667x375-landscape", width: 667, height: 375, mobile: false },
+        ];
+        for (const vp of VIEWPORTS) {
+          if (VIEWPORT_FILTER && vp.label !== VIEWPORT_FILTER) continue;
+          try {
+            await scenario11(cdp, vp);
+          } catch (error) {
+            record(`S11 ${vp.label} 执行异常`, false, { error: String(error && error.message || error) });
+          }
+        }
+      }],
+      ["S13", () => scenario13(cdp)],
+      // 分类数据源失败/未发布的 fail-closed 用例：同一脚本切两种 mock 形态各跑一遍。
+      ["S9", async () => {
+        await restartMockWithTaxonomy(tmp, "empty");
+        await scenario9(cdp, "empty");
+        await restartMockWithTaxonomy(tmp, "error");
+        await scenario9(cdp, "error");
+      }],
     ];
-    for (const vp of VIEWPORTS) {
-      try {
-        await scenario11(cdp, vp);
-      } catch (error) {
-        record(`S11 ${vp.label} 执行异常`, false, { error: String(error && error.message || error) });
-      }
+    for (const [tag, run] of sequence) {
+      if (runs(tag)) await run();
     }
-
-    // 分类数据源失败/未发布的 fail-closed 用例：同一脚本切两种 mock 形态各跑一遍。
-    await restartMockWithTaxonomy(tmp, "empty");
-    await scenario9(cdp, "empty");
-    await restartMockWithTaxonomy(tmp, "error");
-    await scenario9(cdp, "error");
   } catch (error) {
     record("E2E 执行中断", false, { error: String(error && error.message || error) });
   } finally {
@@ -1616,6 +1996,9 @@ async function main() {
   }
 
   const passed = results.filter((item) => item.result === "PASS").length;
+  if (ONLY.length || VIEWPORT_FILTER) {
+    console.log(`\n注意：本次只跑了过滤后的用例（E2E_ONLY=${ONLY.join(",") || "*"} E2E_VIEWPORT=${VIEWPORT_FILTER || "*"}），不代表完整回归。`);
+  }
   console.log(`\nSUMMARY ${passed}/${results.length} PASS`);
   if (treeElementFallbacks.length) {
     console.log(`树节点元素级兜底：${treeElementFallbacks.join(", ")}（真实鼠标未点中，已降级为元素 click）`);

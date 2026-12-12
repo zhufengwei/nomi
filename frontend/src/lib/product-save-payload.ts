@@ -1,34 +1,36 @@
 /**
  * 产品档案新建 / 编辑请求体构造。
  *
- * 契约现状（PR #20 base `71a1342`）：后端 `POST /workbench/products` 与
- * `PUT /workbench/products/{id}` 只接收 `category_name`（兼容分类名称）。
- * NOMI 主分类写入端点（`PUT /workbench/products/{id}/classification`）尚未
- * 合并进该基线（PR #19 仍为 Draft），所以前端**没有**可用的
- * `category_code` / `category_version` 持久化通道。
- *
- * 为避免"用户以为已保存正式 NOMI 分类"，这里把缺失字段显式登记为
- * `omitted`，并把提示文案集中在一处，UI 与测试共用同一字符串。
+ * 接线后（PR #21 `efa0bb7`，依赖未验收）的写入分工：
+ * - **平台分类**走 `PUT /workbench/products/{id}/classification`（`primary_category_id`），
+ *   不经过本模块，也不写兼容分类名称；
+ * - 本模块的 `category_name` 只承载**企业自定义分类文本**（D-8 `enterprise_only`）。
+ *   把 NOMI 路径写进 `category_name` 会在后端新增/复用企业分类字典项，
+ *   与「平台分类独立记录」的新契约冲突，因此这里不再接受路径快照。
+ * - 属性 / 材料 / 工艺路线各有独立端点（属性、材料）或尚未实现（工艺路线），
+ *   同样不进本模块。
  *
  * 本模块刻意保持零依赖，便于 `node --experimental-strip-types` 直接单测。
  */
 
 export const CATEGORY_WRITEBACK_NOTICE =
-  "当前仅保存兼容分类名称；NOMI 分类代码/版本尚未写入产品档案，待分类写入 API 接通后生效。";
+  "平台主分类由 PUT /workbench/products/{id}/classification 写入（primary_category_id）；" +
+  "本表单只提交企业自定义分类文本，不会写 NOMI 分类代码/版本，也不会改动企业分类字典。";
 
 /** 选择器内联徽标，避免只读详情处的说明被忽略。 */
-export const CATEGORY_WRITEBACK_BADGE = "分类代码未写入档案";
+export const CATEGORY_WRITEBACK_BADGE = "保存后写入平台主分类";
 
-/** 因后端写入端点未就绪而未提交的分类字段。 */
+/** 因后端写入通道分离而未随本请求提交的分类字段。 */
 export const CATEGORY_OMITTED_FIELDS = ["category_code", "category_version"] as const;
 
-/** 纯前端本地草稿，任何情况下都不进入产品档案请求。 */
-export const LOCAL_DRAFT_ONLY_FIELDS = [
-  "attributes",
-  "process_steps",
-  "capability_declarations",
-  "materials",
-] as const;
+/**
+ * 纯前端本地草稿，任何情况下都不进入产品档案请求。
+ *
+ * 接线后只剩工艺路线：PR #19/#21/#22 三个 HEAD 都没有工序字段或端点，
+ * 因此界面必须显示「暂不支持」，而不是让它看起来能保存。
+ * 属性、材料、能力声明均已各自有端点，由专属保存动作提交，不走本请求。
+ */
+export const LOCAL_DRAFT_ONLY_FIELDS = ["process_steps"] as const;
 
 export interface ProductSaveDraft {
   enterpriseId: string;

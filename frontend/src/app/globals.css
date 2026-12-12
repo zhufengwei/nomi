@@ -125,7 +125,12 @@ a { color: inherit; text-decoration: none; }
 .structured-list-row .invite-field { margin-bottom: 8px; }
 
 /* NOMI 产品分类 / 属性模板 / 工艺路线 / 能力声明（UI-001） */
-.product-category-select .invite-field { margin: 12px 0; }
+/* 窄屏实测（320×568 E2E）：分类树选择器（antd TreeSelect，width:100%）的 max-content 约
+   328px，而 .invite-field 的隐式 auto 轨道按 max-content 撑开、不受容器 256px 约束，
+   于是控件右边界越过弹窗与视口（证据：selectRoot [22,-8,328,38] vs 弹窗 304）。
+   把轨道钉成 minmax(0,1fr)，控件再按 100% 收缩，placeholder 由 antd 截断。 */
+.product-category-select .invite-field { margin: 12px 0; grid-template-columns: minmax(0, 1fr); }
+.product-category-select .ant-select { min-width: 0; }
 .product-category-select .ant-alert { margin-top: 8px; }
 .product-attribute-template { margin-top: 12px; }
 .product-attribute-template .attr-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; margin-top: 8px; }
