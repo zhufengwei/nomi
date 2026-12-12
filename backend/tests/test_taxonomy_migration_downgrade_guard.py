@@ -69,15 +69,53 @@ def test_taxonomy_downgrade_is_allowed_only_without_declaration_data() -> None:
                         """
                     )
                 ).scalar_one()
-                connection.execute(
+                factory_id = connection.execute(
+                    text(
+                        """
+                        INSERT INTO factory_profile (profile_name)
+                        VALUES ('Taxonomy Downgrade Factory')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                relation_id = connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_factory_relation
+                            (enterprise_id, factory_profile_id, relation_type,
+                             relation_status)
+                        VALUES (:enterprise_id, :factory_id, 'owner', 'active')
+                        RETURNING id
+                        """
+                    ),
+                    {"enterprise_id": enterprise_id, "factory_id": factory_id},
+                ).scalar_one()
+                capability_id = connection.execute(
                     text(
                         """
                         INSERT INTO enterprise_product_capability
                             (enterprise_id, category_id)
                         VALUES (:enterprise_id, :category_id)
+                        RETURNING id
                         """
                     ),
                     {"enterprise_id": enterprise_id, "category_id": category_id},
+                ).scalar_one()
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_product_capability_factory
+                            (capability_id, enterprise_id,
+                             enterprise_factory_relation_id)
+                        VALUES
+                            (:capability_id, :enterprise_id, :relation_id)
+                        """
+                    ),
+                    {
+                        "capability_id": capability_id,
+                        "enterprise_id": enterprise_id,
+                        "relation_id": relation_id,
+                    },
                 )
         finally:
             temporary_engine.dispose()
@@ -87,6 +125,44 @@ def test_taxonomy_downgrade_is_allowed_only_without_declaration_data() -> None:
         output = (blocked.stdout + blocked.stderr).lower()
         assert "capability declarations contain" in output
         assert "downgrade would delete business data" in output
+
+        verification_engine = create_engine(temporary_url)
+        try:
+            with verification_engine.connect() as connection:
+                capability_table = connection.execute(
+                    text("SELECT to_regclass('public.enterprise_product_capability')")
+                ).scalar_one()
+                link_table = connection.execute(
+                    text(
+                        "SELECT to_regclass('public.enterprise_product_capability_factory')"
+                    )
+                ).scalar_one()
+                stored_capability = connection.execute(
+                    text(
+                        "SELECT status FROM enterprise_product_capability "
+                        "WHERE id = :capability_id"
+                    ),
+                    {"capability_id": capability_id},
+                ).scalar_one()
+                stored_relation = connection.execute(
+                    text(
+                        "SELECT enterprise_factory_relation_id "
+                        "FROM enterprise_product_capability_factory "
+                        "WHERE capability_id = :capability_id"
+                    ),
+                    {"capability_id": capability_id},
+                ).scalar_one()
+                version = connection.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+        finally:
+            verification_engine.dispose()
+
+        assert capability_table is not None
+        assert link_table is not None
+        assert stored_capability == "active"
+        assert str(stored_relation) == str(relation_id)
+        assert version == "0025_nomi_product_taxonomy_v1"
     finally:
         with admin_engine.connect() as connection:
             connection.execute(text(f'DROP DATABASE IF EXISTS "{database_name}" WITH (FORCE)'))

@@ -769,3 +769,169 @@ def test_capability_update_rejects_concurrent_withdrawal(taxonomy_env) -> None:
     assert not thread.is_alive(), "PUT did not finish after the lock was released"
     assert "error" not in outcome, outcome
     assert outcome["status"] == 409, outcome
+
+
+def test_capability_delete_route_then_update_returns_conflict(taxonomy_env) -> None:
+    client = taxonomy_env["client"]
+    headers = taxonomy_env["owner_headers"]
+    engine = taxonomy_env["engine"]
+    enterprise_id = taxonomy_env["owner_enterprise"]
+
+    created = client.post(
+        "/api/v1/workbench/enterprise-product-capabilities",
+        json={
+            "enterprise_id": str(enterprise_id),
+            "category_id": str(taxonomy_env["apparel"]),
+            "factory_ids": [str(taxonomy_env["owner_factory"])],
+        },
+        headers=headers,
+    )
+    assert created.status_code == 201
+    capability_id = created.json()["capability_id"]
+
+    deleted = client.delete(
+        f"/api/v1/workbench/enterprise-product-capabilities/{capability_id}",
+        params={"enterprise_id": str(enterprise_id)},
+        headers=headers,
+    )
+    assert deleted.status_code == 204
+
+    update_after_delete = client.put(
+        f"/api/v1/workbench/enterprise-product-capabilities/{capability_id}",
+        json={
+            "enterprise_id": str(enterprise_id),
+            "capability_scope": "mixed",
+            "factory_ids": [],
+        },
+        headers=headers,
+    )
+    assert update_after_delete.status_code == 409
+
+    with engine.begin() as connection:
+        status = connection.execute(
+            text(
+                "SELECT status FROM enterprise_product_capability "
+                "WHERE id = CAST(:capability_id AS uuid)"
+            ),
+            {"capability_id": capability_id},
+        ).scalar_one()
+        linked_relation = connection.execute(
+            text(
+                "SELECT enterprise_factory_relation_id "
+                "FROM enterprise_product_capability_factory "
+                "WHERE capability_id = CAST(:capability_id AS uuid)"
+            ),
+            {"capability_id": capability_id},
+        ).scalar_one()
+    assert status == "withdrawn"
+    assert str(linked_relation) == str(taxonomy_env["owner_relation"])
+
+    default_list = client.get(
+        "/api/v1/workbench/enterprise-product-capabilities",
+        params={"enterprise_id": str(enterprise_id)},
+        headers=headers,
+    )
+    assert default_list.json()["items"] == []
+
+
+def test_capability_delete_route_waits_for_row_lock(taxonomy_env) -> None:
+    client = taxonomy_env["client"]
+    headers = taxonomy_env["owner_headers"]
+    engine = taxonomy_env["engine"]
+    enterprise_id = taxonomy_env["owner_enterprise"]
+
+    created = client.post(
+        "/api/v1/workbench/enterprise-product-capabilities",
+        json={
+            "enterprise_id": str(enterprise_id),
+            "category_id": str(taxonomy_env["apparel"]),
+            "factory_ids": [],
+        },
+        headers=headers,
+    )
+    assert created.status_code == 201
+    capability_id = created.json()["capability_id"]
+
+    lock_connection = engine.connect()
+    transaction = lock_connection.begin()
+    thread: threading.Thread | None = None
+    outcome: dict[str, object] = {}
+    blocked = False
+    try:
+        lock_connection.execute(
+            text(
+                "SELECT id FROM enterprise_product_capability "
+                "WHERE id = CAST(:capability_id AS uuid) FOR UPDATE"
+            ),
+            {"capability_id": capability_id},
+        )
+
+        def run_delete() -> None:
+            try:
+                response = client.delete(
+                    f"/api/v1/workbench/enterprise-product-capabilities/{capability_id}",
+                    params={"enterprise_id": str(enterprise_id)},
+                    headers=headers,
+                )
+                outcome["status"] = response.status_code
+            except BaseException as exc:  # noqa: BLE001 - surface thread failures
+                outcome["error"] = repr(exc)
+
+        thread = threading.Thread(target=run_delete)
+        thread.start()
+
+        deadline = time.monotonic() + 10
+        poll_connection = engine.connect()
+        observed: list[dict[str, object]] = []
+        try:
+            while time.monotonic() < deadline:
+                rows = poll_connection.execute(
+                    text(
+                        """
+                        SELECT pid,
+                               state,
+                               wait_event_type,
+                               wait_event,
+                               left(query, 120) AS query
+                        FROM pg_stat_activity
+                        WHERE datname = current_database()
+                        """
+                    )
+                ).mappings().all()
+                observed = [dict(row) for row in rows]
+                waiting = sum(
+                    1
+                    for row in rows
+                    if row["wait_event_type"] == "Lock"
+                    and "UPDATE ENTERPRISE_PRODUCT_CAPABILITY"
+                    in (row["query"] or "").upper()
+                )
+                poll_connection.commit()
+                if waiting:
+                    blocked = True
+                    break
+                time.sleep(0.05)
+        finally:
+            poll_connection.close()
+    finally:
+        if transaction.is_active:
+            transaction.rollback()
+        lock_connection.close()
+        if thread is not None:
+            thread.join(timeout=15)
+
+    assert blocked, f"DELETE route did not wait on the row lock; outcome={outcome} observed={observed}"
+    assert thread is not None
+    assert not thread.is_alive(), "DELETE did not finish after the lock was released"
+    assert "error" not in outcome, outcome
+    assert outcome["status"] == 204, outcome
+
+    with engine.begin() as connection:
+        status = connection.execute(
+            text(
+                "SELECT status FROM enterprise_product_capability "
+                "WHERE id = CAST(:capability_id AS uuid)"
+            ),
+            {"capability_id": capability_id},
+        ).scalar_one()
+    assert status == "withdrawn"
