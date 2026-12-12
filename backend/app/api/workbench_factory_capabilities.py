@@ -13,7 +13,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.workbench_factories import _require_factory_access, _require_writer
+from app.api.workbench_factories import (
+    _membership_role,
+    _require_factory_access,
+    _require_writer,
+)
 from app.core.auth import get_current_account
 from app.db.session import get_db_session
 
@@ -107,6 +111,7 @@ async def list_factory_capabilities(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
+    await _membership_role(session, account["id"], enterprise_id)
     await _require_factory_access(session, enterprise_id, factory_id)
     items = await _visible_capabilities(session, factory_id)
     return {"items": items}

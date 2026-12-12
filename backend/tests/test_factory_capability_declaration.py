@@ -216,6 +216,15 @@ def test_factory_capability_declaration_lifecycle(monkeypatch) -> None:
                 ).status_code
                 == 404
             )
+            # IDOR guard: knowing another enterprise's id must not grant read.
+            assert (
+                client.get(
+                    endpoint,
+                    params={"enterprise_id": owner_enterprise_id},
+                    headers=outsider_headers,
+                ).status_code
+                == 403
+            )
 
             # Duplicate codes are rejected.
             assert (
