@@ -18,14 +18,19 @@
 ```bash
 cd frontend
 npm run build      # 首次或代码变更后
-npm run e2e
+npm run e2e        # 一轮跑完 S1c/S1/S1b/S2-S8 + S11 + S9(empty/error 两遍)
 ```
+
+S9 阶段会重启 mock（同一端口、不同分类形态）。脚本会等旧进程真正退出、端口释放后再起新进程，
+并在切换后直读分类端点校验形态；**不会**出现「以为切了其实没切」。
 
 退出码：`0` 全部通过；`1` 有 FAIL；`2` 前置条件不满足（环境问题，不是产品缺陷）。
 
 可选环境变量：
 
 - `E2E_PORT` / `E2E_MOCK_PORT`：端口覆盖
+- `TAXONOMY_MODE`：由脚本在 S9 阶段自动设置（`empty` / `error`），一般不需要手动传；
+  手动传可用于单独复现某一种数据源形态
 - `E2E_VERBOSE=1`：打印子进程日志与每项断言明细
 - `E2E_KEEP=1`：保留临时目录（含 Chrome profile、测试 PNG）便于排查
 
@@ -50,8 +55,15 @@ npm run e2e
 | S4 | 能力声明与产品创建请求隔离 | 先在能力面板添加声明，再创建产品；`POST /workbench/products` 请求体键集合精确等于 7 个基础字段，**不含**任何能力/属性/工序字段 |
 | S5 | 入库分类快照 | `PUT /supplier-applications/app-1/steps/products` 的 `payload.products[0]` 含 `category_code=N06-02-01`、`category_version=v1`、`category_name=家居与收纳用品 / 洗衣收纳 / 洗衣篮` |
 | S6 | 图片上传协议 | 三段链路：`POST .../images/upload-intents`（字段 `application_id/enterprise_id/filename/mime_type/size_bytes`）→ 二进制上传携带 `X-Upload-Token` 且含 PNG 签名 → `POST .../images` 绑定含 `file_asset_id` / `file_asset_version_id` |
-| S7 | 切换企业不串台（UI-RV-01） | 企业 A 添加能力声明后切到企业 B：B 的能力清单为空、产品目录为空、页面不残留「未提交」草稿 |
-| S8 | 选 NOMI 分类保存需确认（UI-RV-02） | 打开已有企业分类的产品 → 编辑基本资料 → 选 NOMI「洗衣篮」→ 保存：先出现「确认替换企业自定义分类」，**确认前不发出任何 PUT**；确认后请求体 `category_name` 为 NOMI 路径 |
+| S7 | 切换企业不串台（UI-RV-01） | 企业 A 先填「分类 + 工厂 + 备注 + 添加一条声明」，再切到企业 B：**声明清单、备注、工厂、分类四处全部回到初值**，产品目录为空，页面不残留「未提交」；断言在「企业 B 清单稳定为空」之后再做，避免加载未完成就误判 |
+| S8a | 取消替换 = 零请求（UI-RV-02） | 编辑基本资料 → 选 NOMI「洗衣篮」→ 保存 → 出现确认框（含被替换的「企业自有分类：塑料收纳」）→ **确认前 0 条 PUT** → 点「取消，保留原分类」→ 仍然 0 条 PUT、确认框已隐藏、详情仍显示原分类 |
+| S8b | 确认替换 = 一次 PUT + 副作用披露 | 再次保存并确认：**恰好 1 条** `PUT /workbench/products/prod-1`，`category_name` 为 NOMI 路径且请求体**不含** `category_code`；确认框文案含「企业分类字典」「新增或复用」，即披露了兼容 PUT 会往企业分类字典写一条路径名称 |
+| S11a | 375px 窄屏：抽屉与分类下拉 | 视口 375×667：抽屉矩形完全在视口内（`insideViewport`、无横向溢出），分类下拉展开时 rect 在视口内且与 trigger 的 `overlapPx = 0`，真实鼠标能选中「洗衣篮」 |
+| S11b | 375px 窄屏：覆盖确认弹窗 | 窄屏下确认弹窗完整可见、确认/取消按钮都在视口内可点；点取消后 0 条 PUT |
+| S9a | `empty`（分类未发布）：入口 fail-closed | 分类接口返回 `items: []` → 产品中心选择器 `ant-select-disabled`、占位「平台分类未发布，暂不可选择」、红色 Alert 说明原因、数据源行显示 `taxonomy not published`；**不出现**「采用建议分类」入口；名称与工厂都填好后点「创建产品」→ 被「请选择 NOMI 主分类」拦下，`POST /workbench/products` **0 条** |
+| S9b | `empty`：入库快照清洗 + 自定义文本保留 | 入库产品步骤分类控件同样禁用；保存草稿后 `payload.products[0]` 的 `category_code`/`category_version` 为 `null`，且**企业自定义文本「家居与收纳用品」（与一级分类同名）原样保留** |
+| S9a | `error`（接口 503 → 契约样例）：入口 fail-closed | 与前一条同组断言，另外「采用建议分类」入口**存在但被禁用**——它是绕过禁用状态的显式路径，必须与提交门禁一致 |
+| S9b | `error`：入库快照清洗 + 自定义文本保留 | 同上 |
 
 ## mock 后端做了什么
 
@@ -62,6 +74,7 @@ npm run e2e
 - 两家企业（`ent-1` 有产品、`ent-2` 为空），用于 S7 的企业切换与目录隔离
 - 捕获所有写请求（创建/更新产品、入库步骤、图片三段链路），通过 `/__requests` 提供给 driver 断言；`/__reset` 清空
 - 未实现的路径统一返 404，**不会伪造成功**；`supplier-applications/app-1` 下的未知子路径同样 404（不做前缀兜底）
+- `TAXONOMY_MODE` 支持三种分类数据源形态：默认（正常返回）、`empty`（`items: []` → 前端 `not_published`）、`error`（503 → 前端回退 `contract_fixture`）。S9 阶段会在同一轮里**重启 mock** 切到后两种各跑一遍，切换后脚本会直接读分类端点确认形态真的生效（拿到 401/旧数据都会报错退出，不静默继续）
 
 ## NOT RUN（本脚本不覆盖）
 

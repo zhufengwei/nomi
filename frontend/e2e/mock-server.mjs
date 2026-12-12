@@ -187,6 +187,16 @@ const server = createServer(async (req, res) => {
   if (path === "/api/v1/workbench/factories") return json(res, 200, FACTORIES);
 
   if (path === "/api/v1/workbench/product-categories") {
+    /**
+     * TAXONOMY_MODE 让同一份 mock 能模拟三种分类数据源，供 fail-closed 用例复跑：
+     * - 默认（不设）：正常返回 NOMI v1 扁平分类 → 前端 source = api
+     * - `empty`：返回 items: [] → 前端 source = not_published
+     * - `error`：返回 503 → 前端回退 source = contract_fixture
+     * 三种都不是「平台已发布分类」，后两种下前端必须禁用选择器且不写入快照。
+     */
+    const mode = String(process.env.TAXONOMY_MODE || "").trim();
+    if (mode === "error") return json(res, 503, { detail: "taxonomy service unavailable (e2e)" });
+    if (mode === "empty") return json(res, 200, { scheme_code: "NOMI", scheme_version: "v1", items: [] });
     return json(res, 200, { scheme_code: "NOMI", scheme_version: "v1", items: CATEGORY_ITEMS });
   }
 
