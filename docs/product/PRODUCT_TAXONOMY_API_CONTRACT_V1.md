@@ -87,7 +87,14 @@ Rules:
   `confirmed_by_enterprise=true`, `confirmed_at=now()`.
 - Enterprise-owned category relations (`product_enterprise_category`) and the
   legacy `category_name` field are not touched.
-- Concurrent conflicting writes are rejected with `409`.
+- Category validation runs in the same transaction as the write and locks the
+  category row (`FOR SHARE`); a concurrent deactivation waits for this write,
+  and a category that is already inactive returns `422` without writing any
+  relation.
+- Concurrent writes that violate the single-primary partial unique index
+  (`uq_product_primary_gnb_category`) return `409`. Any other integrity
+  failure is a server error (`500`) and is never reported as a concurrency
+  conflict.
 
 Response `200`:
 
@@ -127,11 +134,23 @@ Any active member may read. Withdrawn declarations are excluded by default.
       "status": "active",
       "declared_at": "...",
       "updated_at": "...",
-      "factory_ids": ["uuid"]
+      "factory_ids": ["uuid"],
+      "factory_relations": [
+        {
+          "factory_profile_id": "uuid",
+          "enterprise_factory_relation_id": "uuid",
+          "relation_status": "active"
+        }
+      ]
     }
   ]
 }
 ```
+
+`factory_relations` reports the exact stored relation id and its **current**
+`relation_status` (`active` / `ended` / `disputed` / `unknown`). Declarations
+keep historical links, so clients must not present an `ended` or `disputed`
+relation as a currently active factory.
 
 ### Create
 
@@ -149,9 +168,11 @@ Any active member may read. Withdrawn declarations are excluded by default.
 
 - `capability_scope`: `self_performed` (default), `outsourced`,
   `partner_supported`, `mixed`.
-- `factory_ids`: zero or more; zero means an enterprise-level declaration.
-  Every factory must have an active `enterprise_factory_relation` with the
-  enterprise (`422` otherwise). Duplicates are rejected (`422`).
+- `factory_ids` is required: the field must be present and non-null
+  (`422` when omitted or `null`). An empty array is an explicit
+  enterprise-level declaration. Every factory must have an active
+  `enterprise_factory_relation` with the enterprise (`422` otherwise).
+  Duplicates are rejected (`422`).
 - The database stores the exact `enterprise_factory_relation` row id used at
   declaration time. A composite foreign key `(relation_id, enterprise_id)`
   makes a cross-enterprise link impossible even for direct SQL writes. If the
@@ -179,7 +200,8 @@ Any active member may read. Withdrawn declarations are excluded by default.
 ```
 
 - `category_id` is immutable in V1.
-- `factory_ids` replace the previous set; an empty list clears factory links.
+- `factory_ids` is required and performs a **full replacement**: omission or
+  `null` returns `422`; an empty array explicitly clears factory links.
 - The capability row is locked with `SELECT ... FOR UPDATE` before the status
   check; a concurrent withdrawal makes the update return `409`.
 - Withdrawn declarations cannot be updated (`409`).
@@ -200,6 +222,20 @@ Any active member may read. Withdrawn declarations are excluded by default.
 capability table contains rows: it raises with the row count and asks for an
 explicit backup/migration of the declarations. Empty tables downgrade by
 dropping only the two tables and the composite-FK index added by the revision.
+
+The composite-FK target index `uq_enterprise_factory_relation_id_enterprise` is
+built with `CREATE UNIQUE INDEX CONCURRENTLY` inside an Alembic
+`autocommit_block`; the build takes `SHARE UPDATE EXCLUSIVE` on
+`enterprise_factory_relation`, so it does not block reads or writes, and it
+cannot run inside the migration transaction. No object in this revision depends
+on the index until the capability tables are created, so upgrade drops and
+recreates the index (healing an `INVALID` index left by a failed concurrent
+build). Downgrade drops the tables transactionally, then drops the index with
+`DROP INDEX CONCURRENTLY` in a second `autocommit_block`; a retry after a
+failed index drop skips the missing tables via a `to_regclass` guard. For the
+deployment window: no DML lock is held on `enterprise_factory_relation`; the
+build is cancelled rather than corrupted if interrupted, and the retry path
+repairs it.
 
 ## 6. Explicit non-goals
 

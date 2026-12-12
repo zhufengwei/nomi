@@ -18,13 +18,9 @@ down_revision = "0024_file_visibility_shared"
 branch_labels = None
 depends_on = None
 
-_UPGRADE_SQL = """
--- Composite FK target: (id, enterprise_id) is unique because id is the PK.
--- It lets capability-factory links reference a relation that provably belongs
--- to the same enterprise.
-CREATE UNIQUE INDEX uq_enterprise_factory_relation_id_enterprise
-    ON enterprise_factory_relation (id, enterprise_id);
+_INDEX_NAME = "uq_enterprise_factory_relation_id_enterprise"
 
+_UPGRADE_TABLES_SQL = """
 CREATE TABLE enterprise_product_capability (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     enterprise_id UUID NOT NULL REFERENCES enterprise(id) ON DELETE RESTRICT,
@@ -62,12 +58,11 @@ CREATE INDEX ix_enterprise_product_capability_factory_relation
     ON enterprise_product_capability_factory (enterprise_factory_relation_id);
 """
 
-_DOWNGRADE_SQL = """
--- Rollback only removes objects created by this revision. Product, taxonomy
--- and existing enterprise relations are untouched.
+_DOWNGRADE_TABLES_SQL = """
+-- Rollback only removes tables created by this revision. Product, taxonomy and
+-- existing enterprise relations are untouched.
 DROP TABLE IF EXISTS enterprise_product_capability_factory;
 DROP TABLE IF EXISTS enterprise_product_capability;
-DROP INDEX IF EXISTS uq_enterprise_factory_relation_id_enterprise;
 """
 
 _UPGRADE_GUARD_SQL = """
@@ -78,16 +73,42 @@ SELECT
 
 
 def upgrade() -> None:
-    op.execute(_UPGRADE_SQL)
+    # The unique index is the composite-FK target for capability-factory links.
+    # Build it CONCURRENTLY (SHARE UPDATE EXCLUSIVE) so existing
+    # enterprise_factory_relation traffic is not blocked by the index build.
+    # No object in this revision depends on the index yet, so dropping and
+    # recreating it is safe; this also heals an INVALID index left behind by a
+    # failed concurrent build on a previous attempt.
+    with op.get_context().autocommit_block():
+        op.execute(sa.text(f'DROP INDEX CONCURRENTLY IF EXISTS "{_INDEX_NAME}"'))
+        op.execute(
+            sa.text(
+                f'CREATE UNIQUE INDEX CONCURRENTLY "{_INDEX_NAME}" '
+                "ON enterprise_factory_relation (id, enterprise_id)"
+            )
+        )
+    op.execute(_UPGRADE_TABLES_SQL)
 
 
 def downgrade() -> None:
     bind = op.get_bind()
-    row_count = bind.execute(sa.text(_UPGRADE_GUARD_SQL)).scalar_one()
-    if row_count:
-        raise RuntimeError(
-            "enterprise product capability declarations contain "
-            f"{row_count} row(s). Downgrade would delete business data. "
-            "Back up and migrate the declarations explicitly before downgrading."
+    tables_present = bind.execute(
+        sa.text(
+            "SELECT to_regclass('public.enterprise_product_capability') IS NOT NULL "
+            "AND to_regclass('public.enterprise_product_capability_factory') IS NOT NULL"
         )
-    op.execute(_DOWNGRADE_SQL)
+    ).scalar_one()
+    if tables_present:
+        row_count = bind.execute(sa.text(_UPGRADE_GUARD_SQL)).scalar_one()
+        if row_count:
+            raise RuntimeError(
+                "enterprise product capability declarations contain "
+                f"{row_count} row(s). Downgrade would delete business data. "
+                "Back up and migrate the declarations explicitly before downgrading."
+            )
+        op.execute(_DOWNGRADE_TABLES_SQL)
+    # DROP INDEX CONCURRENTLY cannot run inside the migration transaction. If a
+    # previous downgrade dropped the tables but failed here, re-running only
+    # drops the index; the to_regclass guard above makes that retry safe.
+    with op.get_context().autocommit_block():
+        op.execute(sa.text(f'DROP INDEX CONCURRENTLY IF EXISTS "{_INDEX_NAME}"'))

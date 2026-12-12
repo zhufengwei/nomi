@@ -14,6 +14,39 @@ NOMI_SCHEME_CODE = "NOMI"
 NOMI_SCHEME_VERSION = "v1"
 WRITER_ROLES = frozenset({"owner", "admin", "editor"})
 CapabilityScope = Literal["self_performed", "outsourced", "partner_supported", "mixed"]
+PRIMARY_CATEGORY_CONSTRAINT = "uq_product_primary_gnb_category"
+
+
+def _constraint_name(orig: object) -> str | None:
+    """Read the violated constraint from psycopg diag or the wrapped asyncpg error."""
+    for source in (orig, getattr(orig, "orig", None)):
+        if source is None:
+            continue
+        name = getattr(source, "constraint_name", None)
+        if name:
+            return str(name)
+        diag = getattr(source, "diag", None)
+        name = getattr(diag, "constraint_name", None)
+        if name:
+            return str(name)
+    return None
+
+
+def _is_primary_category_conflict(exc: IntegrityError) -> bool:
+    """Only the primary-category partial unique index is a concurrency conflict.
+
+    Other integrity failures (foreign keys, future checks) must keep their own
+    server-side error instead of being misreported as "retry the request".
+    """
+    orig = exc.orig
+    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    if sqlstate is None:
+        inner = getattr(orig, "orig", None)
+        sqlstate = getattr(inner, "sqlstate", None) or getattr(inner, "pgcode", None)
+    if sqlstate != "23505":
+        return False
+    return _constraint_name(orig) == PRIMARY_CATEGORY_CONSTRAINT
+
 
 categories_router = APIRouter(
     prefix="/workbench/product-categories",
@@ -43,7 +76,7 @@ class EnterpriseCapabilityCreate(BaseModel):
     category_id: UUID
     capability_scope: CapabilityScope = "self_performed"
     declaration_note: str | None = Field(default=None, max_length=2000)
-    factory_ids: list[UUID] = Field(default_factory=list)
+    factory_ids: list[UUID]
 
     @field_validator("declaration_note")
     @classmethod
@@ -60,7 +93,7 @@ class EnterpriseCapabilityUpdate(BaseModel):
     enterprise_id: UUID
     capability_scope: CapabilityScope = "self_performed"
     declaration_note: str | None = Field(default=None, max_length=2000)
-    factory_ids: list[UUID] = Field(default_factory=list)
+    factory_ids: list[UUID]
 
     @field_validator("declaration_note")
     @classmethod
@@ -134,6 +167,7 @@ async def _require_active_nomi_category(
               AND scheme_code = :scheme_code
               AND scheme_version = :scheme_version
               AND is_active = TRUE
+            FOR SHARE
             """
         ),
         {
@@ -257,10 +291,13 @@ async def update_product_classification(
 ) -> dict[str, Any]:
     await _require_writer(session, account["id"], payload.enterprise_id)
     await _ensure_product(session, payload.enterprise_id, product_id)
-    await _require_active_nomi_category(session, payload.primary_category_id)
     await session.commit()
     try:
         async with session.begin():
+            # Validation and write share one transaction; FOR SHARE makes a
+            # concurrent deactivation wait, so a category that turns inactive
+            # cannot be linked after this check.
+            await _require_active_nomi_category(session, payload.primary_category_id)
             await session.execute(
                 text(
                     """
@@ -300,9 +337,17 @@ async def update_product_classification(
             )
             confirmed_at = confirmed.scalar_one()
     except IntegrityError as exc:
+        if _is_primary_category_conflict(exc):
+            raise HTTPException(
+                status_code=409,
+                detail="Primary category changed concurrently; retry the request",
+            ) from exc
+        # Any other integrity failure is a real server-side error (for example a
+        # product deleted between the tenant check and the write); the `begin()`
+        # block has already rolled the transaction back.
         raise HTTPException(
-            status_code=409,
-            detail="Primary category changed concurrently; retry the request",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Classification update failed",
         ) from exc
     return {
         "product_id": str(product_id),
@@ -336,12 +381,21 @@ async def list_enterprise_capabilities(
                    c.status,
                    c.declared_at,
                    c.updated_at,
-                   COALESCE(factories.items, '[]'::jsonb) AS factory_ids
+                   COALESCE(factories.ids, '[]'::jsonb) AS factory_ids,
+                   COALESCE(factories.items, '[]'::jsonb) AS factory_relations
             FROM enterprise_product_capability c
             JOIN gnb_product_category category ON category.id = c.category_id
             LEFT JOIN LATERAL (
                 SELECT jsonb_agg(
                            efr.factory_profile_id::text
+                           ORDER BY efr.factory_profile_id
+                       ) AS ids,
+                       jsonb_agg(
+                           jsonb_build_object(
+                               'factory_profile_id', efr.factory_profile_id::text,
+                               'enterprise_factory_relation_id', efr.id::text,
+                               'relation_status', efr.relation_status
+                           )
                            ORDER BY efr.factory_profile_id
                        ) AS items
                 FROM enterprise_product_capability_factory cf

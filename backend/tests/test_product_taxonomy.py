@@ -2,6 +2,7 @@
 
 import threading
 import time
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
@@ -9,6 +10,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 
+from app.api.workbench_product_taxonomy import _is_primary_category_conflict
 from app.core.config import get_settings
 from app.core.identity import VerifiedIdentity
 from app.main import create_app
@@ -259,6 +261,28 @@ def _category_codes(response) -> set[str]:
     return {item["category_code"] for item in response.json()["items"]}
 
 
+def _wait_for_lock_wait(engine, needle: str, timeout: float = 10.0) -> bool:
+    """Wait until a database session is blocked on a lock for the given statement."""
+    deadline = time.monotonic() + timeout
+    poll_connection = engine.connect()
+    try:
+        while time.monotonic() < deadline:
+            rows = poll_connection.execute(
+                text(
+                    "SELECT wait_event_type, left(query, 1000) AS query "
+                    "FROM pg_stat_activity WHERE datname = current_database()"
+                )
+            ).mappings().all()
+            poll_connection.commit()
+            for row in rows:
+                if row["wait_event_type"] == "Lock" and needle in (row["query"] or "").upper():
+                    return True
+            time.sleep(0.05)
+    finally:
+        poll_connection.close()
+    return False
+
+
 def test_category_query_is_scheme_version_and_active_scoped(taxonomy_env) -> None:
     client = taxonomy_env["client"]
     headers = taxonomy_env["owner_headers"]
@@ -398,6 +422,293 @@ def test_classification_keeps_one_primary_and_validates_tenant(taxonomy_env) -> 
         headers=taxonomy_env["outsider_headers"],
     )
     assert no_membership.status_code == 403
+
+
+def test_primary_category_conflict_mapping_is_constraint_specific() -> None:
+    class FakeDbError(Exception):
+        def __init__(
+            self,
+            sqlstate: str,
+            constraint: str | None = None,
+            *,
+            diag: str | None = None,
+            wrapped_constraint: str | None = None,
+        ) -> None:
+            super().__init__("fake database error")
+            self.sqlstate = sqlstate
+            self.constraint_name = constraint
+            if diag is not None:
+                self.diag = SimpleNamespace(constraint_name=diag)
+            if wrapped_constraint is not None:
+                self.orig = SimpleNamespace(constraint_name=wrapped_constraint)
+
+    def integrity_error(
+        sqlstate: str,
+        constraint: str | None = None,
+        *,
+        diag: str | None = None,
+        wrapped_constraint: str | None = None,
+    ) -> IntegrityError:
+        return IntegrityError(
+            "INSERT INTO t VALUES (1)",
+            {},
+            FakeDbError(sqlstate, constraint, diag=diag, wrapped_constraint=wrapped_constraint),
+        )
+
+    assert _is_primary_category_conflict(
+        integrity_error("23505", "uq_product_primary_gnb_category")
+    )
+    assert _is_primary_category_conflict(
+        integrity_error("23505", diag="uq_product_primary_gnb_category")
+    )
+    # SQLAlchemy's asyncpg wrapper keeps the constraint name on the wrapped error.
+    assert _is_primary_category_conflict(
+        integrity_error("23505", wrapped_constraint="uq_product_primary_gnb_category")
+    )
+    assert not _is_primary_category_conflict(integrity_error("23503", "product_id_fkey"))
+    assert not _is_primary_category_conflict(integrity_error("23505", "some_other_unique"))
+
+
+def test_classification_concurrent_primary_conflict_returns_409(taxonomy_env) -> None:
+    client = taxonomy_env["client"]
+    headers = taxonomy_env["owner_headers"]
+    engine = taxonomy_env["engine"]
+    product_id = taxonomy_env["owner_product"]
+    original_primary = taxonomy_env["apparel"]
+    target = taxonomy_env["tshirt"]
+    race_category = None
+
+    with engine.begin() as connection:
+        race_category = connection.execute(
+            text(
+                """
+                INSERT INTO gnb_product_category
+                    (scheme_code, scheme_version, category_code, category_name)
+                VALUES ('NOMI', 'v1', 'RACE_PRIMARY', '并发主分类')
+                RETURNING id
+                """
+            )
+        ).scalar_one()
+        connection.execute(
+            text(
+                """
+                INSERT INTO product_gnb_category
+                    (product_id, category_id, is_primary, confirmed_by_enterprise, confirmed_at)
+                VALUES (:product_id, :category_id, TRUE, TRUE, now())
+                """
+            ),
+            {"product_id": product_id, "category_id": original_primary},
+        )
+
+    lock_connection = engine.connect()
+    transaction = lock_connection.begin()
+    thread: threading.Thread | None = None
+    outcome: dict[str, object] = {}
+    try:
+        lock_connection.execute(
+            text(
+                "SELECT 1 FROM product_gnb_category "
+                "WHERE product_id = :product_id AND category_id = :category_id FOR UPDATE"
+            ),
+            {"product_id": product_id, "category_id": original_primary},
+        )
+
+        def run_update() -> None:
+            try:
+                response = client.put(
+                    f"/api/v1/workbench/products/{product_id}/classification",
+                    json={
+                        "enterprise_id": str(taxonomy_env["owner_enterprise"]),
+                        "primary_category_id": str(target),
+                    },
+                    headers=headers,
+                )
+                outcome["status"] = response.status_code
+                outcome["body"] = response.text
+            except BaseException as exc:  # noqa: BLE001 - surface thread failures
+                outcome["error"] = repr(exc)
+
+        thread = threading.Thread(target=run_update)
+        thread.start()
+        assert _wait_for_lock_wait(engine, "UPDATE PRODUCT_GNB_CATEGORY"), (
+            f"PUT should wait on the primary row lock; outcome={outcome}"
+        )
+
+        # Competing writer commits a different primary between the request's
+        # demote snapshot and its insert; the partial unique index then rejects
+        # the request's insert.
+        lock_connection.execute(
+            text(
+                "UPDATE product_gnb_category SET is_primary = FALSE "
+                "WHERE product_id = :product_id AND category_id = :category_id"
+            ),
+            {"product_id": product_id, "category_id": original_primary},
+        )
+        lock_connection.execute(
+            text(
+                """
+                INSERT INTO product_gnb_category
+                    (product_id, category_id, is_primary, confirmed_by_enterprise, confirmed_at)
+                VALUES (:product_id, :category_id, TRUE, TRUE, now())
+                """
+            ),
+            {"product_id": product_id, "category_id": race_category},
+        )
+        transaction.commit()
+    finally:
+        if transaction.is_active:
+            transaction.rollback()
+        lock_connection.close()
+        if thread is not None:
+            thread.join(timeout=15)
+
+    try:
+        assert thread is not None
+        assert not thread.is_alive(), "PUT did not finish after the competing commit"
+        assert "error" not in outcome, outcome
+        assert outcome["status"] == 409, outcome
+        assert "Primary category changed concurrently" in str(outcome["body"])
+        with engine.begin() as connection:
+            rows = connection.execute(
+                text(
+                    "SELECT category_id FROM product_gnb_category "
+                    "WHERE product_id = :product_id AND is_primary = TRUE"
+                ),
+                {"product_id": product_id},
+            ).scalars().all()
+        assert [str(row) for row in rows] == [str(race_category)]
+    finally:
+        with engine.begin() as connection:
+            connection.execute(
+                text("DELETE FROM product_gnb_category WHERE product_id = :product_id"),
+                {"product_id": product_id},
+            )
+            connection.execute(
+                text("DELETE FROM gnb_product_category WHERE id = :category_id"),
+                {"category_id": race_category},
+            )
+
+
+def test_classification_blocks_category_deactivation_race(taxonomy_env) -> None:
+    client = taxonomy_env["client"]
+    headers = taxonomy_env["owner_headers"]
+    engine = taxonomy_env["engine"]
+    product_id = taxonomy_env["owner_product"]
+    category_id = taxonomy_env["apparel"]
+
+    lock_connection = engine.connect()
+    transaction = lock_connection.begin()
+    thread: threading.Thread | None = None
+    outcome: dict[str, object] = {}
+    try:
+        # Hold the category row the same way a platform deactivation would.
+        lock_connection.execute(
+            text("UPDATE gnb_product_category SET is_active = TRUE WHERE id = :category_id"),
+            {"category_id": category_id},
+        )
+
+        def run_update() -> None:
+            try:
+                response = client.put(
+                    f"/api/v1/workbench/products/{product_id}/classification",
+                    json={
+                        "enterprise_id": str(taxonomy_env["owner_enterprise"]),
+                        "primary_category_id": str(category_id),
+                    },
+                    headers=headers,
+                )
+                outcome["status"] = response.status_code
+                outcome["body"] = response.text
+            except BaseException as exc:  # noqa: BLE001 - surface thread failures
+                outcome["error"] = repr(exc)
+
+        thread = threading.Thread(target=run_update)
+        thread.start()
+        assert _wait_for_lock_wait(engine, "FOR SHARE"), (
+            f"PUT should lock the category row with FOR SHARE; outcome={outcome}"
+        )
+
+        lock_connection.execute(
+            text("UPDATE gnb_product_category SET is_active = FALSE WHERE id = :category_id"),
+            {"category_id": category_id},
+        )
+        transaction.commit()
+    finally:
+        if transaction.is_active:
+            transaction.rollback()
+        lock_connection.close()
+        if thread is not None:
+            thread.join(timeout=15)
+
+    assert thread is not None
+    assert not thread.is_alive(), "PUT did not finish after the deactivation commit"
+    assert "error" not in outcome, outcome
+    assert outcome["status"] == 422, outcome
+    assert "active NOMI v1" in str(outcome["body"])
+    with engine.begin() as connection:
+        rows = connection.execute(
+            text("SELECT 1 FROM product_gnb_category WHERE product_id = :product_id"),
+            {"product_id": product_id},
+        ).scalars().all()
+    assert rows == []
+
+
+def test_classification_other_integrity_errors_are_not_reported_as_conflicts(taxonomy_env) -> None:
+    client = taxonomy_env["client"]
+    headers = taxonomy_env["owner_headers"]
+    engine = taxonomy_env["engine"]
+    product_id = taxonomy_env["owner_product"]
+
+    lock_connection = engine.connect()
+    transaction = lock_connection.begin()
+    thread: threading.Thread | None = None
+    outcome: dict[str, object] = {}
+    try:
+        # Block the request in category validation, then remove the product
+        # after its tenant check so the write hits a foreign key instead of
+        # the primary-category unique index.
+        lock_connection.execute(
+            text("UPDATE gnb_product_category SET is_active = TRUE WHERE id = :category_id"),
+            {"category_id": taxonomy_env["tshirt"]},
+        )
+
+        def run_update() -> None:
+            try:
+                response = client.put(
+                    f"/api/v1/workbench/products/{product_id}/classification",
+                    json={
+                        "enterprise_id": str(taxonomy_env["owner_enterprise"]),
+                        "primary_category_id": str(taxonomy_env["tshirt"]),
+                    },
+                    headers=headers,
+                )
+                outcome["status"] = response.status_code
+                outcome["body"] = response.text
+            except BaseException as exc:  # noqa: BLE001 - surface thread failures
+                outcome["error"] = repr(exc)
+
+        thread = threading.Thread(target=run_update)
+        thread.start()
+        assert _wait_for_lock_wait(engine, "FOR SHARE"), (
+            f"PUT should be blocked in category validation; outcome={outcome}"
+        )
+        lock_connection.execute(
+            text("DELETE FROM product WHERE id = :product_id"),
+            {"product_id": product_id},
+        )
+        transaction.commit()
+    finally:
+        if transaction.is_active:
+            transaction.rollback()
+        lock_connection.close()
+        if thread is not None:
+            thread.join(timeout=15)
+
+    assert thread is not None
+    assert not thread.is_alive(), "PUT did not finish after the product deletion"
+    assert "error" not in outcome, outcome
+    assert outcome["status"] == 500, outcome
+    assert "Classification update failed" in str(outcome["body"])
 
 
 def test_capability_declarations_are_scoped_and_do_not_create_products(taxonomy_env) -> None:
@@ -596,6 +907,117 @@ def test_capability_declarations_are_scoped_and_do_not_create_products(taxonomy_
     assert after_products == before_products
     assert after_processes == before_processes
     assert after_capacity == before_capacity
+
+
+def test_capability_factory_ids_must_be_explicit(taxonomy_env) -> None:
+    client = taxonomy_env["client"]
+    headers = taxonomy_env["owner_headers"]
+    enterprise_id = str(taxonomy_env["owner_enterprise"])
+    base = {
+        "enterprise_id": enterprise_id,
+        "category_id": str(taxonomy_env["apparel"]),
+    }
+
+    omitted_create = client.post(
+        "/api/v1/workbench/enterprise-product-capabilities", json=base, headers=headers
+    )
+    assert omitted_create.status_code == 422, omitted_create.text
+    null_create = client.post(
+        "/api/v1/workbench/enterprise-product-capabilities",
+        json={**base, "factory_ids": None},
+        headers=headers,
+    )
+    assert null_create.status_code == 422, null_create.text
+
+    created = client.post(
+        "/api/v1/workbench/enterprise-product-capabilities",
+        json={**base, "factory_ids": []},
+        headers=headers,
+    )
+    assert created.status_code == 201, created.text
+    capability_id = created.json()["capability_id"]
+
+    update_base = {"enterprise_id": enterprise_id, "capability_scope": "mixed"}
+    omitted_update = client.put(
+        f"/api/v1/workbench/enterprise-product-capabilities/{capability_id}",
+        json=update_base,
+        headers=headers,
+    )
+    assert omitted_update.status_code == 422, omitted_update.text
+    null_update = client.put(
+        f"/api/v1/workbench/enterprise-product-capabilities/{capability_id}",
+        json={**update_base, "factory_ids": None},
+        headers=headers,
+    )
+    assert null_update.status_code == 422, null_update.text
+
+    cleared = client.put(
+        f"/api/v1/workbench/enterprise-product-capabilities/{capability_id}",
+        json={**update_base, "factory_ids": []},
+        headers=headers,
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["factory_ids"] == []
+
+
+def test_capability_list_reports_current_relation_status(taxonomy_env) -> None:
+    client = taxonomy_env["client"]
+    headers = taxonomy_env["owner_headers"]
+    engine = taxonomy_env["engine"]
+    enterprise_id = str(taxonomy_env["owner_enterprise"])
+
+    created = client.post(
+        "/api/v1/workbench/enterprise-product-capabilities",
+        json={
+            "enterprise_id": enterprise_id,
+            "category_id": str(taxonomy_env["apparel"]),
+            "factory_ids": [str(taxonomy_env["owner_factory"])],
+        },
+        headers=headers,
+    )
+    assert created.status_code == 201, created.text
+
+    listed = client.get(
+        "/api/v1/workbench/enterprise-product-capabilities",
+        params={"enterprise_id": enterprise_id},
+        headers=headers,
+    )
+    assert listed.status_code == 200
+    item = listed.json()["items"][0]
+    assert item["factory_ids"] == [str(taxonomy_env["owner_factory"])]
+    assert item["factory_relations"] == [
+        {
+            "factory_profile_id": str(taxonomy_env["owner_factory"]),
+            "enterprise_factory_relation_id": str(taxonomy_env["owner_relation"]),
+            "relation_status": "active",
+        }
+    ]
+
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "UPDATE enterprise_factory_relation SET relation_status = 'ended' "
+                "WHERE id = :relation_id"
+            ),
+            {"relation_id": taxonomy_env["owner_relation"]},
+        )
+
+    listed_after_end = client.get(
+        "/api/v1/workbench/enterprise-product-capabilities",
+        params={"enterprise_id": enterprise_id},
+        headers=headers,
+    )
+    assert listed_after_end.status_code == 200
+    item_after_end = listed_after_end.json()["items"][0]
+    assert item_after_end["status"] == "active"
+    assert item_after_end["factory_ids"] == [str(taxonomy_env["owner_factory"])]
+    assert item_after_end["factory_relations"] == [
+        {
+            "factory_profile_id": str(taxonomy_env["owner_factory"]),
+            "enterprise_factory_relation_id": str(taxonomy_env["owner_relation"]),
+            "relation_status": "ended",
+        }
+    ]
 
 
 def test_capability_cross_tenant_update_and_withdraw_are_not_found(taxonomy_env) -> None:
