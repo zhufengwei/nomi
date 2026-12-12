@@ -183,6 +183,60 @@ async def _require_factory_access(
         raise HTTPException(status_code=404, detail="Factory not found for this enterprise")
 
 
+async def _require_factory_owner(
+    session: AsyncSession,
+    enterprise_id: UUID,
+    factory_id: UUID,
+    *,
+    allow_archived: bool = False,
+) -> None:
+    """Require the enterprise to hold the owner relation for a shared factory.
+
+    ``factory_profile`` and ``facility`` rows are global objects shared by every
+    related enterprise. Membership writing rights are not enough to change
+    them: only the owner relation may edit or archive the global record.
+    Operator/authorized_manager access stays read-only until a field-level
+    maintenance policy is defined explicitly.
+
+    Like ``_require_factory_access``, an archived factory is invisible unless
+    the factory edit/archive lifecycle endpoint opts out to keep its explicit
+    409 semantics.
+    """
+    result = await session.execute(
+        text(
+            """
+            SELECT relation.relation_type
+            FROM enterprise_factory_relation relation
+            JOIN factory_profile factory
+              ON factory.id = relation.factory_profile_id
+            WHERE relation.enterprise_id = :enterprise_id
+              AND relation.factory_profile_id = :factory_id
+              AND relation.relation_status = 'active'
+              AND (:allow_archived OR factory.profile_status <> 'archived')
+            """
+        ),
+        {
+            "enterprise_id": enterprise_id,
+            "factory_id": factory_id,
+            "allow_archived": allow_archived,
+        },
+    )
+    relation_type = result.scalar_one_or_none()
+    if relation_type is None:
+        raise HTTPException(
+            status_code=404, detail="Factory not found for this enterprise"
+        )
+    if relation_type != "owner":
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Only the owner enterprise relation may edit or archive the shared "
+                "factory profile or facility"
+            ),
+        )
+
+
+
 @router.get("")
 async def list_factories(
     enterprise_id: UUID,
