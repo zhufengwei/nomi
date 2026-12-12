@@ -114,7 +114,7 @@ PR #2（Open/Draft，head `design/page-inventory-v1`）包含：
 - **N11 MECHANICAL_PARTS 机械零部件**：纳入装配进上游产品、无独立终端用途的零部件；排除独立销售的终端成品（归用途族）。
 - **N12 ELECTRICAL 电气与电子产品**：纳入电机、电源、控制器、传感器、电子元件等；带电机/电控的复合部件按主要功能判定（见 3.3-裁定 F）。
 - **N13 BUILDING 建筑与装饰材料**：纳入建筑/装饰用成品材料；排除可移动家具（N05）、五金零部件（N09）。
-- **N14 PACKAGING 纸品与包装**：纳入运输/销售包装成品；排除终端收纳成品（N06）、容器零部件（按用途判定）。
+- **N14 PACKAGING 纸品与包装**：纳入运输/销售包装成品（纸箱、纸袋、彩盒、包装膜、标签、托盘、一次性缓冲包装）；可重复使用物流周转器具的归属见 3.3-裁定 C；排除终端收纳成品（N06）、容器零部件（按零部件规则判定）。
 - **N15 BAMBOO_WOOD 竹木藤与工艺制品**：纳入以竹/木/藤为主体的成品摆件、工艺制品；排除纯竹/木/藤原材料与初级料（归 N16）；编织家居收纳成品归 N06（见 3.3-裁定 A）。
 - **N16 CHEMICALS 化工与材料**：纳入未加工或初级加工的原材料、树脂、涂料、胶粘剂、金属/板材/型材等；排除已成型成品（归对应用途/材料成品族）。
 - **N17 MEDICAL_LAB 医疗与实验室用品**：纳入医疗器械、实验室耗材、医疗/实验室专用防护用品；排除普通工业工装（归 N02）。
@@ -134,9 +134,9 @@ PR #2（Open/Draft，head `design/page-inventory-v1`）包含：
 - 优先规则：先看合规用途与场景（医疗/实验室专用 → N17）；无法证明医疗专用的工装类 → N02。判定依据须在产品记录中留存用途说明；歧义样例进待分类队列，不强制归类。
 
 **裁定 C — 包装 / 容器 / 周转器具的归属**
-- **运输销售包装**（纸箱、彩盒、纸袋、包装膜、标签、托盘）→ **N14 PACKAGING**。
+- **运输销售包装**（纸箱、彩盒、纸袋、包装膜、标签、托盘、一次性缓冲包装）→ **N14 PACKAGING**。
 - **终端收纳成品**（家庭/个人储物箱、收纳盒、洗衣篮）→ **N06 HOME_STORAGE**。
-- **周转物流器具**（工业塑料周转筐、金属周转筐、物料箱）按主要用途与采购场景归物流/仓储容器类；V1 暂归 N14 下的物流器具子类，待二三级目录评审确认；不与家居收纳混用。
+- **可重复使用物流周转器具**（工业塑料周转筐、金属周转筐、物料箱）：与一次性销售包装性质不同，V1 在 N14 下仅设**待运营评审占位子类**，**不分配正式 N 编码、不作为可检索主分类、不纳入种子目录**；待运营/目录评审通过后，再确定正式归入 N14 或单设物流器具族。评审结论落地前，此类产品进待分类队列，不得把占位子类当确定分类编码写入产品档案。
 - **容器零部件**（单独销售的桶盖、提手、密封圈）按零部件规则归 N11 或对应材料成品族；不按容器外形直接归包装族。
 - 材料不决定主分类：塑料周转筐不因塑料材质归 N08，而按用途归物流容器。
 
@@ -157,6 +157,24 @@ PR #2（Open/Draft，head `design/page-inventory-v1`）包含：
 - **复合部件**：带电机/电控的复合部件（电动泵、电控总成）按主要功能或主件归属；主要功能为机械传动归 N11，主要功能为电气控制归 N12；无法判定时进待分类队列。
 - **套装/组合产品**：按主要价值件或首要用途选一个主分类；子件可关联明细清单；不强制拆成多个子产品，也不按最次要组件归类。
 
+**裁定 G — N08 / N09 / N11 零部件归属决策矩阵**
+
+N08（塑料/橡胶）、N09（金属/五金）、N11（机械零部件）三者存在材料与工艺交叉。主分类只按**产品身份 + 装配/功能**判定，材料（塑料/金属）与工艺（注塑/冲压/CNC/车削）只能作为属性或标签，不能单独决定主分类。
+
+| 情形 | 判定 | 归属 |
+|---|---|---|
+| 可独立销售、有独立终端用途的成品 | 按主要功能/用途 | 用途族（N02/N05/N06/N07/N12 等） |
+| 未加工或初级加工材料、原料、通用材料件 | 材料身份 | N16 CHEMICALS/材料 |
+| 装配进上游设备/产品、无独立终端用途的机械装配件 | 按装配功能 | N11 MECHANICAL_PARTS |
+| 仅按加工工艺称呼的机加工件 | 仍按装配功能归零件族，工艺记为属性 | N11 MECHANICAL_PARTS |
+
+零部件边界样例（新增）：
+- **塑料注塑卡扣**：装配进壳体/总成起卡扣固定作用、无独立终端用途 → N11；材料 PP 为属性，注塑为工艺属性，不归 N08。
+- **金属冲压支架**：装配进设备或家具起支撑、安装作用 → N11；金属为属性，冲压为工艺属性，不归 N09。
+- **CNC 车削轴**：装配进传动机构或设备的轴类零件 → N11；CNC/车削为工艺属性，加工服务本身不进产品分类。
+- **标准紧固件（螺栓/螺母/螺钉）**：作为进入某产品装配的连接连接件 → N11；若作为独立五金耗材零售、不进入特定产品装配，可归 N09。判定信号为「是否进入某产品装配」。
+- **塑料外壳**：注塑成型后仅作为壳体半成品装配进整机 → N11；若作为可独立采购的终端外壳/套件成品销售，按其用途归用途族。材料塑料为属性，注塑为工艺属性。
+
 ### 分类判断规则
 
 1. 按产品本身的功能/用途和稳定产品身份分类，而不是按制造企业行业或材料分类。
@@ -165,6 +183,18 @@ PR #2（Open/Draft，head `design/page-inventory-v1`）包含：
 4. 产品成品与零部件分开；产品与加工服务分开；CNC 加工是工艺/服务能力，不是零件分类。
 5. 分类树不能用「材质—工艺—用途」多维属性拼接成树，否则会造成同一产品多处重复。
 6. 不确定分类时允许进入「待分类/需人工整理」工作队列，不允许模型臆造分类代码。
+
+### 3.4 分类 scheme/version 与树完整性发布规则
+
+复用 `gnb_product_category` 承载 NOMI 分类节点时，以下为发布级规则，实施时必须落到约束与负向测试：
+
+- **父子同版本**：父子节点必须属于同一 `scheme_code` + `scheme_version`；禁止跨版本、跨 scheme 挂接父子。
+- **祖先环禁止**：禁止自环（parent_id 指向自身）与任意长度祖先环。数据库外键与唯一约束不能单独证明不存在任意长度环，必须在事务内锁定节点、递归向上校验祖先链无环，并配套环/自环负向测试。
+- **最大深度**：一级为 N01–N18；建议目录最大深度 4 级（一级族 → 二级 → 三级 → 四级），超出深度需目录评审。
+- **停用父节点策略**：父节点停用后禁止新建子节点与新关联；已有子节点、历史产品与申请快照保留，不级联删除、不级联停用。
+- **版本发布不可变**：已发布 scheme/version 的节点名称、编码、层级语义不得原地改写；分类变更通过新版本或迁移映射完成，旧产品与入库申请快照保留提交时的原始 code/version/name，不随分类更新回改。
+- **主分类确认状态**：主分类只能在企业明确确认后生效；未确认的分类保持待确认草稿/候选状态，不作为已生效主分类参与跨企业检索。
+- **租户读取约束**：标准分类关系读取始终经 `product.enterprise_id` 做租户授权；若做 enterprise_id 冗余，必须以复合 FK 保证与 product 所属企业一致。平台分类写入仅平台治理权限可执行，普通企业用户只可提交分类申请或选择。
 
 ## 4. 分类样例与属性模板
 
@@ -220,41 +250,47 @@ PR #2（Open/Draft，head `design/page-inventory-v1`）包含：
 - `is_active`
 - `created_at`、`updated_at`
 
-### 5.2 `product_category_attribute`
+### 5.2 `product_category_attribute`（分类属性模板，不可变版本）
 
-将某一版本分类与属性定义关联：
+将某一版本分类与属性定义关联；模板必须带不可变版本标识：
 - `category_id` → `gnb_product_category.id`
 - `attribute_definition_id`
-- `is_required`
-- `is_searchable`
-- `is_filterable`
-- `sort_order`
+- `template_version`（模板不可变版本号；发布后禁止原地改写字段、必填、选项、单位等配置）
+- `is_required`、`is_searchable`、`is_filterable`、`sort_order`
 - `validation_config JSONB`（范围、精度、长度等受控配置）
 - `default_unit_code`（适用时）
 - `is_variant_level`（属性适用于产品主档还是型号/规格）
-- `valid_from` / `valid_to` 或模板版本
+- `valid_from` / `valid_to`
+
+版本规则：模板修改一律新增 `template_version`，不覆盖已发布版本；产品属性值必须记录所依据的模板版本或发布快照，模板后续改版不回改历史值。
 
 ### 5.3 `product_attribute_option`
 
 用于 single_select / multi_select：
-- `attribute_definition_id`
-- `option_code`
-- `sort_order`
-- `is_active`
+- `attribute_definition_id`（外键，选项归属唯一属性定义）
+- `option_code`（在所属定义内唯一、稳定）
+- `sort_order`、`is_active`
 - 多语言名称单独维护。
+
+选项有效性：single/multi-select 的属性值必须引用同一属性定义下当前有效的 `option_code`；已停用选项不得被新值引用，历史值保留。
 
 ### 5.4 `product_attribute_value`
 
-建议以产品或型号/变体为作用对象，避免无约束 EAV：
+以产品或型号/变体为作用对象，避免无约束 EAV：
 - `product_id`
-- 可选 `model_id` / `variant_id`，并校验归属关系
-- `attribute_definition_id`
-- 按数据类型存储规范化值（numeric / boolean / text / JSONB 之一，不能全部只存字符串）
-- `unit_code`（测量类）
+- 可选 `model_id` / `variant_id`，复合 FK 校验归属：variant 必须属于指定 model，model/variant 必须属于同一 product。
+- `attribute_definition_id`、`template_version`（取值所依据的模板版本）
+- 强类型值列：按 `data_type` 存入对应规范化列（numeric / boolean / text / JSONB），并由 DB CHECK 保证值列与 `data_type` 一致，不能全部只存字符串。
+- `unit_code`（测量类）；`unit_code` 必须与 `unit_dimension` 一致；measurement 定义规范化存储单位与换算精度。
 - `source_kind`：enterprise_entered / imported / derived
 - `created_at`、`updated_at`
 
-唯一性和复合外键必须确保同一属性值只能挂在当前企业产品、正确型号/变体下。产品级、型号级、变体级不可重复冲突；继承/覆盖规则需要在 API 契约中显式定义。
+归属与唯一性：同一属性在同一作用层级（产品 / 型号 / 变体）不可重复；复合外键保证值只挂在当前企业产品、正确型号/变体下。
+
+继承与覆盖规则：取值层级为 产品级 → 型号级 → 变体级；下层可继承上层，也可在本层级整条覆盖；禁止三个层级对同一属性静默冲突。继承/覆盖的判定与回退顺序必须在 API 契约中显式定义。
+
+保留现有 `product_variant_specification` 自由规格通道；历史自由值不得静默迁移、改写或丢弃。
+
 
 ### 5.5 选项和多语言
 
@@ -291,25 +327,43 @@ V1 保留 `product.material` 原文本作为历史兼容和摘要展示；后续
 
 ## 7. 企业可生产产品类型（独立能力声明）
 
-建议逻辑实体 `enterprise_product_capability`：
+### 7.1 现有声明 / 证据 / 核验体系（main `57ae9a9`，0004 SQL）
+
+- `capability_claim`：`enterprise_id` / `factory_profile_id` / `product_id` 三选一（XOR 单目标）；`claim_code` + `claim_value JSONB`；`declaration_source`；`verification_status`（unverified / pending / verified / rejected / expired）；`valid_from` / `valid_until`；`created_by`；`source_record_id`。
+- `capability_claim_evidence`：声明 ↔ `evidence_record` 关联，`relation_type` 为 supports / contradicts / context。
+- `capability_claim_verification_event`：核验历史事件（reviewer、method、result、notes、verified_at、valid_until）。
+
+### 7.2 复用 / 不复用对照与决策
+
+| 维度 | 现有 capability_claim 体系 | 产品类别能力声明需求 | 复用决策 |
+|---|---|---|---|
+| 声明目标 | XOR 单目标（企业 / 工厂 / 产品三选一） | 企业级一条声明可关联零到多个工厂，并指向 NOMI 产品类别 | 优先评估扩展现有 claim：增加类别目标与 claim-to-factory 关联表；若 XOR 约束无法安全扩展，才允许新增专用父表 |
+| 证据 | `capability_claim_evidence` ↔ evidence_record | 能力声明同样需要证据支撑 | 复用现有 evidence 关联与 relation_type，不新建平行证据表 |
+| 核验历史 | `capability_claim_verification_event` | 核验需留历史、可追溯 | 复用现有 verification_event；核验状态唯一来源 |
+| 核验状态 | `verification_status` 五态 + 事件历史 | 企业自主申报，平台核验独立 | 核验状态只取自现有 claim 状态及其事件历史；新实体不得另立第二套认证/核验状态字段 |
+
+**唯一核验状态来源**：能力声明的核验结论只来自复用的 `capability_claim.verification_status` 与 `capability_claim_verification_event`；不复制独立的「已认证/已核验」状态。`active` 仅表示企业当前声明有效，不代表平台认证；平台核验必须经独立记录、证据、执行主体与时间。
+
+### 7.3 能力声明实体（对齐上述复用关系）
+
+逻辑实体 `enterprise_product_capability`（实现切片可按 §7.2 决策与现有 claim 关联落地）：
 - `id`
 - `enterprise_id`
 - `category_id`（引用 NOMI 分类方案中当前有效的类别）
-- 可选 `factory_profile_id`（允许不指定具体工厂）
-- `capability_scope`：self_performed / outsourced / partner_supported / mixed（具体枚举需与现有业务术语统一）
+- 可选 `factory_profile_id` 集合（零到多；允许不指定工厂的企业级声明）
+- `capability_scope`：self_performed / outsourced / partner_supported / mixed（枚举与现有业务术语统一）
 - `declaration_note`
 - `source_kind` = enterprise_declared
-- `status`：draft / active / withdrawn（平台审核状态另行记录，不能把 active 解释为认证）
+- `status`：draft / active / withdrawn（业务声明状态；平台核验状态见 §7.2，不复刻为认证）
 - `declared_at`、`updated_at`
 
 规则：
-- 多分类、多条能力声明。
+- 多分类、多条能力声明；工厂关联逐一授权、可撤回，保留历史关系快照。
 - 允许企业自定义补充说明；若分类不存在，走分类申请/整理流程，不创建新的平台标准分类。
-- 工厂关联可选，不强制绑定。
-- 不自动创建 product。
-- 不自动写入 factory_process_capability 或 factory_capacity_record。
-- 不从产能记录反向推断企业已申报该产品类别。
-- 如平台未来提供核查，必须有独立核查记录、证据、执行主体和时间，不能覆盖企业原始声明。
+- 工厂关联可选，不强制绑定；企业级声明不等于某一具体工厂已具备该能力。
+- 不自动创建 product；不自动写入 factory_process_capability 或 factory_capacity_record；不从产能记录反向推断已申报类别。
+- 如平台未来提供核查，必须复用现有 evidence / verification_event 链路留痕，不能覆盖企业原始声明。
+
 
 ## 8. 分类外部映射与版本
 
@@ -442,7 +496,7 @@ V1 保留 `product.material` 原文本作为历史兼容和摘要展示；后续
 2. 针织 T 恤与梭织衬衫：分类和属性模板不同（N02/N01 区分）。
 3. 藤编家居篮：按用途归 N06，藤为材料属性；不按材质归入 N15。
 4. PP 洗衣篮：归 N06，材料 PP 为属性；与家居装饰篮同用途族。
-5. 塑料工业周转筐：归物流容器子类，按用途不按材料；不与家居收纳混用（裁定 C）。
+5. 塑料工业周转筐：可重复使用物流器具，V1 为待运营评审占位子类，不分配正式编码、不进种子目录（裁定 C）；按用途不按材料，不与家居收纳混用。
 6. 塑料储物容器（家用）：归 N06；与工业周转筐用途区分。
 7. 木餐椅与金属办公椅：家具子类/用途区分，材料为属性（N05）。
 8. 注塑零件（OEM 零部件）：归 N11 或塑料零部件类；与塑料储物篮成品身份不同。
@@ -459,6 +513,11 @@ V1 保留 `product.material` 原文本作为历史兼容和摘要展示；后续
 19. 跨企业产品、工厂、型号、属性值 ID 访问被拒绝。
 20. 未授权外部分类数据不会进入公开目录或被批量导出；proposed 映射不对外暴露。
 21. 图片继续走既有私有资产、扫描、版本和访问控制。
+22. 塑料注塑卡扣：装配进总成、无独立终端用途 → N11；材料与注塑工艺为属性（裁定 G）。
+23. 金属冲压支架：装配支撑安装作用 → N11；金属与冲压为属性（裁定 G）。
+24. CNC 车削轴：装配进传动/设备的轴类零件 → N11；CNC 为工艺属性（裁定 G）。
+25. 标准紧固件：进入产品装配的连接件 → N11；独立五金耗材零售可归 N09（裁定 G）。
+26. 塑料外壳：装配进整机的壳体半成品 → N11；可独立采购的终端外壳成品按用途归类（裁定 G）。
 
 ## 13. 当前明确不做
 
