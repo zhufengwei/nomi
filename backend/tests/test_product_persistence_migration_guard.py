@@ -12,7 +12,6 @@ from sqlalchemy.engine import make_url
 
 from app.core.config import get_settings
 
-HEAD = "0026_phase1_product_persistence"
 PREVIOUS = "0025_nomi_product_taxonomy_v1"
 
 
@@ -120,6 +119,14 @@ def _exercise_product_guard(
         upgraded = run_alembic("upgrade", "head")
         assert upgraded.returncode == 0, upgraded.stderr
 
+        heads = run_alembic("heads")
+        assert heads.returncode == 0, heads.stderr
+        expected_head = next(
+            line.split()[0]
+            for line in heads.stdout.splitlines()
+            if "(head)" in line
+        )
+
         # With no attribute or material rows the migration is reversible.
         empty_downgrade = run_alembic("downgrade", PREVIOUS)
         assert empty_downgrade.returncode == 0, empty_downgrade.stderr
@@ -156,7 +163,7 @@ def _exercise_product_guard(
         finally:
             verification_engine.dispose()
 
-        assert version == HEAD
+        assert version == expected_head
         assert protected_table_exists is not None
         assert protected_rows == 1
     finally:
