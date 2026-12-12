@@ -185,6 +185,17 @@ const server = createServer(async (req, res) => {
   if (path === "/api/v1/auth/me") return json(res, 200, ACCOUNT);
   if (path === "/api/v1/workbench/organizations") return json(res, 200, ORGS);
   if (path === "/api/v1/workbench/factories") return json(res, 200, FACTORIES);
+  // 工作台概览：侧栏布局用例需要一个「短内容页」，缺它会退化成错误页，
+  // 页面高度就不是真实首页的高度了。
+  if (path === "/api/v1/workbench/summary") {
+    return json(res, 200, {
+      enterprise_name: "苏州一号工厂",
+      product_count: 3,
+      factory_count: 1,
+      partner_count: 2,
+      unread_conversation_count: 1,
+    });
+  }
 
   if (path === "/api/v1/workbench/product-categories") {
     /**

@@ -7,7 +7,9 @@ body {
   font-size: 14px;
 }
 a { color: inherit; text-decoration: none; }
-.app-shell { min-height: 100vh; }
+/* antd 的 .ant-layout 自带 min-height:0，且运行期注入顺序晚于本文件，
+   同特异性下会把 100vh 顶掉；侧栏于是只有内容高度，footer 的定位随之漂移。 */
+.app-shell { min-height: 100vh !important; }
 .app-sider { background: #172b43 !important; border-right: 1px solid #263b52; }
 .brand { height: 64px; display: flex; align-items: center; gap: 10px; padding: 0 22px; color: #fff; border-bottom: 1px solid rgba(255,255,255,.1); }
 .brand-mark { width: 27px; height: 27px; display: grid; place-items: center; border: 1px solid #7f9bb7; color: #dce8f4; font-size: 12px; font-weight: 700; letter-spacing: .04em; }
@@ -53,10 +55,32 @@ a { color: inherit; text-decoration: none; }
 }
 
 .sider-caption { padding: 24px 22px 10px; color: #91a4b8; font-size: 11px; letter-spacing: .12em; text-transform: uppercase; }
-.workbench-menu { background: transparent !important; border-inline-end: 0 !important; }
+/* 侧栏改为纵向弹性布局：菜单占剩余空间并可滚动，footer 回到文档流。
+   原实现 footer 绝对定位 bottom:18px，侧栏可用高度不足 614px 时会压在
+   末项「企业文件」上（9 项菜单止于 y=579，footer 顶边 = 高度−35）。 */
+.app-sider .ant-layout-sider-children {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+.workbench-menu {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background: transparent !important;
+  border-inline-end: 0 !important;
+}
 .workbench-menu .ant-menu-item { margin: 3px 10px; width: calc(100% - 20px); border-radius: 3px; color: #d2dce6; }
 .workbench-menu .ant-menu-item-selected { background: #294867 !important; color: #fff !important; }
-.sider-footer { position: absolute; bottom: 18px; left: 20px; right: 20px; color: #91a4b8; font-size: 11px; line-height: 1.6; }
+.sider-footer {
+  flex: 0 0 auto;
+  margin: 10px 20px 18px;
+  color: #91a4b8;
+  font-size: 11px;
+  line-height: 1.6;
+}
 .account-button { color: #33475b; }
 .stat-card { min-height: 112px; padding: 18px 20px; background: #fff; border: 1px solid #e5eaf0; }
 .dashboard-intro { margin-top: 24px; }
