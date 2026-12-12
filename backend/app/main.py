@@ -14,6 +14,9 @@ from app.api.supplier_directory import router as supplier_directory_router
 from app.api.workbench import router as workbench_router
 from app.api.workbench_enterprise_profile import router as workbench_enterprise_profile_router
 from app.api.workbench_factories import router as workbench_factories_router
+from app.api.workbench_factory_capabilities import (
+    router as workbench_factory_capabilities_router,
+)
 from app.api.workbench_factory_maintenance import (
     router as workbench_factory_maintenance_router,
 )
@@ -90,6 +93,9 @@ def create_app() -> FastAPI:
     app.include_router(workbench_product_configuration_router, prefix=settings.api_v1_prefix)
     app.include_router(workbench_product_media_router, prefix=settings.api_v1_prefix)
     app.include_router(workbench_factories_router, prefix=settings.api_v1_prefix)
+    app.include_router(
+        workbench_factory_capabilities_router, prefix=settings.api_v1_prefix
+    )
     app.include_router(workbench_enterprise_profile_router, prefix=settings.api_v1_prefix)
     app.include_router(workbench_factory_profile_router, prefix=settings.api_v1_prefix)
     app.include_router(workbench_factory_maintenance_router, prefix=settings.api_v1_prefix)
