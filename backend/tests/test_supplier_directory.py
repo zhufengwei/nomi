@@ -338,6 +338,9 @@ def test_supplier_directory_is_opt_in_read_only(monkeypatch) -> None:
             silent_listed = enterprises.json()["items"][1]
             assert silent_listed["legal_name"] == "Directory Silent Products Enterprise"
             assert silent_listed["business_types"] == []
+            # P2: product count follows the products display switch.
+            assert listed["product_count"] == 1
+            assert silent_listed["product_count"] is None
 
             # F-2: filtering by a business type cannot probe enterprises that
             # did not opt into business_types.

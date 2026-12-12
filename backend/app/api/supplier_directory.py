@@ -135,7 +135,9 @@ async def list_directory_enterprises(
                   AND r.relation_status = 'active'
                   AND fp.profile_status <> 'archived'
             ) AS factory_count,
-            (SELECT count(*) FROM product p WHERE p.enterprise_id = e.id) AS product_count,
+            CASE WHEN e.searchable_fields ? 'products'
+                 THEN (SELECT count(*) FROM product p WHERE p.enterprise_id = e.id)
+                 ELSE NULL END AS product_count,
             count(*) OVER() AS total_count
         FROM listed e
         WHERE (CAST(:country_code AS text) IS NULL OR e.country_code = :country_code)
