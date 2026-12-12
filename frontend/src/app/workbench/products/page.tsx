@@ -8,6 +8,26 @@ import { useEffect, useState } from "react";
 import { ApiError, apiErrorMessage, apiFetch, uploadToIntent } from "@/lib/api";
 import { productVersionConflict } from "@/lib/product-conflict";
 import { useAuth } from "@/components/auth-provider";
+import { EnterpriseProductCapability } from "@/components/enterprise-product-capability";
+import { ProductAttributeTemplate } from "@/components/product-attribute-template";
+import { ProductCategorySelect } from "@/components/product-category-select";
+import { ProductMaterialEditor, type MaterialDraft } from "@/components/product-material-editor";
+import { ProductProcessRoute } from "@/components/product-process-route";
+import { buildProductCreatePayload, buildProductUpdatePayload } from "@/lib/product-save-payload";
+import {
+  NOMI_TAXONOMY_FIXTURE,
+  TAXONOMY_SOURCE_LABEL,
+  attributeTemplateFor,
+  canPersistCategory,
+  categoryOverwriteWarning,
+  categoryPathLabel,
+  categoryPersistBlockReason,
+  loadProductTaxonomy,
+  type CategoryOverwriteWarning,
+  type CategorySourceKind,
+  type NomiCategory,
+  type ProcessStep,
+} from "@/lib/product-taxonomy";
 
 interface ProductRow {
   product_id: string;
@@ -59,6 +79,19 @@ interface ProductModel {
 }
 interface MoqDraft { moq_id?: string; model_id?: string; variant_id?: string; minimum_quantity: string; unit_code: string; note: string; }
 interface PriceTierDraft { price_tier_id?: string; model_id?: string; variant_id?: string; minimum_quantity: string; maximum_quantity: string; currency_code: string; price_amount: string; price_unit_code: string; visibility_scope: "private" | "platform" | "selected_partners"; valid_from: string; valid_until: string; }
+/**
+ * 覆盖确认的上下文快照（finding FIX-004 #6）。
+ *
+ * 弹窗开着的时候用户仍可切换企业或换产品，若不在确认时校验上下文，
+ * 确认回调会对着「另一家企业 / 另一个产品」的 detail 静默 return，
+ * 弹窗却留在屏幕上，看起来像点了没反应。这里把企业 + 产品一起锁定。
+ */
+interface PendingOverwrite {
+  warning: CategoryOverwriteWarning;
+  enterpriseId: string;
+  productId: string;
+}
+
 interface ProductDetail {
   product_id: string;
   product_name: string;
@@ -136,6 +169,48 @@ export default function ProductsPage() {
     loading: boolean;
     error: string;
   }>({ enterpriseId: null, productId: null, detail: null, loading: false, error: "" });
+  const [taxonomy, setTaxonomy] = useState<{ source: CategorySourceKind; categories: NomiCategory[]; notice: string }>({
+    source: "contract_fixture",
+    categories: NOMI_TAXONOMY_FIXTURE,
+    notice: "正在读取平台分类接口…",
+  });
+  const [createCategoryCode, setCreateCategoryCode] = useState<string | null>(null);
+  const [editCategoryCode, setEditCategoryCode] = useState<string | null>(null);
+  /** 待确认的「选 NOMI 分类会替换企业原分类」提示（UI-RV-02），非空时弹确认框；连带锁定上下文。 */
+  const [pendingOverwrite, setPendingOverwrite] = useState<PendingOverwrite | null>(null);
+  const [createAttributes, setCreateAttributes] = useState<Record<string, string>>({});
+  const [editAttributes, setEditAttributes] = useState<Record<string, string>>({});
+  const [detailCategoryCode, setDetailCategoryCode] = useState<string | null>(null);
+  const [detailAttributes, setDetailAttributes] = useState<Record<string, string>>({});
+  const [materialDrafts, setMaterialDrafts] = useState<MaterialDraft[]>([]);
+  const [processSteps, setProcessSteps] = useState<ProcessStep[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    loadProductTaxonomy(apiFetch)
+      .then((result) => {
+        if (active) setTaxonomy({ source: result.source, categories: result.categories, notice: result.notice });
+      })
+      .catch(() => {
+        if (active) setTaxonomy({ source: "contract_fixture", categories: NOMI_TAXONOMY_FIXTURE, notice: "分类数据源读取失败，已回退本地契约样例。" });
+      });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    setDetailCategoryCode(null);
+    setDetailAttributes({});
+    setMaterialDrafts([]);
+    setProcessSteps([]);
+  }, [detailState.productId]);
+
+  /**
+   * 企业或产品一变，待确认的覆盖弹窗立刻失效（finding FIX-004 #6）。
+   * 否则弹窗会带着上一家企业的文案留在屏幕上，确认后也只会落一个无效动作。
+   */
+  useEffect(() => {
+    setPendingOverwrite(null);
+  }, [selectedEnterpriseId, detailState.productId]);
 
   useEffect(() => {
     if (!selectedEnterpriseId) return;
@@ -148,11 +223,22 @@ export default function ProductsPage() {
     return () => { active = false; };
   }, [selectedEnterpriseId]);
 
+  useEffect(() => {
+    if (!selectedEnterpriseId) return;
+    let active = true;
+    apiFetch<{ items: FactoryOption[] }>(`workbench/factories?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`)
+      .then((data) => { if (active) setFactoriesState({ enterpriseId: selectedEnterpriseId, items: data.items || [] }); })
+      .catch(() => { if (active) setFactoriesState({ enterpriseId: selectedEnterpriseId, items: [] }); });
+    return () => { active = false; };
+  }, [selectedEnterpriseId]);
+
   async function openCreateProduct() {
     if (!selectedEnterpriseId) return;
     const enterpriseId = selectedEnterpriseId;
     setCreateContextEnterpriseId(enterpriseId);
     setFactoriesState({ enterpriseId, items: [] });
+    setCreateCategoryCode(null);
+    setCreateAttributes({});
     setCreateOpen(true);
     try {
       const result = await apiFetch<{ items: FactoryOption[] }>(
@@ -169,31 +255,48 @@ export default function ProductsPage() {
       message.warning("请填写产品名称并选择实际生产工厂");
       return;
     }
+    if (!createCategoryCode && !createCategory.trim()) {
+      message.warning("请选择 NOMI 主分类，或填写企业自定义分类");
+      return;
+    }
+    // 硬门禁（UI-RV-03）：契约样例/未发布分类不得写入正式档案，即便界面被绕过。
+    if (createCategoryCode && !canPersistCategory(taxonomy.source)) {
+      message.warning(categoryPersistBlockReason(taxonomy.source));
+      return;
+    }
     setCreateLoading(true);
     try {
+      const categorySnapshot = createCategoryCode
+        ? categoryPathLabel(createCategoryCode, taxonomy.categories)
+        : createCategory.trim();
+      const payload = buildProductCreatePayload({
+        enterpriseId: selectedEnterpriseId,
+        productName: createName,
+        categoryName: categorySnapshot,
+        categoryCode: createCategoryCode,
+        material: createMaterial,
+        brandName: createBrand,
+        description: createDescription,
+        factoryId: createFactoryId,
+        attributes: createAttributes,
+      });
       const result = await apiFetch<{ product_id: string }>("workbench/products", {
         method: "POST",
-        body: JSON.stringify({
-          enterprise_id: selectedEnterpriseId,
-          product_name: createName.trim(),
-          category_name: createCategory.trim() || null,
-          material: createMaterial.trim() || null,
-          brand_name: createBrand.trim() || null,
-          description: createDescription.trim() || null,
-          factory_relations: [{ factory_id: createFactoryId, production_relation_type: "self_manufactured" }],
-        }),
+        body: JSON.stringify(payload.body),
       });
       setCreateOpen(false);
       setCreateContextEnterpriseId(null);
       setCreateName("");
       setCreateCategory("");
+      setCreateCategoryCode(null);
+      setCreateAttributes({});
       setCreateMaterial("");
       setCreateBrand("");
       setCreateDescription("");
       setCreateFactoryId(undefined);
       await loadProducts(selectedEnterpriseId);
       await openProduct(result.product_id);
-      message.success("产品档案已创建");
+      message.success("产品档案已创建（仅保存兼容分类名称，NOMI 分类代码/版本未写入）");
     } catch (reason) {
       message.error(apiErrorMessage(reason));
     } finally {
@@ -209,6 +312,8 @@ export default function ProductsPage() {
     setEditMaterial(detail.material || "");
     setEditBrand(detail.brand_name || "");
     setEditDescription(detail.description || "");
+    setEditCategoryCode(null);
+    setEditAttributes({});
     setEditOpen(true);
   }
 
@@ -217,24 +322,77 @@ export default function ProductsPage() {
       message.warning("产品名称不能为空");
       return;
     }
+    if (!editCategoryCode && !editCategory.trim()) {
+      message.warning("请选择 NOMI 主分类，或保留企业自定义分类");
+      return;
+    }
+    if (editCategoryCode && !canPersistCategory(taxonomy.source)) {
+      message.warning(categoryPersistBlockReason(taxonomy.source));
+      return;
+    }
+    // UI-RV-02：选 NOMI 分类保存会替换企业原分类（后端先 DELETE 再写入），必须显式确认。
+    const overwrite = categoryOverwriteWarning(
+      detail.categories.map((item) => item.category_name),
+      editCategoryCode,
+      taxonomy.categories,
+    );
+    if (overwrite) {
+      setPendingOverwrite({ warning: overwrite, enterpriseId: selectedEnterpriseId, productId: detail.product_id });
+      return;
+    }
+    await persistProductBasics(false);
+  }
+
+  /**
+   * 覆盖确认的落库动作（finding FIX-004 #6）。
+   * 弹窗存在期间企业/产品可能已变，先校验再落库；不一致就提示并关闭，避免静默无效。
+   */
+  async function confirmOverwriteAndSave() {
+    if (!pendingOverwrite) return;
+    const contextChanged = pendingOverwrite.enterpriseId !== selectedEnterpriseId
+      || !detail || pendingOverwrite.productId !== detail.product_id;
+    if (contextChanged) {
+      setPendingOverwrite(null);
+      message.warning("企业或产品上下文已变更，本次分类替换已取消，请在当前企业下重新选择分类后再保存");
+      return;
+    }
+    await persistProductBasics(true);
+  }
+
+  async function persistProductBasics(replacedLegacyCategory: boolean) {
+    if (!selectedEnterpriseId || !detail) return;
     setEditLoading(true);
     try {
+      const categorySnapshot = editCategoryCode
+        ? categoryPathLabel(editCategoryCode, taxonomy.categories)
+        : editCategory.trim();
+      const payload = buildProductUpdatePayload({
+        enterpriseId: selectedEnterpriseId,
+        productName: editName,
+        categoryName: categorySnapshot,
+        categoryCode: editCategoryCode,
+        material: editMaterial,
+        brandName: editBrand,
+        description: editDescription,
+        attributes: editAttributes,
+      });
       await apiFetch(`workbench/products/${detail.product_id}`, {
         method: "PUT",
-        body: JSON.stringify({
-          enterprise_id: selectedEnterpriseId,
-          product_name: editName.trim(),
-          category_name: editCategory.trim() || null,
-          material: editMaterial.trim() || null,
-          brand_name: editBrand.trim() || null,
-          description: editDescription.trim() || null,
-        }),
+        body: JSON.stringify(payload.body),
       });
       setEditOpen(false);
       setEditContextEnterpriseId(null);
+      setPendingOverwrite(null);
+      setEditCategoryCode(null);
+      setEditAttributes({});
       await loadProducts(selectedEnterpriseId);
       await openProduct(detail.product_id);
-      message.success("产品基本资料已更新");
+      message.success(
+        replacedLegacyCategory
+          ? "产品基本资料已更新：分类已替换为所选 NOMI 分类路径，企业原自定义分类关联已被覆盖；" +
+            "企业分类字典中已新增或复用该 NOMI 路径名称（可能影响企业内其他产品可见的字典项）"
+          : "产品基本资料已更新（仅保存兼容分类名称，NOMI 分类代码/版本未写入）",
+      );
     } catch (reason) {
       message.error(apiErrorMessage(reason));
     } finally {
@@ -685,6 +843,10 @@ export default function ProductsPage() {
   const detailError = detailMatches ? detailState.error : "";
   const organization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
   const canWrite = ["owner", "admin", "editor"].includes(organization?.membership_role || "viewer");
+  const createTemplate = attributeTemplateFor(createCategoryCode, taxonomy.categories);
+  const editTemplate = attributeTemplateFor(editCategoryCode, taxonomy.categories);
+  const detailTemplate = attributeTemplateFor(detailCategoryCode, taxonomy.categories);
+  const taxonomyNotice = taxonomy.source === "api" ? "" : taxonomy.notice;
   const current = state.enterpriseId === selectedEnterpriseId;
   const items = current ? state.items : [];
   const loading = Boolean(selectedEnterpriseId && !current);
@@ -710,6 +872,11 @@ export default function ProductsPage() {
         <Space>{canWrite && <Button type="primary" onClick={() => void openCreateProduct()}>新建产品</Button>}<Tag color="blue">企业内部资料</Tag></Space>
       </div>
       {error && <Alert className="page-error" type="error" showIcon message={error} />}
+      {taxonomyNotice && (
+        <Alert className="page-error" type="warning" showIcon
+          message={`分类数据源：${TAXONOMY_SOURCE_LABEL[taxonomy.source]}`}
+          description={taxonomyNotice} />
+      )}
       <div className="content-panel">
         <div className="panel-toolbar"><strong>产品目录</strong><span className="page-note">共 {items.length} 项 · 点击产品查看详情</span></div>
         <Table
@@ -720,6 +887,18 @@ export default function ProductsPage() {
           pagination={{ pageSize: 10 }}
           scroll={{ x: 900 }}
           onRow={(record) => ({ onClick: () => void openProduct(record.product_id), style: { cursor: "pointer" } })}
+        />
+      </div>
+      <div className="content-panel">
+        {/* key 用企业 ID：WorkbenchShell 切换企业时不会重挂 children，能力声明草稿会串到下一家企业（UI-RV-01）。 */}
+        <EnterpriseProductCapability
+          key={selectedEnterpriseId || "no-enterprise"}
+          enterpriseId={selectedEnterpriseId || null}
+          categories={taxonomy.categories}
+          sourceLabel={TAXONOMY_SOURCE_LABEL[taxonomy.source]}
+          source={taxonomy.source}
+          canWrite={canWrite}
+          factories={factories}
         />
       </div>
       <Drawer
@@ -738,6 +917,41 @@ export default function ProductsPage() {
               { key: "brand", label: "品牌", children: detail.brand_name || "未填写" },
               { key: "description", label: "产品描述", children: detail.description || "未填写" },
             ]} />
+            <section>
+              <Typography.Title level={5}>NOMI 分类与属性模板</Typography.Title>
+              <Typography.Paragraph className="page-note">
+                当前企业自定义分类：{detail.categories.map((item) => item.category_name).join("、") || "未分类"}。平台主分类写入接口（PUT /workbench/products/&#123;id&#125;/classification）尚未就绪，本区块选择与属性不会提交。
+              </Typography.Paragraph>
+              <ProductCategorySelect
+                categories={taxonomy.categories}
+                value={detailCategoryCode}
+                onChange={(code) => { setDetailCategoryCode(code); setDetailAttributes({}); }}
+                disabled={!canWrite}
+                sourceLabel={TAXONOMY_SOURCE_LABEL[taxonomy.source]}
+                source={taxonomy.source}
+                idPrefix={`detail-category-${detail.product_id}`}
+              />
+              <ProductAttributeTemplate
+                template={detailTemplate}
+                values={detailAttributes}
+                onChange={(code, value) => setDetailAttributes((current) => ({ ...current, [code]: value }))}
+                disabled={!canWrite}
+                categoryLabel={detailCategoryCode ? categoryPathLabel(detailCategoryCode, taxonomy.categories) : undefined}
+              />
+            </section>
+            <section>
+              <Typography.Title level={5}>材料明细</Typography.Title>
+              <ProductMaterialEditor
+                legacyMaterial={detail.material}
+                materials={materialDrafts}
+                onChange={setMaterialDrafts}
+                disabled={!canWrite}
+              />
+            </section>
+            <section>
+              <Typography.Title level={5}>产品工艺路线</Typography.Title>
+              <ProductProcessRoute steps={processSteps} onChange={setProcessSteps} disabled={!canWrite} />
+            </section>
             <section>
               <Typography.Title level={5}>实际生产工厂</Typography.Title>
               {detail.factories.length ? <List size="small" dataSource={detail.factories} renderItem={(item) => <List.Item>{item.factory_name}<Tag>{item.production_relation_type}</Tag></List.Item>} /> : <Typography.Text type="secondary">尚未关联工厂</Typography.Text>}
@@ -952,10 +1166,48 @@ export default function ProductsPage() {
         </div>
         <Typography.Paragraph className="page-note">上传后必须通过安全扫描才可绑定和展示。图片由企业自主提交，不代表平台核验产品真实性。</Typography.Paragraph>
       </Modal>
+      <Modal
+        title="确认替换企业自定义分类"
+        open={Boolean(pendingOverwrite)}
+        onCancel={() => setPendingOverwrite(null)}
+        onOk={() => void confirmOverwriteAndSave()}
+        okText={pendingOverwrite?.warning.confirm_text || "确认替换并保存"}
+        cancelText="取消，保留原分类"
+        confirmLoading={editLoading}
+        okButtonProps={{ danger: true }}
+        width={560}
+      >
+        <Typography.Paragraph className="category-overwrite-warning">
+          {pendingOverwrite?.warning.detail}
+        </Typography.Paragraph>
+        <Typography.Paragraph className="page-note">
+          若需同时保留企业原分类与平台分类，请等后端支持「原分类 + NOMI 关联」双字段后再操作；本页不会调用未就绪的
+          <code> PUT /workbench/products/&#123;id&#125;/classification </code>
+          接口。
+        </Typography.Paragraph>
+      </Modal>
       <Modal title="新建产品档案" open={createOpen && createContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setCreateOpen(false); setCreateContextEnterpriseId(null); }} onOk={() => void createProduct()} confirmLoading={createLoading} okText="创建产品" width={620}>
         <div className="invite-field"><Typography.Text strong>产品名称</Typography.Text><Input value={createName} onChange={(event) => setCreateName(event.target.value)} maxLength={300} /></div>
+        <ProductCategorySelect
+          categories={taxonomy.categories}
+          value={createCategoryCode}
+          onChange={(code) => { setCreateCategoryCode(code); setCreateAttributes({}); }}
+          legacyValue={createCategory}
+          onLegacyChange={setCreateCategory}
+          sourceLabel={TAXONOMY_SOURCE_LABEL[taxonomy.source]}
+          source={taxonomy.source}
+          idPrefix="create-category"
+          writebackPending
+        />
+        {createCategoryCode && (
+          <ProductAttributeTemplate
+            template={createTemplate}
+            values={createAttributes}
+            onChange={(code, value) => setCreateAttributes((current) => ({ ...current, [code]: value }))}
+            categoryLabel={categoryPathLabel(createCategoryCode, taxonomy.categories)}
+          />
+        )}
         <div className="form-grid-two">
-          <div className="invite-field"><Typography.Text strong>分类</Typography.Text><Input value={createCategory} onChange={(event) => setCreateCategory(event.target.value)} maxLength={160} /></div>
           <div className="invite-field"><Typography.Text strong>材质</Typography.Text><Input value={createMaterial} onChange={(event) => setCreateMaterial(event.target.value)} maxLength={240} /></div>
           <div className="invite-field"><Typography.Text strong>品牌</Typography.Text><Input value={createBrand} onChange={(event) => setCreateBrand(event.target.value)} maxLength={240} /></div>
           <div className="invite-field"><Typography.Text strong>实际生产工厂</Typography.Text><Select style={{ width: "100%" }} value={createFactoryId} onChange={setCreateFactoryId} options={factories.map((item) => ({ value: item.factory_id, label: item.profile_name }))} /></div>
@@ -965,8 +1217,26 @@ export default function ProductsPage() {
       </Modal>
       <Modal title="编辑产品基本资料" open={editOpen && editContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setEditOpen(false); setEditContextEnterpriseId(null); }} onOk={() => void saveProductBasics()} confirmLoading={editLoading} okText="保存">
         <div className="invite-field"><Typography.Text strong>产品名称</Typography.Text><Input value={editName} onChange={(event) => setEditName(event.target.value)} maxLength={300} /></div>
+        <ProductCategorySelect
+          categories={taxonomy.categories}
+          value={editCategoryCode}
+          onChange={(code) => { setEditCategoryCode(code); setEditAttributes({}); }}
+          legacyValue={editCategory}
+          onLegacyChange={setEditCategory}
+          sourceLabel={TAXONOMY_SOURCE_LABEL[taxonomy.source]}
+          source={taxonomy.source}
+          idPrefix="edit-category"
+          writebackPending
+        />
+        {editCategoryCode && (
+          <ProductAttributeTemplate
+            template={editTemplate}
+            values={editAttributes}
+            onChange={(code, value) => setEditAttributes((current) => ({ ...current, [code]: value }))}
+            categoryLabel={categoryPathLabel(editCategoryCode, taxonomy.categories)}
+          />
+        )}
         <div className="form-grid-two">
-          <div className="invite-field"><Typography.Text strong>分类</Typography.Text><Input value={editCategory} onChange={(event) => setEditCategory(event.target.value)} maxLength={160} /></div>
           <div className="invite-field"><Typography.Text strong>材质</Typography.Text><Input value={editMaterial} onChange={(event) => setEditMaterial(event.target.value)} maxLength={240} /></div>
           <div className="invite-field"><Typography.Text strong>品牌</Typography.Text><Input value={editBrand} onChange={(event) => setEditBrand(event.target.value)} maxLength={240} /></div>
         </div>

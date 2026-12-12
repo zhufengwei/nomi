@@ -123,3 +123,23 @@ a { color: inherit; text-decoration: none; }
 .structured-list-row { border: 1px solid #e6eaf0; background: #fff; padding: 14px; margin: 10px 0; }
 .structured-list-row .panel-toolbar { margin-bottom: 8px; }
 .structured-list-row .invite-field { margin-bottom: 8px; }
+
+/* NOMI 产品分类 / 属性模板 / 工艺路线 / 能力声明（UI-001） */
+.product-category-select .invite-field { margin: 12px 0; }
+.product-category-select .ant-alert { margin-top: 8px; }
+.product-attribute-template { margin-top: 12px; }
+.product-attribute-template .attr-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; margin-top: 8px; }
+.capability-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
+.product-process-route { display: flex; flex-direction: column; gap: 8px; }
+.process-step-row { display: grid; grid-template-columns: 36px 1fr auto; gap: 10px; align-items: start; padding: 10px; border: 1px solid #e6eaf0; background: #fbfcfd; }
+.process-step-order { width: 28px; height: 28px; border-radius: 50%; background: #eef3f8; color: #34485b; display: flex; align-items: center; justify-content: center; font-weight: 600; font-size: 12px; }
+.process-step-fields { display: grid; gap: 6px; }
+.process-step-errors { margin: 4px 0 0; padding-left: 18px; font-size: 12px; }
+.product-material-editor .material-row { display: grid; grid-template-columns: 1fr 120px 1fr auto; gap: 8px; margin: 8px 0; align-items: center; }
+.enterprise-capability-panel { display: flex; flex-direction: column; gap: 12px; }
+.enterprise-capability-panel .capability-form { border: 1px dashed #d6e0ea; padding: 12px 16px; background: #fbfcfd; }
+@media (max-width: 720px) {
+  .product-attribute-template .attr-grid, .capability-grid { grid-template-columns: 1fr; }
+  .process-step-row { grid-template-columns: 36px 1fr; }
+  .product-material-editor .material-row { grid-template-columns: 1fr; }
+}
