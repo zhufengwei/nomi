@@ -1,5 +1,3 @@
-import os
-import subprocess
 import sys
 from pathlib import Path
 from uuid import uuid4
@@ -26,11 +24,7 @@ def test_file_visibility_migration_fails_closed_without_legacy_constraint(
         with admin_engine.connect() as connection:
             connection.execute(text(f'CREATE DATABASE "{database_name}"'))
 
-        environment = {
-            **os.environ,
-            "DATABASE_URL": temporary_url.render_as_string(hide_password=False),
-        }
-        baseline = subprocess.run(
+        baseline = db_guard.run_db_subprocess(
             [
                 sys.executable,
                 "-m",
@@ -38,8 +32,8 @@ def test_file_visibility_migration_fails_closed_without_legacy_constraint(
                 "upgrade",
                 "0023_product_config_version",
             ],
+            url=temporary_engine_url,
             cwd=backend_root,
-            env=environment,
             capture_output=True,
             text=True,
             check=False,
@@ -53,10 +47,10 @@ def test_file_visibility_migration_fails_closed_without_legacy_constraint(
             )
         temporary_engine.dispose()
 
-        upgrade = subprocess.run(
+        upgrade = db_guard.run_db_subprocess(
             [sys.executable, "-m", "alembic", "upgrade", "head"],
+            url=temporary_engine_url,
             cwd=backend_root,
-            env=environment,
             capture_output=True,
             text=True,
             check=False,

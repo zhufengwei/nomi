@@ -1,5 +1,3 @@
-import os
-import subprocess
 import sys
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -246,11 +244,7 @@ def test_group_order_migration_fails_closed_on_legacy_mismatch(admin_database_ur
         with admin_engine.connect() as connection:
             connection.execute(text(f'CREATE DATABASE "{database_name}"'))
 
-        environment = {
-            **os.environ,
-            "DATABASE_URL": temporary_url.render_as_string(hide_password=False),
-        }
-        baseline = subprocess.run(
+        baseline = db_guard.run_db_subprocess(
             [
                 sys.executable,
                 "-m",
@@ -258,8 +252,8 @@ def test_group_order_migration_fails_closed_on_legacy_mismatch(admin_database_ur
                 "upgrade",
                 "0021_product_image_asset",
             ],
+            url=temporary_engine_url,
             cwd=backend_root,
-            env=environment,
             capture_output=True,
             text=True,
             check=False,
@@ -295,10 +289,10 @@ def test_group_order_migration_fails_closed_on_legacy_mismatch(admin_database_ur
             )
         temporary_engine.dispose()
 
-        upgrade = subprocess.run(
+        upgrade = db_guard.run_db_subprocess(
             [sys.executable, "-m", "alembic", "upgrade", "head"],
+            url=temporary_engine_url,
             cwd=backend_root,
-            env=environment,
             capture_output=True,
             text=True,
             check=False,

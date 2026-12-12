@@ -28,18 +28,34 @@ Design (see the Phase A report):
   allowlist, ``DATABASE_URL`` mismatch) is reported by ``pytest_configure`` as
   ``pytest.UsageError`` before collection.
 
+Phase B closes the remaining connection entry points:
+
+* Bare driver connectors (``psycopg.connect``, ``psycopg.Connection.connect``,
+  ``psycopg.AsyncConnection.connect``, ``asyncpg.connect``) are wrapped and
+  validate host/port/database/user before any connection is opened. Only the
+  disposable test database and targets registered by a live fixture grant are
+  allowed.
+* The SQLAlchemy ``Engine`` constructor and ``engine_from_config`` are guarded,
+  so bypassing ``create_engine`` does not bypass the checks. A static
+  executable test additionally forbids low-level construction outside this
+  module.
+* Subprocess migrations must go through :func:`run_db_subprocess`, which
+  validates the exact ``DATABASE_URL`` handed to the child against the
+  fixture-authorized temporary database *before* spawning.
+
 No connection is opened by this module; every check is string/parse level.
 Error messages never include the password.
 """
 
 from __future__ import annotations
 
+import inspect
 import os
 import re
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import Self
+from typing import Any, Self
 from uuid import uuid4
 
 from sqlalchemy.engine import URL, make_url
@@ -48,6 +64,9 @@ ENV_TEST_URL = "NOMI_TEST_DATABASE_URL"
 ENV_DISPOSABLE = "NOMI_TEST_DATABASE_DISPOSABLE"
 ENV_DATABASE_URL = "DATABASE_URL"
 ENV_HOST_ALLOWLIST = "NOMI_TEST_DATABASE_HOST_ALLOWLIST"
+# Set by :func:`run_db_subprocess` so a child environment can prove it was
+# produced by the guard helper instead of hand-assembled.
+ENV_SUBPROCESS_DATABASE = "NOMI_TEST_SUBPROCESS_DATABASE"
 
 ADMIN_DATABASE = "postgres"
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -125,6 +144,10 @@ _settings: GuardSettings | None = None
 _startup_error: DbGuardError | None = None
 _installed = False
 _grants: dict[str, AdminGrant] = {}
+# (host, port, database, user) -> grant nonce. Only targets minted through a
+# live fixture capability are registered, so low-level construction and bare
+# driver connections can prove they came from an authorised engine URL.
+_authorized_targets: dict[tuple[str, int, str, str], str] = {}
 _state_lock = threading.RLock()
 
 
@@ -213,6 +236,31 @@ def _require_allowed_test_user(username: str, settings: GuardSettings) -> None:
     )
 
 
+def _target_of(url: URL) -> tuple[str, int, str, str]:
+    return (
+        (url.host or "").lower(),
+        _normalised_port(url),
+        url.database or "",
+        url.username or "",
+    )
+
+
+def _register_authorized_target(url: URL, grant_nonce: str) -> None:
+    with _state_lock:
+        _authorized_targets[_target_of(url)] = grant_nonce
+
+
+def _target_is_authorized(target: tuple[str, int, str, str]) -> bool:
+    with _state_lock:
+        nonce = _authorized_targets.get(target)
+        grant = _grants.get(nonce) if nonce is not None else None
+    if grant is None:
+        return False
+    if grant.thread_id != threading.get_ident():
+        return False
+    return grant.task is _current_asyncio_task()
+
+
 def check_engine_url(url_value: object, settings: GuardSettings | None) -> None:
     """Fail closed unless an engine URL is explicitly authorised.
 
@@ -277,6 +325,7 @@ def check_engine_url(url_value: object, settings: GuardSettings | None) -> None:
     if username != capability.username:
         raise DbGuardError("engine URL user must match the granted test database user")
     if database == capability.admin_database or database in capability.registered_databases:
+        _register_authorized_target(url, capability.grant_nonce)
         return
     raise DbGuardError(
         f"engine URL database {database!r} was not granted by the "
@@ -377,9 +426,11 @@ def grant_admin_database() -> AdminGrant:
 
 
 def restore_admin_database(grant: AdminGrant) -> None:
-    """Revoke the grant and every capability issued from it."""
+    """Revoke the grant, every capability issued from it and its targets."""
     with _state_lock:
         _grants.pop(grant.nonce, None)
+        for target in [t for t, n in _authorized_targets.items() if n == grant.nonce]:
+            _authorized_targets.pop(target, None)
 
 
 def authorize_subprocess_database_url(url_value: object) -> GuardedAdminURL:
@@ -436,6 +487,344 @@ def _wrap_create_engine(real):
     return guarded
 
 
+# --- Phase B: bare driver connectors -------------------------------------
+
+
+def _conninfo_params(text: str) -> dict[str, str]:
+    """Parse a libpq conninfo string without opening a connection."""
+    text = text.strip()
+    if not text:
+        return {}
+    if "://" in text:
+        try:
+            url = make_url(text)
+        except Exception as exc:  # noqa: BLE001
+            raise DbGuardError(
+                f"cannot parse driver URL ({type(exc).__name__}); refusing to connect"
+            ) from None
+        return {
+            "host": url.host or "",
+            "port": str(_normalised_port(url)),
+            "dbname": url.database or "",
+            "user": url.username or "",
+        }
+    try:
+        from psycopg.conninfo import conninfo_to_dict
+    except Exception:  # noqa: BLE001 - psycopg missing or unparsable
+        raise DbGuardError("cannot parse driver conninfo; refusing to connect") from None
+    try:
+        info = conninfo_to_dict(text)
+    except Exception as exc:  # noqa: BLE001
+        raise DbGuardError(
+            f"cannot parse driver conninfo ({type(exc).__name__}); refusing to connect"
+        ) from None
+    return {str(key): str(value) for key, value in info.items() if value is not None}
+
+
+def driver_target(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> tuple[str, int, str, str]:
+    """Resolve the (host, port, database, user) a driver call would use."""
+    params: dict[str, str] = {}
+    if args:
+        first = args[0]
+        if isinstance(first, URL):
+            params.update(_conninfo_params(str(first)))
+        elif isinstance(first, str) and first.strip():
+            params.update(_conninfo_params(first))
+    conninfo = kwargs.get("conninfo")
+    if isinstance(conninfo, str) and conninfo.strip():
+        params.update(_conninfo_params(conninfo))
+    if "host" in kwargs and kwargs["host"] is not None:
+        params["host"] = str(kwargs["host"])
+    if "port" in kwargs and kwargs["port"] is not None:
+        params["port"] = str(kwargs["port"])
+    for key in ("database", "dbname"):
+        if key in kwargs and kwargs[key] is not None:
+            params["dbname"] = str(kwargs[key])
+    for key in ("user", "username"):
+        if key in kwargs and kwargs[key] is not None:
+            params["user"] = str(kwargs[key])
+
+    host = (params.get("host") or "").strip().lower()
+    database = (params.get("dbname") or "").strip()
+    user = (params.get("user") or "").strip()
+    port_text = (params.get("port") or "").strip()
+    if not host or not database or not user or not port_text:
+        raise DbGuardError(
+            "driver connection target is incomplete (host/port/database/user); "
+            "refusing to connect"
+        )
+    try:
+        port = int(port_text)
+    except ValueError:
+        raise DbGuardError("driver connection port must be numeric") from None
+
+    # Conflicting aliases (dbname and database) must agree.
+    if (
+        "database" in kwargs
+        and "dbname" in kwargs
+        and str(kwargs["database"]) != str(kwargs["dbname"])
+    ):
+        raise DbGuardError("driver connection names two different databases")
+    return host, port, database, user
+
+
+def check_driver_target(*, host: str, port: int, database: str, user: str) -> None:
+    """Fail closed unless a bare driver call targets an authorised database."""
+    settings = _settings
+    if settings is None:
+        raise DbGuardInactive(
+            f"test database access is not configured: set {ENV_TEST_URL} and "
+            f"{ENV_DISPOSABLE} to an explicit disposable PostgreSQL test database"
+        )
+    if (host, port) != (settings.host, settings.port):
+        raise DbGuardError(
+            f"driver connection {host}:{port} is not the validated test server "
+            f"{settings.host}:{settings.port}"
+        )
+    if database == settings.database:
+        _require_allowed_test_user(user, settings)
+        return
+    if _target_is_authorized((host, port, database, user)):
+        return
+    raise DbGuardError(
+        f"driver connection database {database!r} requires an engine created "
+        "from an authorised test-fixture URL"
+    )
+
+
+def _wrap_driver(real: Callable[..., Any]) -> Callable[..., Any]:
+    def _check(args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> None:
+        host, port, database, user = driver_target(args, kwargs)
+        check_driver_target(host=host, port=port, database=database, user=user)
+
+    if inspect.iscoroutinefunction(real):
+
+        async def guarded(*args: Any, **kwargs: Any) -> Any:
+            _check(args, kwargs)
+            return await real(*args, **kwargs)
+
+    else:
+
+        def guarded(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
+            _check(args, kwargs)
+            return real(*args, **kwargs)
+
+    guarded._nomi_db_guard = True  # type: ignore[attr-defined]
+    guarded.__name__ = getattr(real, "__name__", "connect")
+    return guarded
+
+
+def _wrap_driver_classmethod(real: Callable[..., Any]) -> classmethod:
+    """Wrap a ``@classmethod connect`` without double-binding ``cls``."""
+    wrapped = _wrap_driver(real)
+
+    if inspect.iscoroutinefunction(wrapped):
+
+        async def method(cls: Any, *args: Any, **kwargs: Any) -> Any:
+            return await wrapped(*args, **kwargs)
+
+    else:
+
+        def method(cls: Any, *args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
+            return wrapped(*args, **kwargs)
+
+    method._nomi_db_guard = True  # type: ignore[attr-defined]
+    return classmethod(method)
+
+
+def _patch_drivers() -> None:
+    try:
+        import psycopg
+    except ImportError:  # pragma: no cover - psycopg is a project dependency
+        psycopg = None
+    if psycopg is not None:
+        if not getattr(psycopg.connect, "_nomi_db_guard", False):
+            psycopg.connect = _wrap_driver(psycopg.connect)  # type: ignore[assignment]
+        for cls in (psycopg.Connection, psycopg.AsyncConnection):
+            if getattr(cls.connect, "_nomi_db_guard", False):
+                continue
+            cls.connect = _wrap_driver_classmethod(cls.connect)
+
+    try:
+        import asyncpg
+    except ImportError:  # pragma: no cover - asyncpg is a project dependency
+        return
+    if not getattr(asyncpg.connect, "_nomi_db_guard", False):
+        asyncpg.connect = _wrap_driver(asyncpg.connect)  # type: ignore[assignment]
+
+
+# --- Phase B: low-level SQLAlchemy construction ---------------------------
+
+
+def check_low_level_engine_url(url_value: object) -> None:
+    """Guard the ``Engine(...)`` constructor and ``engine_from_config``."""
+    settings = _settings
+    if settings is None:
+        raise DbGuardInactive(
+            f"test database access is not configured: set {ENV_TEST_URL} and "
+            f"{ENV_DISPOSABLE} to an explicit disposable PostgreSQL test database"
+        )
+    try:
+        url = url_value if isinstance(url_value, URL) else make_url(str(url_value))
+    except Exception as exc:  # noqa: BLE001
+        raise DbGuardError(
+            f"cannot parse engine URL ({type(exc).__name__}); refusing to construct an engine"
+        ) from None
+    if url.drivername not in POSTGRES_SCHEMES:
+        raise DbGuardError(
+            f"engine URL scheme must be PostgreSQL, got {url.drivername!r}"
+        )
+    host = (url.host or "").lower()
+    port = _normalised_port(url)
+    if (host, port) != (settings.host, settings.port):
+        raise DbGuardError(
+            f"engine URL {host}:{port} is not the validated test server "
+            f"{settings.host}:{settings.port}"
+        )
+    database = url.database or ""
+    user = url.username or ""
+    if database == settings.database:
+        _require_allowed_test_user(user, settings)
+        return
+    if _target_is_authorized((host, port, database, user)):
+        return
+    raise DbGuardError(
+        f"Engine(...) construction for database {database!r} requires the "
+        "disposable test database or an authorised fixture URL"
+    )
+
+
+def _wrap_engine_init(real):
+    def guarded_init(self, *args, **kwargs):
+        url_value = args[2] if len(args) > 2 else kwargs.get("url")
+        check_low_level_engine_url(url_value)
+        return real(self, *args, **kwargs)
+
+    guarded_init._nomi_db_guard = True  # type: ignore[attr-defined]
+    guarded_init.__name__ = "__init__"
+    guarded_init.__doc__ = getattr(real, "__doc__", None)
+    return guarded_init
+
+
+def _wrap_engine_from_config(real):
+    def guarded(configuration, prefix="sqlalchemy.", **kwargs):
+        try:
+            url_value = configuration.get(f"{prefix}url")
+        except Exception:  # noqa: BLE001 - broken configs fail in the real call
+            url_value = None
+        check_low_level_engine_url(url_value)
+        return real(configuration, prefix=prefix, **kwargs)
+
+    guarded._nomi_db_guard = True  # type: ignore[attr-defined]
+    guarded.__name__ = getattr(real, "__name__", "engine_from_config")
+    return guarded
+
+
+def _patch_low_level_engines() -> None:
+    from sqlalchemy.engine.base import Engine
+
+    if not getattr(Engine.__init__, "_nomi_db_guard", False):
+        Engine.__init__ = _wrap_engine_init(Engine.__init__)  # type: ignore[method-assign]
+
+    import sqlalchemy
+    import sqlalchemy.engine as sqlalchemy_engine
+    import sqlalchemy.engine.create as sqlalchemy_engine_create
+
+    for module in (sqlalchemy, sqlalchemy_engine, sqlalchemy_engine_create):
+        current = getattr(module, "engine_from_config", None)
+        if current is None or getattr(current, "_nomi_db_guard", False):
+            continue
+        module.engine_from_config = _wrap_engine_from_config(current)
+
+
+# --- Phase B: controlled subprocess migrations ----------------------------
+
+
+def subprocess_database_env(
+    url_capability: object, *, base_env: Mapping[str, str] | None = None
+) -> dict[str, str]:
+    """Build a child environment whose ``DATABASE_URL`` is fixture-authorised."""
+    if not isinstance(url_capability, GuardedAdminURL):
+        raise DbGuardError(
+            "subprocess DATABASE_URL requires the capability returned by "
+            "authorize_subprocess_database_url()"
+        )
+    capability = url_capability.capability
+    if not _capability_is_live(capability):
+        raise DbGuardError(
+            "subprocess capability is not valid in the current thread/task; "
+            "obtain it from the admin_database_url fixture"
+        )
+    if str(url_capability) != capability.url:
+        raise DbGuardError(
+            "subprocess capability was modified; request a new one from the fixture"
+        )
+    database = make_url(capability.url).database or ""
+    if database not in capability.registered_databases:
+        raise DbGuardError(
+            f"subprocess database {database!r} was not granted by the fixture"
+        )
+    env = dict(base_env if base_env is not None else os.environ)
+    env[ENV_DATABASE_URL] = capability.url
+    env[ENV_SUBPROCESS_DATABASE] = database
+    return env
+
+
+def check_subprocess_environment(env: Mapping[str, str]) -> str:
+    """Verify the exact child environment immediately before spawning."""
+    value = (env.get(ENV_DATABASE_URL) or "").strip()
+    marker = (env.get(ENV_SUBPROCESS_DATABASE) or "").strip()
+    if not value:
+        raise DbGuardError("subprocess environment has no DATABASE_URL; refusing to spawn")
+    try:
+        url = make_url(value)
+    except Exception as exc:  # noqa: BLE001
+        raise DbGuardError(
+            f"subprocess DATABASE_URL cannot be parsed ({type(exc).__name__}); "
+            "refusing to spawn"
+        ) from None
+    if url.drivername not in POSTGRES_SCHEMES:
+        raise DbGuardError(
+            f"subprocess DATABASE_URL scheme must be PostgreSQL, got {url.drivername!r}"
+        )
+    database = url.database or ""
+    if marker != database:
+        raise DbGuardError(
+            "subprocess DATABASE_URL was replaced after authorisation; refusing to spawn"
+        )
+    if not TEMP_DATABASE_RE.match(database):
+        raise DbGuardError(
+            f"subprocess DATABASE_URL {database!r} must be a uniquely named "
+            "nomi_*_<32hex> temporary database"
+        )
+    with _state_lock:
+        authorised = any(database in grant.registered_databases for grant in _grants.values())
+    if not authorised:
+        raise DbGuardError(
+            f"subprocess database {database!r} is not authorised by a live fixture grant"
+        )
+    return database
+
+
+def run_db_subprocess(
+    command: list[str],
+    *,
+    url: object,
+    cwd: str | os.PathLike[str] | None = None,
+    base_env: Mapping[str, str] | None = None,
+    **run_kwargs: Any,
+):
+    """Run a child process with a validated, fixture-authorised DATABASE_URL."""
+    import subprocess
+
+    env = subprocess_database_env(url, base_env=base_env)
+    check_subprocess_environment(env)
+    check = bool(run_kwargs.pop("check", False))
+    return subprocess.run(
+        [str(part) for part in command], check=check, cwd=cwd, env=env, **run_kwargs
+    )
+
+
 def _patch_engines() -> None:
     import sqlalchemy
     import sqlalchemy.engine as sqlalchemy_engine
@@ -482,5 +871,7 @@ def install() -> GuardSettings | None:
         os.environ[ENV_DATABASE_URL] = os.environ[ENV_TEST_URL]
 
     _patch_engines()
+    _patch_low_level_engines()
+    _patch_drivers()
     _installed = True
     return _settings
