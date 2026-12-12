@@ -141,6 +141,14 @@ def test_factory_capacity_downgrade_is_blocked_by_archived_rows() -> None:
         upgraded_again = run_alembic("upgrade", "head")
         assert upgraded_again.returncode == 0, upgraded_again.stderr
 
+        heads = run_alembic("heads")
+        assert heads.returncode == 0, heads.stderr
+        expected_head = next(
+            line.split()[0]
+            for line in heads.stdout.splitlines()
+            if "(head)" in line
+        )
+
         temporary_engine = create_engine(temporary_url)
         try:
             with temporary_engine.begin() as connection:
@@ -192,7 +200,7 @@ def test_factory_capacity_downgrade_is_blocked_by_archived_rows() -> None:
         finally:
             verification_engine.dispose()
 
-        assert version == "0026_factory_asset_maintenance"
+        assert version == expected_head
         assert capacity_status == "archived"
     finally:
         with admin_engine.connect() as connection:
