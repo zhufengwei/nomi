@@ -141,10 +141,13 @@ async def list_directory_enterprises(
         WHERE (CAST(:country_code AS text) IS NULL OR e.country_code = :country_code)
           AND (
             CAST(:business_type AS text) IS NULL
-            OR EXISTS (
-                SELECT 1 FROM enterprise_business_type bt
-                WHERE bt.enterprise_id = e.id
-                  AND bt.business_type = :business_type
+            OR (
+                e.searchable_fields ? 'business_types'
+                AND EXISTS (
+                    SELECT 1 FROM enterprise_business_type bt
+                    WHERE bt.enterprise_id = e.id
+                      AND bt.business_type = :business_type
+                )
             )
           )
           AND (
@@ -236,7 +239,7 @@ async def get_directory_enterprise(
                       AND fp.profile_status <> 'archived'
                     LIMIT 50
                 ), '[]'::jsonb) AS factories,
-                COALESCE((
+                CASE WHEN e.searchable_fields ? 'products' THEN COALESCE((
                     SELECT jsonb_agg(
                         jsonb_build_object(
                             'product_id', p.id::text,
@@ -250,7 +253,7 @@ async def get_directory_enterprise(
                         ORDER BY product_name
                         LIMIT 50
                     ) p
-                ), '[]'::jsonb) AS products
+                ), '[]'::jsonb) ELSE '[]'::jsonb END AS products
             FROM listed e
             WHERE e.id = :enterprise_id
             """
@@ -295,12 +298,16 @@ async def list_directory_factories(
                 ORDER BY f.city
                 LIMIT 1
             ) AS city,
-            COALESCE((
+            CASE WHEN e.searchable_fields ? 'products' THEN COALESCE((
                 SELECT jsonb_agg(DISTINCT pfr.production_relation_type)
                 FROM product_factory_relation pfr
+                JOIN product p
+                  ON p.id = pfr.product_id
+                 AND p.enterprise_id = e.id
                 WHERE pfr.factory_profile_id = fp.id
                   AND pfr.relation_status = 'active'
-            ), '[]'::jsonb) AS production_relation_types,
+                  AND pfr.enterprise_id = e.id
+            ), '[]'::jsonb) ELSE '[]'::jsonb END AS production_relation_types,
             (
                 SELECT count(DISTINCT equipment_category)
                 FROM factory_equipment_profile equipment
@@ -340,11 +347,19 @@ async def list_directory_factories(
           )
           AND (
             CAST(:production_relation_type AS text) IS NULL
-            OR EXISTS (
-                SELECT 1 FROM product_factory_relation pfr
-                WHERE pfr.factory_profile_id = fp.id
-                  AND pfr.relation_status = 'active'
-                  AND pfr.production_relation_type = :production_relation_type
+            OR (
+                e.searchable_fields ? 'products'
+                AND EXISTS (
+                    SELECT 1
+                    FROM product_factory_relation pfr
+                    JOIN product p
+                      ON p.id = pfr.product_id
+                     AND p.enterprise_id = e.id
+                    WHERE pfr.factory_profile_id = fp.id
+                      AND pfr.relation_status = 'active'
+                      AND pfr.enterprise_id = e.id
+                      AND pfr.production_relation_type = :production_relation_type
+                )
             )
           )
           AND (
@@ -384,7 +399,7 @@ async def get_directory_factory(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    result = await session.execute(
+    factory_result = await session.execute(
         text(
             f"""
             WITH listed AS ({LISTED_ENTERPRISES})
@@ -392,9 +407,6 @@ async def get_directory_factory(
                 fp.id::text AS factory_id,
                 fp.profile_name,
                 fp.profile_description,
-                e.id::text AS enterprise_id,
-                e.legal_name AS enterprise_name,
-                r.relation_type,
                 COALESCE((
                     SELECT jsonb_agg(
                         jsonb_build_object(
@@ -426,27 +438,60 @@ async def get_directory_factory(
                           AND record_status = 'active'
                         GROUP BY equipment_category
                     ) equipment
-                ), '[]'::jsonb) AS equipment_categories,
-                COALESCE((
-                    SELECT jsonb_agg(DISTINCT pfr.production_relation_type)
-                    FROM product_factory_relation pfr
-                    WHERE pfr.factory_profile_id = fp.id
-                      AND pfr.relation_status = 'active'
-                ), '[]'::jsonb) AS production_relation_types
-            FROM listed e
-            JOIN enterprise_factory_relation r ON r.enterprise_id = e.id
-            JOIN factory_profile fp ON fp.id = r.factory_profile_id
+                ), '[]'::jsonb) AS equipment_categories
+            FROM factory_profile fp
             WHERE fp.id = :factory_id
-              AND r.relation_status = 'active'
               AND fp.profile_status <> 'archived'
+              AND EXISTS (
+                  SELECT 1
+                  FROM listed e
+                  JOIN enterprise_factory_relation r ON r.enterprise_id = e.id
+                  WHERE r.factory_profile_id = fp.id
+                    AND r.relation_status = 'active'
+              )
             """
         ),
         {"factory_id": factory_id},
     )
-    row = result.mappings().one_or_none()
-    if row is None:
+    factory = factory_result.mappings().one_or_none()
+    if factory is None:
         raise HTTPException(status_code=404, detail="Factory not found in directory")
-    return dict(row)
+
+    # A factory can be shared by several enterprises. Return one entry per
+    # visible enterprise instead of mixing their product relationships, so
+    # the response is stable and never leaks another enterprise's relations.
+    enterprise_result = await session.execute(
+        text(
+            f"""
+            WITH listed AS ({LISTED_ENTERPRISES})
+            SELECT
+                e.id::text AS enterprise_id,
+                e.legal_name,
+                r.relation_type,
+                CASE WHEN e.searchable_fields ? 'products' THEN COALESCE((
+                    SELECT jsonb_agg(DISTINCT pfr.production_relation_type)
+                    FROM product_factory_relation pfr
+                    JOIN product p
+                      ON p.id = pfr.product_id
+                     AND p.enterprise_id = e.id
+                    WHERE pfr.factory_profile_id = :factory_id
+                      AND pfr.relation_status = 'active'
+                      AND pfr.enterprise_id = e.id
+                ), '[]'::jsonb) ELSE '[]'::jsonb END AS production_relation_types
+            FROM listed e
+            JOIN enterprise_factory_relation r ON r.enterprise_id = e.id
+            WHERE r.factory_profile_id = :factory_id
+              AND r.relation_status = 'active'
+            ORDER BY lower(e.legal_name), e.id
+            """
+        ),
+        {"factory_id": factory_id},
+    )
+    payload = dict(factory)
+    payload["enterprises"] = [
+        dict(row) for row in enterprise_result.mappings().all()
+    ]
+    return payload
 
 
 @router.get("/products")
@@ -494,7 +539,8 @@ async def list_directory_products(
             count(*) OVER() AS total_count
         FROM listed e
         JOIN product p ON p.enterprise_id = e.id
-        WHERE (CAST(:enterprise_id AS uuid) IS NULL OR p.enterprise_id = :enterprise_id)
+        WHERE e.searchable_fields ? 'products'
+          AND (CAST(:enterprise_id AS uuid) IS NULL OR p.enterprise_id = :enterprise_id)
           AND (
             CAST(:factory_id AS uuid) IS NULL
             OR EXISTS (
@@ -577,6 +623,7 @@ async def get_directory_product(
             FROM listed e
             JOIN product p ON p.enterprise_id = e.id
             WHERE p.id = :product_id
+              AND e.searchable_fields ? 'products'
             """
         ),
         {"product_id": product_id},
