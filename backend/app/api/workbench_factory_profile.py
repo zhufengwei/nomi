@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.workbench_factories import _require_factory_access, _require_writer
+from app.api.workbench_factories import _require_factory_owner, _require_writer
 from app.core.auth import get_current_account
 from app.db.session import get_db_session
 
@@ -157,11 +157,11 @@ async def update_factory_profile(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     await _require_writer(session, account["id"], payload.enterprise_id)
-    await _require_factory_access(session, payload.enterprise_id, factory_id)
+    await _require_factory_owner(session, payload.enterprise_id, factory_id)
     await session.commit()
     async with session.begin():
         await _require_writer(session, account["id"], payload.enterprise_id)
-        await _require_factory_access(session, payload.enterprise_id, factory_id)
+        await _require_factory_owner(session, payload.enterprise_id, factory_id)
         conditions = "id = :factory_id AND profile_status <> 'archived'"
         params: dict[str, Any] = {
             "factory_id": factory_id,
@@ -212,7 +212,7 @@ async def archive_factory_profile(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     await _require_writer(session, account["id"], payload.enterprise_id)
-    await _require_factory_access(session, payload.enterprise_id, factory_id)
+    await _require_factory_owner(session, payload.enterprise_id, factory_id)
     active_products = await session.execute(
         text(
             """
@@ -233,7 +233,7 @@ async def archive_factory_profile(
     await session.commit()
     async with session.begin():
         await _require_writer(session, account["id"], payload.enterprise_id)
-        await _require_factory_access(session, payload.enterprise_id, factory_id)
+        await _require_factory_owner(session, payload.enterprise_id, factory_id)
         conditions = "id = :factory_id AND profile_status <> 'archived'"
         params: dict[str, Any] = {"factory_id": factory_id}
         if payload.expected_updated_at is not None:
@@ -279,12 +279,12 @@ async def update_factory_facility(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     await _require_writer(session, account["id"], payload.enterprise_id)
-    await _require_factory_access(session, payload.enterprise_id, factory_id)
+    await _require_factory_owner(session, payload.enterprise_id, factory_id)
     await _require_linked_facility(session, factory_id, facility_id)
     await session.commit()
     async with session.begin():
         await _require_writer(session, account["id"], payload.enterprise_id)
-        await _require_factory_access(session, payload.enterprise_id, factory_id)
+        await _require_factory_owner(session, payload.enterprise_id, factory_id)
         await _require_linked_facility(session, factory_id, facility_id)
         conditions = "id = :facility_id AND record_status = 'active'"
         params: dict[str, Any] = {
@@ -353,12 +353,12 @@ async def archive_factory_facility(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     await _require_writer(session, account["id"], payload.enterprise_id)
-    await _require_factory_access(session, payload.enterprise_id, factory_id)
+    await _require_factory_owner(session, payload.enterprise_id, factory_id)
     await _require_linked_facility(session, factory_id, facility_id)
     await session.commit()
     async with session.begin():
         await _require_writer(session, account["id"], payload.enterprise_id)
-        await _require_factory_access(session, payload.enterprise_id, factory_id)
+        await _require_factory_owner(session, payload.enterprise_id, factory_id)
         await _require_linked_facility(session, factory_id, facility_id)
         result = await session.execute(
             text(
