@@ -124,7 +124,11 @@ async def _require_active_nomi_category(
     result = await session.execute(
         text(
             """
-            SELECT id::text AS category_id, category_code, category_name
+            SELECT id::text AS category_id,
+                   scheme_code,
+                   scheme_version,
+                   category_code,
+                   category_name
             FROM gnb_product_category
             WHERE id = :category_id
               AND scheme_code = :scheme_code
@@ -147,33 +151,45 @@ async def _require_active_nomi_category(
     return dict(row)
 
 
-async def _require_owned_factories(
+async def _resolve_owned_factories(
     session: AsyncSession,
     enterprise_id: UUID,
     factory_ids: list[UUID],
-) -> None:
+) -> dict[UUID, UUID]:
+    """Map each factory to the exact active enterprise relation row.
+
+    The capability link stores that relation id, so the composite foreign key
+    proves the factory belongs to the same enterprise at write time.
+    """
     if len(set(factory_ids)) != len(factory_ids):
         raise HTTPException(status_code=422, detail="Duplicate factory ids are not allowed")
     if not factory_ids:
-        return
+        return {}
     result = await session.execute(
         text(
             """
-            SELECT DISTINCT factory_profile_id
+            SELECT DISTINCT ON (factory_profile_id)
+                   factory_profile_id,
+                   id AS enterprise_factory_relation_id
             FROM enterprise_factory_relation
             WHERE enterprise_id = :enterprise_id
               AND factory_profile_id = ANY(:factory_ids)
               AND relation_status = 'active'
+            ORDER BY factory_profile_id, created_at, id
             """
         ),
         {"enterprise_id": enterprise_id, "factory_ids": factory_ids},
     )
-    owned = set(result.scalars().all())
-    if owned != set(factory_ids):
+    relations = {
+        row["factory_profile_id"]: row["enterprise_factory_relation_id"]
+        for row in result.mappings().all()
+    }
+    if set(relations) != set(factory_ids):
         raise HTTPException(
             status_code=422,
             detail="Every factory must have an active relation with this enterprise",
         )
+    return relations
 
 
 @categories_router.get("")
@@ -186,6 +202,11 @@ async def list_product_categories(
     q: Annotated[str | None, Query(max_length=120)] = None,
     include_inactive: bool = False,
 ) -> dict[str, Any]:
+    if scheme_code != NOMI_SCHEME_CODE or scheme_version != NOMI_SCHEME_VERSION:
+        raise HTTPException(
+            status_code=422,
+            detail="Only the published NOMI v1 taxonomy is available to enterprise clients",
+        )
     pattern = f"%{q.strip()}%" if q and q.strip() else None
     result = await session.execute(
         text(
@@ -305,6 +326,8 @@ async def list_enterprise_capabilities(
             SELECT c.id::text AS capability_id,
                    c.enterprise_id::text AS enterprise_id,
                    c.category_id::text AS category_id,
+                   category.scheme_code,
+                   category.scheme_version,
                    category.category_code,
                    category.category_name,
                    c.capability_scope,
@@ -318,10 +341,12 @@ async def list_enterprise_capabilities(
             JOIN gnb_product_category category ON category.id = c.category_id
             LEFT JOIN LATERAL (
                 SELECT jsonb_agg(
-                           cf.factory_profile_id::text
-                           ORDER BY cf.factory_profile_id
+                           efr.factory_profile_id::text
+                           ORDER BY efr.factory_profile_id
                        ) AS items
                 FROM enterprise_product_capability_factory cf
+                JOIN enterprise_factory_relation efr
+                  ON efr.id = cf.enterprise_factory_relation_id
                 WHERE cf.capability_id = c.id
             ) factories ON TRUE
             WHERE c.enterprise_id = :enterprise_id
@@ -341,10 +366,12 @@ async def create_enterprise_capability(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     await _require_writer(session, account["id"], payload.enterprise_id)
-    category = await _require_active_nomi_category(session, payload.category_id)
-    await _require_owned_factories(session, payload.enterprise_id, payload.factory_ids)
     await session.commit()
     async with session.begin():
+        category = await _require_active_nomi_category(session, payload.category_id)
+        relations = await _resolve_owned_factories(
+            session, payload.enterprise_id, payload.factory_ids
+        )
         inserted = await session.execute(
             text(
                 """
@@ -372,21 +399,25 @@ async def create_enterprise_capability(
                 text(
                     """
                     INSERT INTO enterprise_product_capability_factory
-                        (capability_id, enterprise_id, factory_profile_id)
+                        (capability_id, enterprise_id,
+                         enterprise_factory_relation_id)
                     VALUES
-                        (CAST(:capability_id AS uuid), :enterprise_id, :factory_id)
+                        (CAST(:capability_id AS uuid), :enterprise_id,
+                         :enterprise_factory_relation_id)
                     """
                 ),
                 {
                     "capability_id": row["capability_id"],
                     "enterprise_id": payload.enterprise_id,
-                    "factory_id": factory_id,
+                    "enterprise_factory_relation_id": relations[factory_id],
                 },
             )
     return {
         "capability_id": row["capability_id"],
         "enterprise_id": str(payload.enterprise_id),
         "category_id": str(payload.category_id),
+        "scheme_code": category["scheme_code"],
+        "scheme_version": category["scheme_version"],
         "category_code": category["category_code"],
         "category_name": category["category_name"],
         "capability_scope": payload.capability_scope,
@@ -407,29 +438,38 @@ async def update_enterprise_capability(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     await _require_writer(session, account["id"], payload.enterprise_id)
-    await _require_owned_factories(session, payload.enterprise_id, payload.factory_ids)
-    existing = await session.execute(
-        text(
-            """
-            SELECT id::text AS capability_id,
-                   category_id::text AS category_id,
-                   status
-            FROM enterprise_product_capability
-            WHERE id = :capability_id AND enterprise_id = :enterprise_id
-            """
-        ),
-        {"capability_id": capability_id, "enterprise_id": payload.enterprise_id},
-    )
-    existing_row = existing.mappings().one_or_none()
-    if existing_row is None:
-        raise HTTPException(status_code=404, detail="Capability declaration not found")
-    if existing_row["status"] == "withdrawn":
-        raise HTTPException(
-            status_code=409,
-            detail="Withdrawn capability declarations cannot be updated",
-        )
     await session.commit()
     async with session.begin():
+        existing = await session.execute(
+            text(
+                """
+                SELECT c.id::text AS capability_id,
+                       c.category_id::text AS category_id,
+                       c.status,
+                       category.scheme_code,
+                       category.scheme_version,
+                       category.category_code,
+                       category.category_name
+                FROM enterprise_product_capability c
+                JOIN gnb_product_category category ON category.id = c.category_id
+                WHERE c.id = :capability_id
+                  AND c.enterprise_id = :enterprise_id
+                FOR UPDATE OF c
+                """
+            ),
+            {"capability_id": capability_id, "enterprise_id": payload.enterprise_id},
+        )
+        existing_row = existing.mappings().one_or_none()
+        if existing_row is None:
+            raise HTTPException(status_code=404, detail="Capability declaration not found")
+        if existing_row["status"] == "withdrawn":
+            raise HTTPException(
+                status_code=409,
+                detail="Withdrawn capability declarations cannot be updated",
+            )
+        relations = await _resolve_owned_factories(
+            session, payload.enterprise_id, payload.factory_ids
+        )
         updated = await session.execute(
             text(
                 """
@@ -463,21 +503,27 @@ async def update_enterprise_capability(
                 text(
                     """
                     INSERT INTO enterprise_product_capability_factory
-                        (capability_id, enterprise_id, factory_profile_id)
+                        (capability_id, enterprise_id,
+                         enterprise_factory_relation_id)
                     VALUES
-                        (:capability_id, :enterprise_id, :factory_id)
+                        (:capability_id, :enterprise_id,
+                         :enterprise_factory_relation_id)
                     """
                 ),
                 {
                     "capability_id": capability_id,
                     "enterprise_id": payload.enterprise_id,
-                    "factory_id": factory_id,
+                    "enterprise_factory_relation_id": relations[factory_id],
                 },
             )
     return {
         "capability_id": str(capability_id),
         "enterprise_id": str(payload.enterprise_id),
         "category_id": existing_row["category_id"],
+        "scheme_code": existing_row["scheme_code"],
+        "scheme_version": existing_row["scheme_version"],
+        "category_code": existing_row["category_code"],
+        "category_name": existing_row["category_name"],
         "capability_scope": payload.capability_scope,
         "declaration_note": payload.declaration_note,
         "source_kind": "enterprise_declared",

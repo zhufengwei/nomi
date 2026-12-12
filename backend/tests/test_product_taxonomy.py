@@ -1,10 +1,13 @@
 """Integration tests for the NOMI product taxonomy backend slice (PostgreSQL 16)."""
 
+import threading
+import time
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_settings
 from app.core.identity import VerifiedIdentity
@@ -126,7 +129,7 @@ def taxonomy_env(monkeypatch):
                     "EXT_1", "外部标准分类", scheme="EXTERNAL", sort_order=1
                 )
 
-                def factory(name: str, enterprise_id) -> UUID:
+                def factory(name: str, enterprise_id) -> tuple[UUID, UUID]:
                     factory_id = connection.execute(
                         text(
                             """
@@ -138,21 +141,26 @@ def taxonomy_env(monkeypatch):
                         {"name": name},
                     ).scalar_one()
                     created["factories"].append(factory_id)
-                    connection.execute(
+                    relation_id = connection.execute(
                         text(
                             """
                             INSERT INTO enterprise_factory_relation
                                 (enterprise_id, factory_profile_id, relation_type,
                                  relation_status)
                             VALUES (:enterprise_id, :factory_id, 'owner', 'active')
+                            RETURNING id
                             """
                         ),
                         {"enterprise_id": enterprise_id, "factory_id": factory_id},
-                    )
-                    return factory_id
+                    ).scalar_one()
+                    return factory_id, relation_id
 
-                owner_factory = factory("Taxonomy Owner Factory", owner_enterprise)
-                outsider_factory = factory("Taxonomy Outsider Factory", outsider_enterprise)
+                owner_factory, owner_relation = factory(
+                    "Taxonomy Owner Factory", owner_enterprise
+                )
+                outsider_factory, outsider_relation = factory(
+                    "Taxonomy Outsider Factory", outsider_enterprise
+                )
 
                 def product(name: str, enterprise_id) -> UUID:
                     product_id = connection.execute(
@@ -182,7 +190,9 @@ def taxonomy_env(monkeypatch):
                 "owner_product": owner_product,
                 "outsider_product": outsider_product,
                 "owner_factory": owner_factory,
+                "owner_relation": owner_relation,
                 "outsider_factory": outsider_factory,
+                "outsider_relation": outsider_relation,
                 "apparel": apparel,
                 "tshirt": tshirt,
                 "inactive": inactive,
@@ -289,7 +299,15 @@ def test_category_query_is_scheme_version_and_active_scoped(taxonomy_env) -> Non
         params={"scheme_code": "EXTERNAL"},
         headers=headers,
     )
-    assert _category_codes(external_scheme) == {"EXT_1"}
+    assert external_scheme.status_code == 422
+    assert "published NOMI v1" in external_scheme.text
+
+    unapproved_version = client.get(
+        "/api/v1/workbench/product-categories",
+        params={"scheme_version": "v2"},
+        headers=headers,
+    )
+    assert unapproved_version.status_code == 422
 
     unauthenticated = client.get("/api/v1/workbench/product-categories")
     assert unauthenticated.status_code == 401
@@ -415,7 +433,22 @@ def test_capability_declarations_are_scoped_and_do_not_create_products(taxonomy_
     capability = created.json()
     assert capability["status"] == "active"
     assert capability["source_kind"] == "enterprise_declared"
+    assert capability["scheme_code"] == "NOMI"
+    assert capability["scheme_version"] == "v1"
     assert capability["factory_ids"] == [str(taxonomy_env["owner_factory"])]
+
+    with engine.begin() as connection:
+        linked_relation = connection.execute(
+            text(
+                """
+                SELECT enterprise_factory_relation_id
+                FROM enterprise_product_capability_factory
+                WHERE capability_id = CAST(:capability_id AS uuid)
+                """
+            ),
+            {"capability_id": capability["capability_id"]},
+        ).scalar_one()
+    assert str(linked_relation) == str(taxonomy_env["owner_relation"])
 
     enterprise_level = client.post(
         "/api/v1/workbench/enterprise-product-capabilities",
@@ -605,3 +638,134 @@ def test_capability_cross_tenant_update_and_withdraw_are_not_found(taxonomy_env)
         headers=taxonomy_env["outsider_headers"],
     )
     assert owner_other_enterprise.status_code == 403
+
+
+def test_capability_factory_link_rejects_cross_enterprise_relation(taxonomy_env) -> None:
+    client = taxonomy_env["client"]
+    headers = taxonomy_env["owner_headers"]
+    engine = taxonomy_env["engine"]
+    enterprise_id = taxonomy_env["owner_enterprise"]
+
+    created = client.post(
+        "/api/v1/workbench/enterprise-product-capabilities",
+        json={
+            "enterprise_id": str(enterprise_id),
+            "category_id": str(taxonomy_env["apparel"]),
+            "factory_ids": [str(taxonomy_env["owner_factory"])],
+        },
+        headers=headers,
+    )
+    assert created.status_code == 201
+    capability_id = created.json()["capability_id"]
+
+    with pytest.raises(IntegrityError), engine.begin() as connection:
+        connection.execute(
+            text(
+                """
+                    INSERT INTO enterprise_product_capability_factory
+                        (capability_id, enterprise_id,
+                         enterprise_factory_relation_id)
+                    VALUES
+                        (CAST(:capability_id AS uuid), :enterprise_id,
+                         :relation_id)
+                    """
+            ),
+            {
+                "capability_id": capability_id,
+                "enterprise_id": enterprise_id,
+                "relation_id": taxonomy_env["outsider_relation"],
+            },
+        )
+
+    with pytest.raises(IntegrityError), engine.begin() as connection:
+        connection.execute(
+            text(
+                """
+                    INSERT INTO enterprise_product_capability_factory
+                        (capability_id, enterprise_id,
+                         enterprise_factory_relation_id)
+                    VALUES
+                        (CAST(:capability_id AS uuid), :enterprise_id,
+                         :relation_id)
+                    """
+            ),
+            {
+                "capability_id": capability_id,
+                "enterprise_id": enterprise_id,
+                "relation_id": uuid4(),
+            },
+        )
+
+
+def test_capability_update_rejects_concurrent_withdrawal(taxonomy_env) -> None:
+    client = taxonomy_env["client"]
+    headers = taxonomy_env["owner_headers"]
+    engine = taxonomy_env["engine"]
+    enterprise_id = taxonomy_env["owner_enterprise"]
+
+    created = client.post(
+        "/api/v1/workbench/enterprise-product-capabilities",
+        json={
+            "enterprise_id": str(enterprise_id),
+            "category_id": str(taxonomy_env["apparel"]),
+            "factory_ids": [],
+        },
+        headers=headers,
+    )
+    assert created.status_code == 201
+    capability_id = created.json()["capability_id"]
+
+    lock_connection = engine.connect()
+    transaction = lock_connection.begin()
+    thread: threading.Thread | None = None
+    outcome: dict[str, object] = {}
+    try:
+        lock_connection.execute(
+            text(
+                "SELECT id FROM enterprise_product_capability "
+                "WHERE id = CAST(:capability_id AS uuid) FOR UPDATE"
+            ),
+            {"capability_id": capability_id},
+        )
+
+        def run_update() -> None:
+            try:
+                response = client.put(
+                    f"/api/v1/workbench/enterprise-product-capabilities/{capability_id}",
+                    json={
+                        "enterprise_id": str(enterprise_id),
+                        "capability_scope": "mixed",
+                        "factory_ids": [],
+                    },
+                    headers=headers,
+                )
+                outcome["status"] = response.status_code
+                outcome["body"] = response.text
+            except BaseException as exc:  # noqa: BLE001 - surface thread failures
+                outcome["error"] = repr(exc)
+
+        thread = threading.Thread(target=run_update)
+        thread.start()
+        time.sleep(1.0)
+        assert thread.is_alive(), f"PUT should wait on the row lock; outcome={outcome}"
+
+        lock_connection.execute(
+            text(
+                "UPDATE enterprise_product_capability "
+                "SET status = 'withdrawn', updated_at = now() "
+                "WHERE id = CAST(:capability_id AS uuid)"
+            ),
+            {"capability_id": capability_id},
+        )
+        transaction.commit()
+    finally:
+        if transaction.is_active:
+            transaction.rollback()
+        lock_connection.close()
+        if thread is not None:
+            thread.join(timeout=15)
+
+    assert thread is not None
+    assert not thread.is_alive(), "PUT did not finish after the lock was released"
+    assert "error" not in outcome, outcome
+    assert outcome["status"] == 409, outcome

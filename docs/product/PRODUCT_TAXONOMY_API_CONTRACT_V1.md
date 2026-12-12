@@ -28,11 +28,17 @@ and does not modify existing product classification data.
 
 | Query | Default | Rules |
 |---|---|---|
-| `scheme_code` | `NOMI` | 1–80 chars |
-| `scheme_version` | `v1` | 1–40 chars |
+| `scheme_code` | `NOMI` | must be exactly `NOMI` in V1; other values return `422` |
+| `scheme_version` | `v1` | must be exactly `v1` in V1; other values return `422` |
 | `parent_id` | none | UUID; filters direct children |
 | `q` | none | ≤120 chars; matches category name or code |
 | `include_inactive` | `false` | when false only `is_active = true` |
+
+Only the published NOMI v1 taxonomy is exposed to enterprise clients. External
+standards (GS1/UNSPSC/ETIM) require a separate licensed, version-fixed and
+approved mapping/publication flow and are not reachable through this endpoint.
+An empty `items` array means the taxonomy has not been published yet; the UI
+must show "taxonomy not published", not a load failure.
 
 Response `200`:
 
@@ -113,6 +119,8 @@ Any active member may read. Withdrawn declarations are excluded by default.
       "category_id": "uuid",
       "category_code": "APPAREL",
       "category_name": "服装",
+      "scheme_code": "NOMI",
+      "scheme_version": "v1",
       "capability_scope": "self_performed",
       "declaration_note": "针织类自有产线",
       "source_kind": "enterprise_declared",
@@ -144,7 +152,16 @@ Any active member may read. Withdrawn declarations are excluded by default.
 - `factory_ids`: zero or more; zero means an enterprise-level declaration.
   Every factory must have an active `enterprise_factory_relation` with the
   enterprise (`422` otherwise). Duplicates are rejected (`422`).
+- The database stores the exact `enterprise_factory_relation` row id used at
+  declaration time. A composite foreign key `(relation_id, enterprise_id)`
+  makes a cross-enterprise link impossible even for direct SQL writes. If the
+  relation is later ended or disputed, the declaration keeps the historical
+  link; the relation's current status must be read from
+  `enterprise_factory_relation` before presenting it as currently active.
 - Category rules match §2 (`422` for unknown, non-NOMI, or inactive).
+- Category scheme/version/code/name are returned from the current taxonomy
+  row. V1 does not snapshot them; a future slice will add declaration-time
+  category snapshots before taxonomy versions are retired.
 - `source_kind` is always `enterprise_declared` and is not client-settable.
 - Response `201` with the created declaration.
 
@@ -163,6 +180,8 @@ Any active member may read. Withdrawn declarations are excluded by default.
 
 - `category_id` is immutable in V1.
 - `factory_ids` replace the previous set; an empty list clears factory links.
+- The capability row is locked with `SELECT ... FOR UPDATE` before the status
+  check; a concurrent withdrawal makes the update return `409`.
 - Withdrawn declarations cannot be updated (`409`).
 - Cross-tenant or missing declaration: `404`.
 
@@ -175,7 +194,14 @@ Any active member may read. Withdrawn declarations are excluded by default.
 - Missing or cross-tenant declaration: `404`.
 - Declarations are never hard-deleted in V1.
 
-## 4. Explicit non-goals
+## 5. Migration rollback guard
+
+`0025_nomi_product_taxonomy_v1.downgrade()` refuses to run while either
+capability table contains rows: it raises with the row count and asks for an
+explicit backup/migration of the declarations. Empty tables downgrade by
+dropping only the two tables and the composite-FK index added by the revision.
+
+## 6. Explicit non-goals
 
 - No attribute template implementation (next slice).
 - No external taxonomy import (GS1/UNSPSC/ETIM).

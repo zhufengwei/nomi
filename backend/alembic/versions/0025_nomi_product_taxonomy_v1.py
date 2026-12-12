@@ -9,6 +9,8 @@ declaration tables; it does not create, alter or backfill product rows and it
 does not seed taxonomy categories.
 """
 
+import sqlalchemy as sa
+
 from alembic import op
 
 revision = "0025_nomi_product_taxonomy_v1"
@@ -17,6 +19,12 @@ branch_labels = None
 depends_on = None
 
 _UPGRADE_SQL = """
+-- Composite FK target: (id, enterprise_id) is unique because id is the PK.
+-- It lets capability-factory links reference a relation that provably belongs
+-- to the same enterprise.
+CREATE UNIQUE INDEX uq_enterprise_factory_relation_id_enterprise
+    ON enterprise_factory_relation (id, enterprise_id);
+
 CREATE TABLE enterprise_product_capability (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     enterprise_id UUID NOT NULL REFERENCES enterprise(id) ON DELETE RESTRICT,
@@ -42,21 +50,30 @@ CREATE INDEX ix_enterprise_product_capability_category
 CREATE TABLE enterprise_product_capability_factory (
     capability_id UUID NOT NULL,
     enterprise_id UUID NOT NULL,
-    factory_profile_id UUID NOT NULL REFERENCES factory_profile(id) ON DELETE RESTRICT,
+    enterprise_factory_relation_id UUID NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (capability_id, factory_profile_id),
+    PRIMARY KEY (capability_id, enterprise_factory_relation_id),
     FOREIGN KEY (capability_id, enterprise_id)
-        REFERENCES enterprise_product_capability(id, enterprise_id) ON DELETE CASCADE
+        REFERENCES enterprise_product_capability(id, enterprise_id) ON DELETE CASCADE,
+    FOREIGN KEY (enterprise_factory_relation_id, enterprise_id)
+        REFERENCES enterprise_factory_relation(id, enterprise_id) ON DELETE RESTRICT
 );
-CREATE INDEX ix_enterprise_product_capability_factory_factory
-    ON enterprise_product_capability_factory (factory_profile_id);
+CREATE INDEX ix_enterprise_product_capability_factory_relation
+    ON enterprise_product_capability_factory (enterprise_factory_relation_id);
 """
 
 _DOWNGRADE_SQL = """
 -- Rollback only removes objects created by this revision. Product, taxonomy
--- and existing enterprise relations are untouched; declarations are lost.
+-- and existing enterprise relations are untouched.
 DROP TABLE IF EXISTS enterprise_product_capability_factory;
 DROP TABLE IF EXISTS enterprise_product_capability;
+DROP INDEX IF EXISTS uq_enterprise_factory_relation_id_enterprise;
+"""
+
+_UPGRADE_GUARD_SQL = """
+SELECT
+    (SELECT count(*) FROM enterprise_product_capability)
+    + (SELECT count(*) FROM enterprise_product_capability_factory)
 """
 
 
@@ -65,4 +82,12 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
+    row_count = bind.execute(sa.text(_UPGRADE_GUARD_SQL)).scalar_one()
+    if row_count:
+        raise RuntimeError(
+            "enterprise product capability declarations contain "
+            f"{row_count} row(s). Downgrade would delete business data. "
+            "Back up and migrate the declarations explicitly before downgrading."
+        )
     op.execute(_DOWNGRADE_SQL)
