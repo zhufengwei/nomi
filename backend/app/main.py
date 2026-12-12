@@ -10,6 +10,7 @@ from app.api.routes import router
 from app.api.scanner_callbacks import router as scanner_callbacks_router
 from app.api.supplier_applications import router as supplier_applications_router
 from app.api.supplier_attachments import router as supplier_attachments_router
+from app.api.supplier_directory import router as supplier_directory_router
 from app.api.workbench import router as workbench_router
 from app.api.workbench_enterprise_profile import router as workbench_enterprise_profile_router
 from app.api.workbench_factories import router as workbench_factories_router
@@ -65,6 +66,7 @@ def create_app() -> FastAPI:
         )
     app.include_router(router, prefix=settings.api_v1_prefix)
     app.include_router(supplier_applications_router, prefix=settings.api_v1_prefix)
+    app.include_router(supplier_directory_router, prefix=settings.api_v1_prefix)
     app.include_router(supplier_attachments_router, prefix=settings.api_v1_prefix)
     app.include_router(scanner_callbacks_router, prefix=settings.api_v1_prefix)
     app.include_router(platform_access_router, prefix=settings.api_v1_prefix)
