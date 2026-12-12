@@ -22,6 +22,8 @@ export type AttributeDataType =
   | "range";
 
 export interface NomiCategory {
+  /** 契约 §1 的 `category_id`（UUID），写入主分类时需要；本地样例没有该值。 */
+  category_id?: string;
   code: string;
   name: string;
   parent_code: string | null;
@@ -54,11 +56,12 @@ export interface AttributeTemplate {
   items: ProductAttributeDefinition[];
 }
 
-export type CategorySourceKind = "api" | "contract_fixture";
+export type CategorySourceKind = "api" | "contract_fixture" | "not_published";
 
 export const TAXONOMY_SOURCE_LABEL: Record<CategorySourceKind, string> = {
   api: "平台分类接口",
   contract_fixture: "本地契约样例（平台接口未就绪，非生产数据）",
+  not_published: "平台分类体系尚未发布（taxonomy not published）",
 };
 
 /** 一级分类：与设计文档 §3 的 N01–N18 一致。 */
@@ -384,15 +387,24 @@ export const CAPABILITY_SCOPE_LABELS: Record<CapabilityScope, string> = {
 /* ------------------------------------------------------------------ *
  * 数据源选择层（原 product-taxonomy-client）
  *
- * 契约（设计文档 §9，尚未实现）：
- *   GET /platform/product-categories?scheme_code=NOMI&scheme_version=v1
- *   → { items: [{ category_id, category_code, category_name, parent_code, is_active }] }
+ * 契约来源：PR #19 `docs/product/PRODUCT_TAXONOMY_API_CONTRACT_V1.md` §1
+ *   GET /api/v1/workbench/product-categories?scheme_code=NOMI&scheme_version=v1
+ *   → { scheme_code, scheme_version,
+ *       items: [{ category_id, category_code, category_name, parent_id,
+ *                 is_active, sort_order, ... }] }
  *
- * 后端未就绪时**不静默**降级：返回 contract_fixture 数据源，并要求界面把
+ * 两点必须照契约实现（曾经写错，已修正）：
+ *   1. 路由在 `workbench/` 下；`apiFetch` 只拼 `/api/v1/`，因此这里必须带前缀。
+ *   2. 响应是**扁平**列表，父子关系只由 `parent_id`（UUID）表达，没有
+ *      `parent_code`；客户端要自行建 id→code 映射再构树，否则树会退化为平铺。
+ *   3. 空 `items` 表示分类体系**尚未发布**，须显示 "taxonomy not published"，
+ *      既不是加载失败、也不得回退本地样例。
+ *
+ * 网络/5xx 失败时**不静默**降级：返回 contract_fixture 数据源，并要求界面把
  * `notice` 显示给用户。禁止把 fixture 当作线上主数据。
  * ------------------------------------------------------------------ */
 
-export const TAXONOMY_API_PATH = "platform/product-categories?scheme_code=NOMI&scheme_version=v1";
+export const TAXONOMY_API_PATH = "workbench/product-categories?scheme_code=NOMI&scheme_version=v1";
 
 export interface TaxonomyApiItem {
   category_id?: string;
@@ -412,35 +424,64 @@ export interface TaxonomyLoadResult {
 
 type Fetcher = (path: string, init?: RequestInit) => Promise<unknown>;
 
-/** 宽松映射：字段缺失或类型不符时返回 null，由调用方决定是否丢弃，不臆造节点。 */
-export function mapApiCategory(raw: TaxonomyApiItem): NomiCategory | null {
+/**
+ * 宽松映射：字段缺失或类型不符时返回 null，由调用方决定是否丢弃，不臆造节点。
+ * 父节点优先取显式 `parent_code`（契约之外的兼容字段），否则用 `parent_id`
+ * 经 `resolveParentId` 解析；解析不到或不认识一律视为根节点，不猜层级。
+ */
+export function mapApiCategory(
+  raw: TaxonomyApiItem,
+  resolveParentId?: (parentId: string) => string | null,
+): NomiCategory | null {
   const code = (raw.category_code || "").trim();
   const name = (raw.category_name || "").trim();
   if (!code || !name) return null;
-  const parent = typeof raw.parent_code === "string" && raw.parent_code.trim()
+  const explicitParent = typeof raw.parent_code === "string" && raw.parent_code.trim()
     ? raw.parent_code.trim()
     : null;
+  const parentId = typeof raw.parent_id === "string" && raw.parent_id.trim()
+    ? raw.parent_id.trim()
+    : null;
+  const resolvedParent = parentId && resolveParentId ? resolveParentId(parentId) : null;
+  const categoryId = (raw.category_id || "").trim();
   return {
     code,
     name,
-    parent_code: parent,
+    parent_code: explicitParent ?? resolvedParent ?? null,
     scheme_code: "NOMI",
     scheme_version: "v1",
     is_active: raw.is_active !== false,
+    ...(categoryId ? { category_id: categoryId } : {}),
   };
+}
+
+/**
+ * 契约 §1 的响应是扁平列表，父子关系只由 `parent_id` 表达。先建 id→code 映射，
+ * 再逐条解析父节点，避免依赖后端返回顺序。
+ */
+export function mapApiCategories(items: TaxonomyApiItem[]): NomiCategory[] {
+  const idToCode = new Map<string, string>();
+  for (const item of items) {
+    const id = (item.category_id || "").trim();
+    const code = (item.category_code || "").trim();
+    if (id && code) idToCode.set(id, code);
+  }
+  const resolveParentId = (parentId: string): string | null => idToCode.get(parentId.trim()) ?? null;
+  return items
+    .map((item) => mapApiCategory(item, resolveParentId))
+    .filter((item): item is NomiCategory => item !== null);
 }
 
 export async function loadProductTaxonomy(fetcher: Fetcher): Promise<TaxonomyLoadResult> {
   try {
     const payload = await fetcher(TAXONOMY_API_PATH) as { items?: TaxonomyApiItem[] } | null;
-    const categories = (payload?.items || [])
-      .map((item) => mapApiCategory(item))
-      .filter((item): item is NomiCategory => item !== null);
+    const categories = mapApiCategories(payload?.items || []);
     if (!categories.length) {
+      // 契约 §1：空 items 是「尚未发布」，不是加载失败，更不能拿本地样例顶替。
       return {
-        source: "contract_fixture",
-        categories: NOMI_TAXONOMY_FIXTURE,
-        notice: "平台分类接口返回空分类，已回退到本地契约样例；请勿据此开展生产分类。",
+        source: "not_published",
+        categories: [],
+        notice: "平台分类体系尚未发布（taxonomy not published）：接口返回空分类。请先在平台发布 NOMI v1 分类，本页不使用本地样例替代。",
         api_error: "empty_items",
       };
     }
