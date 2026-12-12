@@ -28,7 +28,10 @@ def test_alembic_reports_exactly_one_head() -> None:
     assert result.returncode == 0, result.stderr
     heads = [line for line in result.stdout.splitlines() if "(head)" in line]
     assert len(heads) == 1, result.stdout
-    assert "0027_nomi_phase1_merge_heads" in heads[0]
+    # The two 0026 branches must be joined; later revisions may sit on top of
+    # the merge revision, but neither 0026 may still be a head by itself.
+    assert "0026_factory_asset_maintenance" not in heads[0]
+    assert "0026_phase1_product_persistence" not in heads[0]
 
 
 def test_merged_heads_upgrade_and_guarded_downgrade() -> None:
@@ -59,6 +62,14 @@ def test_merged_heads_upgrade_and_guarded_downgrade() -> None:
 
         upgraded = run_alembic("upgrade", "head")
         assert upgraded.returncode == 0, upgraded.stderr
+
+        heads = run_alembic("heads")
+        assert heads.returncode == 0, heads.stderr
+        expected_head = next(
+            line.split()[0]
+            for line in heads.stdout.splitlines()
+            if "(head)" in line
+        )
 
         verification_engine = create_engine(temporary_url)
         try:
@@ -122,7 +133,7 @@ def test_merged_heads_upgrade_and_guarded_downgrade() -> None:
         finally:
             verification_engine.dispose()
 
-        assert version == "0027_nomi_phase1_merge_heads"
+        assert version == expected_head
         assert product_tables == 5
         assert archive_columns == 3
 

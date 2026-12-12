@@ -36,6 +36,7 @@ ProductionRelationType = Literal[
     "authorized_production",
     "other",
 ]
+FactoryCapability = Literal["oem", "odm"]
 
 ENTERPRISE_ORDER = {
     "name": "lower(e.legal_name), e.id",
@@ -277,6 +278,7 @@ async def list_directory_factories(
     country_code: Annotated[str | None, Query(min_length=2, max_length=2)] = None,
     city: Annotated[str | None, Query(min_length=1, max_length=160)] = None,
     production_relation_type: ProductionRelationType | None = None,
+    capability: FactoryCapability | None = None,
     sort: SortOrder = "name",
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
     offset: Annotated[int, Query(ge=0, le=10000)] = 0,
@@ -310,6 +312,16 @@ async def list_directory_factories(
                   AND pfr.relation_status = 'active'
                   AND pfr.enterprise_id = e.id
             ), '[]'::jsonb) ELSE '[]'::jsonb END AS production_relation_types,
+            COALESCE((
+                SELECT jsonb_agg(DISTINCT d.capability_code ORDER BY d.capability_code)
+                FROM factory_capability_declaration d
+                JOIN enterprise_factory_relation dr
+                  ON dr.id = d.enterprise_factory_relation_id
+                 AND dr.relation_status = 'active'
+                WHERE d.factory_profile_id = fp.id
+                  AND d.declaring_enterprise_id = e.id
+                  AND d.declaration_status = 'active'
+            ), '[]'::jsonb) AS declared_capabilities,
             (
                 SELECT count(DISTINCT equipment_category)
                 FROM factory_equipment_profile equipment
@@ -365,6 +377,20 @@ async def list_directory_factories(
             )
           )
           AND (
+            CAST(:capability AS text) IS NULL
+            OR EXISTS (
+                SELECT 1
+                FROM factory_capability_declaration d
+                JOIN enterprise_factory_relation dr
+                  ON dr.id = d.enterprise_factory_relation_id
+                 AND dr.relation_status = 'active'
+                WHERE d.factory_profile_id = fp.id
+                  AND d.declaring_enterprise_id = e.id
+                  AND d.declaration_status = 'active'
+                  AND d.capability_code = :capability
+            )
+          )
+          AND (
             CAST(:pattern AS text) IS NULL
             OR fp.profile_name ILIKE :pattern ESCAPE '\\'
             OR EXISTS (
@@ -389,6 +415,7 @@ async def list_directory_factories(
         "enterprise_id": enterprise_id,
         "country_code": _normalized_country_code(country_code),
         "production_relation_type": production_relation_type,
+        "capability": capability,
         "limit": limit,
         "offset": offset,
     }
@@ -479,7 +506,19 @@ async def get_directory_factory(
                     WHERE pfr.factory_profile_id = :factory_id
                       AND pfr.relation_status = 'active'
                       AND pfr.enterprise_id = e.id
-                ), '[]'::jsonb) ELSE '[]'::jsonb END AS production_relation_types
+                ), '[]'::jsonb) ELSE '[]'::jsonb END AS production_relation_types,
+                COALESCE((
+                    SELECT jsonb_agg(
+                        DISTINCT d.capability_code ORDER BY d.capability_code
+                    )
+                    FROM factory_capability_declaration d
+                    JOIN enterprise_factory_relation dr
+                      ON dr.id = d.enterprise_factory_relation_id
+                     AND dr.relation_status = 'active'
+                    WHERE d.factory_profile_id = :factory_id
+                      AND d.declaring_enterprise_id = e.id
+                      AND d.declaration_status = 'active'
+                ), '[]'::jsonb) AS declared_capabilities
             FROM listed e
             JOIN enterprise_factory_relation r ON r.enterprise_id = e.id
             WHERE r.factory_profile_id = :factory_id
