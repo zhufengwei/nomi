@@ -1522,6 +1522,75 @@ async function scenario11(cdp, viewport) {
   await sleep(400);
 }
 
+/**
+ * 侧栏底部导航与 footer 的布局（SIDEBAR-NAV-OVERLAP-FIX-001）。
+ *
+ * 历史缺陷：footer 用 `position:absolute;bottom:18px` 挂在侧栏里，菜单不是滚动容器。
+ * 9 项菜单止于 y=579，footer 顶边 = 侧栏高度−35，于是侧栏可用高度不足 614px 时
+ * 末项「企业文件」被 footer 文字压住 14px（1440×1000 / 1280×675 / 1280×600 均复现）。
+ * 断言口径：末项底边不得越过 footer 顶边、footer 不得越出侧栏。不允许用隐藏文字、
+ * 缩小字号或删导航项的方式"通过"。
+ */
+async function scenario12(cdp, vp) {
+  await cdp.send("Emulation.setDeviceMetricsOverride", {
+    width: vp.width, height: vp.height, deviceScaleFactor: 1, mobile: vp.mobile,
+  });
+  await sleep(350);
+  await fetch(`http://127.0.0.1:${MOCK_PORT}/__reset`, { method: "POST" });
+  await navigate(cdp, vp.path);
+  await waitFor(
+    async () => cdp.eval(`!!document.querySelector(".workbench-menu .ant-menu-item")`),
+    20000, `侧栏 ${vp.label}`,
+  );
+  await sleep(450);
+
+  const geom = await cdp.eval(`(() => {
+    const sider = document.querySelector(".app-sider .ant-layout-sider-children");
+    const menu = document.querySelector(".workbench-menu");
+    const footer = document.querySelector(".sider-footer");
+    if (!sider || !menu || !footer) return { err: "missing", sider: !!sider, menu: !!menu, footer: !!footer };
+    const items = Array.from(menu.querySelectorAll(".ant-menu-item"));
+    const last = items[items.length - 1];
+    if (!last) return { err: "no-items" };
+    const lr = last.getBoundingClientRect();
+    const fr = footer.getBoundingClientRect();
+    const sr = sider.getBoundingClientRect();
+    const fs = getComputedStyle(footer);
+    const ms = getComputedStyle(menu);
+    const hidden = fs.display === "none";
+    return {
+      path: location.pathname,
+      viewport: [window.innerWidth, window.innerHeight],
+      siderHeight: Math.round(sr.height),
+      itemCount: items.length,
+      lastItem: last.innerText.trim(),
+      lastItemBottom: Math.round(lr.bottom),
+      footerTop: Math.round(fr.top),
+      footerBottom: Math.round(fr.bottom),
+      footerPosition: fs.position,
+      footerHidden: hidden,
+      footerInsideSider: hidden ? true : (fr.top >= sr.top - 1 && fr.bottom <= sr.bottom + 1),
+      menuOverflowY: ms.overflowY,
+      menuScrollable: menu.scrollHeight > menu.clientHeight + 1,
+      overlapPx: hidden ? 0 : Math.round(Math.max(0, Math.min(lr.bottom, fr.bottom) - Math.max(lr.top, fr.top))),
+    };
+  })()`);
+
+  record(
+    `S12 ${vp.label}：侧栏末项与 footer 不重叠、footer 不越出侧栏（${vp.path}）`,
+    geom.err === undefined
+      && geom.itemCount > 0
+      && geom.overlapPx === 0
+      && (geom.footerHidden === true || geom.lastItemBottom <= geom.footerTop)
+      && geom.footerInsideSider === true
+      && geom.footerHidden === vp.expectFooterHidden,
+    geom,
+  );
+
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await sleep(250);
+}
+
 /* ------------------------------------------------------------------ *
  * 主流程
  * ------------------------------------------------------------------ */
@@ -1587,6 +1656,23 @@ async function main() {
         await scenario11(cdp, vp);
       } catch (error) {
         record(`S11 ${vp.label} 执行异常`, false, { error: String(error && error.message || error) });
+      }
+    }
+
+    // 侧栏布局：短内容页（首页）与长内容页（产品中心）+ 移动断点。
+    // 首页必须用 mock 的 summary，否则会退化成错误页，测到的就不是真实首页高度。
+    const SIDEBAR_VIEWPORTS = [
+      { label: "1440x1000 首页", width: 1440, height: 1000, mobile: false, path: "/workbench", expectFooterHidden: false },
+      { label: "1280x675 首页", width: 1280, height: 675, mobile: false, path: "/workbench", expectFooterHidden: false },
+      { label: "1280x600 首页", width: 1280, height: 600, mobile: false, path: "/workbench", expectFooterHidden: false },
+      { label: "1280x675 长内容页", width: 1280, height: 675, mobile: false, path: "/workbench/products", expectFooterHidden: false },
+      { label: "375x667 移动断点", width: 375, height: 667, mobile: true, path: "/workbench", expectFooterHidden: true },
+    ];
+    for (const vp of SIDEBAR_VIEWPORTS) {
+      try {
+        await scenario12(cdp, vp);
+      } catch (error) {
+        record(`S12 ${vp.label} 执行异常`, false, { error: String(error && error.message || error) });
       }
     }
 
