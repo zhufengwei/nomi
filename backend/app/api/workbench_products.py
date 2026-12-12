@@ -543,6 +543,43 @@ async def get_product(
     )
     data["categories"] = [dict(row) for row in category_result.mappings().all()]
 
+    platform_category_result = await session.execute(
+        text(
+            """
+            SELECT category.id::text AS category_id,
+                   category.scheme_code,
+                   category.scheme_version,
+                   category.category_code,
+                   category.category_name,
+                   link.is_primary,
+                   link.confirmed_by_enterprise,
+                   link.confirmed_at
+            FROM product_gnb_category link
+            JOIN gnb_product_category category ON category.id = link.category_id
+            WHERE link.product_id = :product_id
+              AND category.scheme_code = :scheme_code
+              AND category.scheme_version = :scheme_version
+            ORDER BY link.is_primary DESC, category.category_code
+            """
+        ),
+        {
+            "product_id": product_id,
+            "scheme_code": "NOMI",
+            "scheme_version": "v1",
+        },
+    )
+    platform_categories = [dict(row) for row in platform_category_result.mappings().all()]
+    primary_platform_category = next(
+        (row for row in platform_categories if row["is_primary"]), None
+    )
+    data["primary_platform_category"] = primary_platform_category
+    if primary_platform_category is not None:
+        data["classification_status"] = "platform_classified"
+    elif data["categories"]:
+        data["classification_status"] = "enterprise_only"
+    else:
+        data["classification_status"] = "unclassified"
+
     factory_result = await session.execute(
         text(
             """

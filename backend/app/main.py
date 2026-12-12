@@ -16,7 +16,14 @@ from app.api.workbench_files import router as workbench_files_router
 from app.api.workbench_group_productions import router as workbench_group_productions_router
 from app.api.workbench_members import router as workbench_members_router
 from app.api.workbench_messages import router as workbench_messages_router
+from app.api.workbench_product_attributes import (
+    attributes_router as workbench_product_attributes_router,
+)
+from app.api.workbench_product_attributes import (
+    categories_router as workbench_product_attribute_categories_router,
+)
 from app.api.workbench_product_configuration import router as workbench_product_configuration_router
+from app.api.workbench_product_materials import router as workbench_product_materials_router
 from app.api.workbench_product_media import router as workbench_product_media_router
 from app.api.workbench_product_taxonomy import (
     capabilities_router as workbench_product_capabilities_router,
@@ -62,6 +69,15 @@ def create_app() -> FastAPI:
     app.include_router(workbench_messages_router, prefix=settings.api_v1_prefix)
     app.include_router(workbench_products_router, prefix=settings.api_v1_prefix)
     app.include_router(workbench_product_categories_router, prefix=settings.api_v1_prefix)
+    app.include_router(
+        workbench_product_attribute_categories_router, prefix=settings.api_v1_prefix
+    )
+    app.include_router(
+        workbench_product_attributes_router, prefix=settings.api_v1_prefix
+    )
+    app.include_router(
+        workbench_product_materials_router, prefix=settings.api_v1_prefix
+    )
     app.include_router(workbench_product_taxonomy_products_router, prefix=settings.api_v1_prefix)
     app.include_router(workbench_product_capabilities_router, prefix=settings.api_v1_prefix)
     app.include_router(workbench_product_configuration_router, prefix=settings.api_v1_prefix)
