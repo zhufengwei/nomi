@@ -142,13 +142,17 @@ test("分类写入门禁：只有 api 来源可写，样例/未发布必须给�
   assert.match(categoryPersistBlockReason("not_published"), /尚未发布/);
 });
 
-test("选 NOMI 分类的覆盖提示：仅在会替换既有企业分类时出现", () => {
+test("选平台分类的确认提示：如实说明「企业分类保留、不写企业字典」，不沿用旧副作用文案", () => {
   const existing = ["企业自有分类：塑料收纳"];
   const warn = categoryOverwriteWarning(existing, "N06-02-01");
-  assert.ok(warn, "有企业原分类且改选 NOMI 时必须提示");
+  assert.ok(warn, "有企业原分类且改选平台分类时必须提示");
   assert.deepEqual(warn.replaces, existing);
   assert.equal(warn.next_label, "家居与收纳用品 / 洗衣收纳 / 洗衣篮");
-  assert.match(warn.detail, /替换当前企业自定义分类/);
+  assert.match(warn.detail, /classification/);
+  assert.match(warn.detail, /企业自定义分类不会被删除/);
+  assert.match(warn.detail, /不会新增或复用企业分类字典项/);
+  // 旧实现会写企业分类字典，接线后不成立；文案不得再声称会写字典或覆盖企业分类。
+  assert.doesNotMatch(warn.detail, /会在企业分类字典中新增或复用/);
 
   assert.equal(categoryOverwriteWarning(existing, null), null, "没选 NOMI 分类不需要确认");
   assert.equal(categoryOverwriteWarning([], "N06-02-01"), null, "企业原分类为空不需要确认");

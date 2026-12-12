@@ -93,17 +93,21 @@ test("编辑产品：沿用既有 PUT 契约，不擅自新增 factory_relations
   assert.equal(payload.body.category_name, NOMI_SNAPSHOT);
 });
 
-test("提示文案明确告知「仅保存兼容分类名称」且「分类代码/版本未写入」", () => {
+test("提示文案说明「平台分类走 /classification」且「本表单只提交企业自定义文本」", () => {
   const create = buildProductCreatePayload({ enterpriseId: "ent-1", productName: "A" });
   const update = buildProductUpdatePayload({ enterpriseId: "ent-1", productName: "A" });
 
   assert.equal(create.notice, CATEGORY_WRITEBACK_NOTICE);
   assert.equal(update.notice, CATEGORY_WRITEBACK_NOTICE);
-  assert.match(CATEGORY_WRITEBACK_NOTICE, /仅保存兼容分类名称/);
-  assert.match(CATEGORY_WRITEBACK_NOTICE, /尚未写入产品档案/);
-  assert.match(CATEGORY_WRITEBACK_BADGE, /未写入/);
+  assert.match(CATEGORY_WRITEBACK_NOTICE, /classification/);
+  assert.match(CATEGORY_WRITEBACK_NOTICE, /primary_category_id/);
+  assert.match(CATEGORY_WRITEBACK_NOTICE, /企业自定义分类文本/);
+  assert.match(CATEGORY_WRITEBACK_NOTICE, /不会改动企业分类字典/);
+  assert.match(CATEGORY_WRITEBACK_BADGE, /平台主分类/);
   // 文案不得出现"已保存正式分类"这类误导表述。
   assert.doesNotMatch(CATEGORY_WRITEBACK_NOTICE, /已保存正式/);
+  // 工艺路线是唯一仍未持久化的草稿字段（后端无字段/端点）。
+  assert.deepEqual([...LOCAL_DRAFT_ONLY_FIELDS], ["process_steps"]);
 });
 
 test("空值与空白归一为 null，不发送空字符串占位", () => {

@@ -94,12 +94,15 @@ export function categoryPersistBlockReason(source: CategorySourceKind): string {
 }
 
 /**
- * 选择 NOMI 分类后保存会覆盖既有企业自定义分类的提示（finding UI-RV-02）。
+ * 选择平台分类后保存的确认提示（finding UI-RV-02，接线后语义已更新）。
  *
- * base 后端 `PUT /workbench/products/{id}` 在带 `category_name` 时是先 DELETE 全部
- * `product_enterprise_category` 再写入，因此选 NOMI 路径保存 = 企业原分类被替换。
- * 后端双字段契约未就绪前，前端必须给出可确认的显式提示，不能静默覆盖。
- * 返回 null 表示无需确认（没选 NOMI 分类、或原有分类为空、或改动后与现状一致）。
+ * PR #21 `PUT /workbench/products/{id}/classification` 只写 `product_gnb_category`
+ * （`primary_category_id`），**不会**删除 `product_enterprise_category`，也不写企业分类字典。
+ * 因此确认框必须如实说明「企业自定义分类保留」，不能再沿用旧文案里
+ * 「会覆盖企业分类 / 会写企业字典」的说法 —— 那是旧 `PUT /workbench/products/{id}`
+ * 的副作用，接线后已不成立，继续写就是虚假披露。
+ *
+ * 返回 null 表示无需确认（没选平台分类、或企业分类为空、或与现状一致）。
  */
 export interface CategoryOverwriteWarning {
   replaces: string[];
@@ -122,11 +125,11 @@ export function categoryOverwriteWarning(
     replaces,
     next_label: nextLabel,
     detail:
-      `保存后会以 NOMI 分类「${nextLabel}」替换当前企业自定义分类「${replaces.join("、")}」。` +
-      "原因是现有产品保存接口只接受一个兼容分类名称，写入时会先清空企业自定义分类关联；" +
-      "同时会在企业分类字典中新增或复用这条 NOMI 路径名称（不只是改当前产品的分类标签），" +
-      "该字典项对企业内其他产品同样可见。后端双字段契约（保留原分类 + 关联正式分类）尚未就绪，本页无法同时保留两者。",
-    confirm_text: "确认替换并保存",
+      `保存后会把该产品的平台主分类设为「${nextLabel}」：前端调用 PUT /workbench/products/{id}/classification，` +
+      "写入 platform primary category（product_gnb_category），不再改写兼容分类名称。" +
+      "企业自定义分类不会被删除，也不会新增或复用企业分类字典项；" +
+      `企业原自定义分类「${replaces.join("、")}」继续保留。若该产品此前已有其他平台主分类，会被本次选择替换。`,
+    confirm_text: "确认并保存平台分类",
   };
 }
 
@@ -429,6 +432,108 @@ export function attributeTemplateFor(code: string | null | undefined, categories
     }
   }
   return null;
+}
+
+/* ------------------------------------------------------------------ *
+ * 属性模板：平台接口（PR #21）
+ *
+ *   GET /api/v1/workbench/product-categories/{category_id}/attributes
+ *   → { category_id, template_from_category_id, template_from, template_version,
+ *       inherited, items: [{ attribute_code, label, data_type, required,
+ *                            unit, options, description, sort_order }] }
+ *
+ * 模板只能取自**已发布的平台分类**（category_id 是 UUID）。本地契约样例没有
+ * `category_id`，因此拿到 fixture 时一律不请求模板接口 —— 用样例分类去要模板
+ * 只会得到 404/422，或者更糟：拿另一棵树的模板当成本分类的。
+ * ------------------------------------------------------------------ */
+
+export function categoryIdOf(code: string | null | undefined, categories: NomiCategory[] = NOMI_TAXONOMY_FIXTURE): string | null {
+  const category = categoryByCode(code, categories);
+  return category?.category_id ?? null;
+}
+
+export const attributeTemplateApiPath = (categoryId: string): string =>
+  `workbench/product-categories/${encodeURIComponent(categoryId)}/attributes`;
+
+export interface AttributeTemplateApiItem {
+  attribute_code?: string;
+  label?: string;
+  data_type?: string;
+  required?: boolean;
+  unit?: string | null;
+  options?: { value?: string; label?: string }[] | Record<string, string> | null;
+  description?: string | null;
+}
+
+export interface AttributeTemplateApiResponse {
+  template_from?: string | null;
+  template_version?: number | null;
+  inherited?: boolean;
+  items?: AttributeTemplateApiItem[];
+}
+
+const ATTRIBUTE_DATA_TYPES: AttributeDataType[] = [
+  "text", "decimal", "integer", "boolean", "single_select", "multi_select", "measurement", "range",
+];
+
+function mapOptions(raw: AttributeTemplateApiItem["options"]): AttributeOption[] | undefined {
+  if (!raw) return undefined;
+  const entries = Array.isArray(raw)
+    ? raw.map((item) => ({ value: String(item?.value ?? ""), label: String(item?.label ?? item?.value ?? "") }))
+    : Object.entries(raw).map(([value, label]) => ({ value, label: String(label) }));
+  const cleaned = entries.filter((item) => item.value.length > 0);
+  return cleaned.length ? cleaned : undefined;
+}
+
+/**
+ * 宽松映射：字段缺失或类型不认识时返回 null 由调用方丢弃，不臆造属性。
+ * `data_type` 不在已知枚举内时按 `text` 处理并保留原 code —— 宁可少渲染控件，
+ * 也不要把未知类型当数字框让用户填出服务端必然拒绝的值。
+ */
+export function mapAttributeTemplateItem(raw: AttributeTemplateApiItem): ProductAttributeDefinition | null {
+  const attributeCode = (raw.attribute_code || "").trim();
+  const label = (raw.label || "").trim();
+  if (!attributeCode || !label) return null;
+  const dataType = ATTRIBUTE_DATA_TYPES.includes((raw.data_type || "") as AttributeDataType)
+    ? (raw.data_type as AttributeDataType)
+    : "text";
+  const options = mapOptions(raw.options);
+  return {
+    attribute_code: attributeCode,
+    label,
+    data_type: dataType,
+    required: raw.required === true,
+    ...(raw.unit ? { unit: raw.unit } : {}),
+    ...(options ? { options } : {}),
+    ...(raw.description ? { description: raw.description } : {}),
+  };
+}
+
+export function mapAttributeTemplate(
+  raw: AttributeTemplateApiResponse | null | undefined,
+  categoryCode: string,
+): AttributeTemplate | null {
+  const items = (raw?.items || [])
+    .map(mapAttributeTemplateItem)
+    .filter((item): item is ProductAttributeDefinition => item !== null);
+  if (!items.length) return null;
+  return {
+    category_code: categoryCode,
+    template_from: (raw?.template_from || categoryCode).trim(),
+    inherited: raw?.inherited === true,
+    items,
+  };
+}
+
+/** 取平台属性模板；无 category_id（fixture）时返回 null，不发请求。 */
+export async function loadCategoryAttributeTemplate(
+  fetcher: Fetcher,
+  categoryId: string | null | undefined,
+  categoryCode: string,
+): Promise<AttributeTemplate | null> {
+  if (!categoryId) return null;
+  const payload = await fetcher(attributeTemplateApiPath(categoryId)) as AttributeTemplateApiResponse | null;
+  return mapAttributeTemplate(payload, categoryCode);
 }
 
 export interface LegacyCategoryCompat {

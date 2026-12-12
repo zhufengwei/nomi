@@ -63,6 +63,9 @@ const PRODUCT_DETAIL = {
   material: "PP + 蜂窝板",
   brand_name: "NOMI Demo",
   categories: [{ category_id: "cat-legacy-1", category_name: "企业自有分类：塑料收纳" }],
+  // PR #21 契约字段：平台主分类与分类状态。初始为 enterprise_only（只有企业自定义分类）。
+  primary_platform_category: null,
+  classification_status: "enterprise_only",
   factories: [{
     factory_id: "fac-1", factory_name: "苏州一号工厂",
     production_relation_type: "self_manufactured", relation_status: "active",
@@ -74,10 +77,45 @@ const PRODUCT_DETAIL = {
       specifications: [{ attribute_name: "容量", attribute_value: "40", unit_code: "L" }],
     }],
   }],
-  moqs: [],
+  moqs: [{ moq_id: "moq-1", model_id: "model-1", variant_id: null, minimum_quantity: 500, unit_code: "pcs", note: "外销整柜" }],
   price_tiers: [],
   images: [],
 };
+
+/**
+ * 可写状态：让「保存后回读」能真的看到变化，而不是每次都返回同一份常量。
+ * 每个成功的写操作推进 configuration_version，和真实后端的乐观锁语义一致。
+ */
+const STATE = {
+  configurationVersion: 3,
+  platformCategory: null,
+  attributes: [],            // [{ attribute_code, default_label, value, unit_code }]
+  materials: [],             // [{ material_name, material_role, note }]
+  capabilities: [],          // 能力声明
+};
+
+/** 属性模板：只给 N06-02-01（洗衣篮）配一份，其余分类返回空模板。 */
+const ATTRIBUTE_TEMPLATES = {
+  "cat-N06-02-01": [
+    { attribute_code: "material", label: "材料", data_type: "single_select", required: true, unit: null,
+      options: [{ value: "pp", label: "PP" }, { value: "pe", label: "PE" }, { value: "rattan", label: "藤" }], description: null, sort_order: 10 },
+    { attribute_code: "forming", label: "成型方式", data_type: "single_select", required: true, unit: null,
+      options: [{ value: "injection", label: "注塑" }, { value: "weaving", label: "编织" }], description: null, sort_order: 20 },
+    { attribute_code: "volume", label: "容量", data_type: "measurement", required: false, unit: "L",
+      options: null, description: null, sort_order: 30 },
+    { attribute_code: "stackable", label: "可叠放", data_type: "boolean", required: false, unit: null,
+      options: null, description: null, sort_order: 40 },
+  ],
+};
+
+function detailPayload() {
+  return {
+    ...PRODUCT_DETAIL,
+    configuration_version: STATE.configurationVersion,
+    primary_platform_category: STATE.platformCategory,
+    classification_status: STATE.platformCategory ? "platform_classified" : "enterprise_only",
+  };
+}
 const APPLICATION = {
   id: "app-1", application_kind: "new_supplier", enterprise_id: "ent-1",
   target_factory_profile_id: null, status: "draft", current_revision_no: 0,
@@ -176,7 +214,15 @@ const server = createServer(async (req, res) => {
 
   if (path === "/__health") return json(res, 200, { ok: true });
   if (path === "/__requests") return json(res, 200, { items: requests });
-  if (path === "/__reset") { requests = []; return json(res, 200, { ok: true }); }
+  if (path === "/__reset") {
+    requests = [];
+    STATE.configurationVersion = 3;
+    STATE.platformCategory = null;
+    STATE.attributes = [];
+    STATE.materials = [];
+    STATE.capabilities = [];
+    return json(res, 200, { ok: true });
+  }
 
   if (!String(req.headers.authorization || "").startsWith("Bearer ")) {
     return json(res, 401, { detail: "Authentication required" });
@@ -273,7 +319,221 @@ const server = createServer(async (req, res) => {
       contentType: String(req.headers["content-type"] || ""),
       body: raw.length ? JSON.parse(raw.toString("utf8")) : null,
     });
-    return json(res, 200, { ok: true });
+    // 真实后端的 PUT 会推进 configuration_version 并在响应里返回它；
+    // 后续分类/属性写入据此带上 expected_configuration_version，这里同样兑现。
+    STATE.configurationVersion += 1;
+    return json(res, 200, { ok: true, configuration_version: STATE.configurationVersion });
+  }
+
+  // ---- PR #21 契约：属性模板 / 属性值 / 材料 / 分类写入 / 能力声明 / 结构 ----
+  const categoryAttributes = path.match(/^\/api\/v1\/workbench\/product-categories\/([^/]+)\/attributes$/);
+  if (categoryAttributes && method === "GET") {
+    const categoryId = decodeURIComponent(categoryAttributes[1]);
+    const items = ATTRIBUTE_TEMPLATES[categoryId] || [];
+    return json(res, 200, {
+      category_id: categoryId,
+      template_from_category_id: items.length ? categoryId : null,
+      template_from: items.length ? (CATEGORY_ITEMS.find((item) => item.category_id === categoryId)?.category_code ?? null) : null,
+      template_version: items.length ? 1 : null,
+      inherited: false,
+      items,
+    });
+  }
+
+  const classification = path.match(/^\/api\/v1\/workbench\/products\/([^/]+)\/classification$/);
+  if (classification) {
+    const productId = classification[1];
+    if (method === "GET") {
+      return json(res, 200, {
+        product_id: productId,
+        primary_category_id: STATE.platformCategory ? STATE.platformCategory.category_id : null,
+        classification_status: STATE.platformCategory ? "platform_classified" : "enterprise_only",
+      });
+    }
+    if (method !== "PUT") return json(res, 405, { detail: `method not allowed: ${method}` });
+    const body = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+    record({ method, path, kind: "product-classification", productId, body });
+    if (body.expected_configuration_version != null && body.expected_configuration_version !== STATE.configurationVersion) {
+      return json(res, 409, {
+        detail: {
+          code: "product_version_conflict",
+          message: "Product configuration changed; reload before saving",
+          current_configuration_version: STATE.configurationVersion,
+        },
+      });
+    }
+    const category = CATEGORY_ITEMS.find((item) => item.category_id === body.primary_category_id);
+    if (!category) return json(res, 422, { detail: "Category must be an active NOMI v1 category" });
+    STATE.configurationVersion += 1;
+    STATE.platformCategory = {
+      category_id: category.category_id,
+      category_code: category.category_code,
+      category_name: category.category_name,
+      is_primary: true,
+      confirmed_by_enterprise: true,
+      confirmed_at: "2026-12-12T09:00:00Z",
+    };
+    return json(res, 200, {
+      product_id: productId,
+      primary_category_id: category.category_id,
+      confirmed_by_enterprise: true,
+      confirmed_at: STATE.platformCategory.confirmed_at,
+      configuration_version: STATE.configurationVersion,
+    });
+  }
+
+  const attributes = path.match(/^\/api\/v1\/workbench\/products\/([^/]+)\/attributes$/);
+  if (attributes) {
+    if (method === "GET") return json(res, 200, { items: STATE.attributes });
+    if (method === "PUT") {
+      const body = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      record({ method, path, kind: "product-attributes", productId: attributes[1], body });
+      if (!STATE.platformCategory) {
+        return json(res, 422, { detail: "A confirmed NOMI primary category is required before saving attributes" });
+      }
+      const template = ATTRIBUTE_TEMPLATES[STATE.platformCategory.category_id] || [];
+      const byCode = new Map(template.map((item) => [item.attribute_code, item]));
+      for (const value of body.values || []) {
+        if (!byCode.has(value.attribute_code)) {
+          return json(res, 422, { detail: `Unknown attribute codes for this template: ${value.attribute_code}` });
+        }
+      }
+      for (const definition of template) {
+        const provided = (body.values || []).find((value) => value.attribute_code === definition.attribute_code);
+        if (definition.required && (!provided || String(provided.value ?? "").trim() === "")) {
+          return json(res, 422, { detail: `${definition.label} is required` });
+        }
+      }
+      STATE.attributes = (body.values || []).map((value) => ({
+        attribute_code: value.attribute_code,
+        default_label: byCode.get(value.attribute_code)?.label || value.attribute_code,
+        value: value.value,
+        unit_code: byCode.get(value.attribute_code)?.unit || null,
+      }));
+      STATE.configurationVersion += 1;
+      return json(res, 200, {
+        items: STATE.attributes,
+        configuration_version: STATE.configurationVersion,
+        updated_at: "2026-12-12T09:00:00Z",
+      });
+    }
+  }
+
+  const materials = path.match(/^\/api\/v1\/workbench\/products\/([^/]+)\/materials$/);
+  if (materials) {
+    if (method === "GET") return json(res, 200, { items: STATE.materials });
+    if (method === "PUT") {
+      const body = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      record({ method, path, kind: "product-materials", productId: materials[1], body });
+      if (body.expected_configuration_version != null && body.expected_configuration_version !== STATE.configurationVersion) {
+        return json(res, 409, {
+          detail: {
+            code: "product_version_conflict",
+            message: "Product configuration changed; reload before saving",
+            current_configuration_version: STATE.configurationVersion,
+          },
+        });
+      }
+      const seen = new Set();
+      for (const material of body.materials || []) {
+        const key = `${String(material.material_name).toLowerCase()}|${material.material_role}`;
+        if (seen.has(key)) return json(res, 422, { detail: "Duplicate material entries are not allowed" });
+        seen.add(key);
+      }
+      STATE.materials = (body.materials || []).map((material) => ({
+        material_name: material.material_name,
+        material_role: material.material_role,
+        note: material.note ?? null,
+      }));
+      STATE.configurationVersion += 1;
+      return json(res, 200, {
+        items: STATE.materials,
+        configuration_version: STATE.configurationVersion,
+        updated_at: "2026-12-12T09:00:00Z",
+      });
+    }
+  }
+
+  const structure = path.match(/^\/api\/v1\/workbench\/products\/([^/]+)\/structure$/);
+  if (structure && method === "PUT") {
+    const body = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+    record({ method, path, kind: "product-structure", productId: structure[1], body });
+    // mock 认为 model-1 被 MOQ 引用：整批替换时若把它删掉，返回与真实后端一致的原因。
+    const keptModel = (body.models || []).some((model) => model.model_id === "model-1");
+    if (!keptModel) {
+      return json(res, 409, {
+        detail: "A model referenced by group production, images, MOQ or price tiers cannot be removed",
+      });
+    }
+    if (body.expected_configuration_version != null && body.expected_configuration_version !== STATE.configurationVersion) {
+      return json(res, 409, {
+        detail: {
+          code: "product_version_conflict",
+          message: "Product configuration changed; reload before saving",
+          current_configuration_version: STATE.configurationVersion,
+        },
+      });
+    }
+    STATE.configurationVersion += 1;
+    return json(res, 200, { ok: true, configuration_version: STATE.configurationVersion });
+  }
+
+  if (path === "/api/v1/workbench/enterprise-product-capabilities") {
+    const enterpriseId = url.searchParams.get("enterprise_id");
+    if (method === "GET") {
+      return json(res, 200, { items: STATE.capabilities.filter((item) => item.enterprise_id === enterpriseId) });
+    }
+    if (method === "POST") {
+      const body = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      record({ method, path, kind: "capability-create", body });
+      const category = CATEGORY_ITEMS.find((item) => item.category_id === body.category_id);
+      if (!category) return json(res, 422, { detail: "Category must be an active NOMI v1 category" });
+      const unknownFactory = (body.factory_ids || []).find((id) => !FACTORIES.items.some((factory) => factory.factory_id === id));
+      if (unknownFactory) {
+        return json(res, 422, { detail: "Every factory must have an active relation with this enterprise" });
+      }
+      const row = {
+        capability_id: `cap-${STATE.capabilities.length + 1}`,
+        enterprise_id: body.enterprise_id,
+        category_id: category.category_id,
+        category_code: category.category_code,
+        category_name: category.category_name,
+        capability_scope: body.capability_scope || "self_performed",
+        declaration_note: body.declaration_note ?? null,
+        source_kind: "enterprise_declared",
+        status: "active",
+        declared_at: "2026-12-12T09:00:00Z",
+        updated_at: "2026-12-12T09:00:00Z",
+        factory_ids: body.factory_ids || [],
+      };
+      STATE.capabilities.push(row);
+      return json(res, 201, row);
+    }
+  }
+
+  const capabilityItem = path.match(/^\/api\/v1\/workbench\/enterprise-product-capabilities\/([^/]+)$/);
+  if (capabilityItem) {
+    const capabilityId = capabilityItem[1];
+    const existing = STATE.capabilities.find((item) => item.capability_id === capabilityId);
+    if (!existing) return json(res, 404, { detail: "Capability not found" });
+    if (method === "PUT") {
+      const body = JSON.parse((await readBody(req)).toString("utf8") || "{}");
+      record({ method, path, kind: "capability-update", capabilityId, body });
+      const unknownFactory = (body.factory_ids || []).find((id) => !FACTORIES.items.some((factory) => factory.factory_id === id));
+      if (unknownFactory) {
+        return json(res, 422, { detail: "Every factory must have an active relation with this enterprise" });
+      }
+      existing.capability_scope = body.capability_scope || existing.capability_scope;
+      existing.declaration_note = body.declaration_note ?? null;
+      existing.factory_ids = body.factory_ids || [];
+      existing.updated_at = "2026-12-12T09:10:00Z";
+      return json(res, 200, existing);
+    }
+    if (method === "DELETE") {
+      record({ method, path, kind: "capability-withdraw", capabilityId });
+      existing.status = "withdrawn";
+      return json(res, 200, { capability_id: capabilityId, status: "withdrawn" });
+    }
   }
 
   // 产品目录按 enterprise_id 隔离：ent-2 没有产品，用于验证切换企业后不残留上一家的数据
@@ -281,7 +541,7 @@ const server = createServer(async (req, res) => {
     const enterpriseId = url.searchParams.get("enterprise_id");
     return json(res, 200, enterpriseId === "ent-1" ? PRODUCTS : { items: [] });
   }
-  if (path === "/api/v1/workbench/products/prod-1") return json(res, 200, PRODUCT_DETAIL);
+  if (path === "/api/v1/workbench/products/prod-1") return json(res, 200, detailPayload());
 
   if (isMultipart(req)) await readBody(req);
   return json(res, 404, { detail: `mock route not found: ${method} ${path}` });

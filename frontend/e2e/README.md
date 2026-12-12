@@ -18,7 +18,7 @@
 ```bash
 cd frontend
 npm run build      # 首次或代码变更后
-npm run e2e        # 一轮跑完 S1c/S1/S1b/S2-S8 + S11(5 个视口) + S9(empty/error 两遍)
+npm run e2e        # 一轮跑完 S1c/S1/S1b/S2-S8 + S13(a-d 真实 API 接线) + S11(5 个视口) + S9(empty/error 两遍)
 ```
 
 S9 阶段会重启 mock（同一端口、不同分类形态）。脚本会等旧进程真正退出、端口释放后再起新进程，
@@ -33,6 +33,8 @@ S9 阶段会重启 mock（同一端口、不同分类形态）。脚本会等旧
   手动传可用于单独复现某一种数据源形态
 - `E2E_VERBOSE=1`：打印子进程日志与每项断言明细
 - `E2E_KEEP=1`：保留临时目录（含 Chrome profile、测试 PNG）便于排查
+- `E2E_ONLY=S11,S13` / `E2E_VIEWPORT=320x568`：只跑指定场景/视口，缩短「改断言 → 复跑」回路。
+  此时 SUMMARY 前会打印一行「只跑了过滤后的用例」，**不能**用过滤结果代替完整回归结论
 
 运行结果同时打印到 stdout 并写入 `frontend/e2e/last-report.json`（已 gitignore）。
 
@@ -56,13 +58,17 @@ S9 阶段会重启 mock（同一端口、不同分类形态）。脚本会等旧
 | S5 | 入库分类快照 | `PUT /supplier-applications/app-1/steps/products` 的 `payload.products[0]` 含 `category_code=N06-02-01`、`category_version=v1`、`category_name=家居与收纳用品 / 洗衣收纳 / 洗衣篮` |
 | S6 | 图片上传协议 | 三段链路：`POST .../images/upload-intents`（字段 `application_id/enterprise_id/filename/mime_type/size_bytes`）→ 二进制上传携带 `X-Upload-Token` 且含 PNG 签名 → `POST .../images` 绑定含 `file_asset_id` / `file_asset_version_id` |
 | S7 | 切换企业不串台（UI-RV-01） | 企业 A 先填「分类 + 工厂 + 备注 + 添加一条声明」，再切到企业 B：**声明清单、备注、工厂、分类四处全部回到初值**，产品目录为空，页面不残留「未提交」；断言在「企业 B 清单稳定为空」之后再做，避免加载未完成就误判 |
-| S8a | 取消替换 = 零请求（UI-RV-02） | 编辑基本资料 → 选 NOMI「洗衣篮」→ 保存 → 出现确认框（含被替换的「企业自有分类：塑料收纳」）→ **确认前 0 条 PUT** → 点「取消，保留原分类」→ 仍然 0 条 PUT、确认框已隐藏、详情仍显示原分类 |
-| S8b | 确认替换 = 一次 PUT + 副作用披露 | 再次保存并确认：**恰好 1 条** `PUT /workbench/products/prod-1`，`category_name` 为 NOMI 路径且请求体**不含** `category_code`；确认框文案含「企业分类字典」「新增或复用」，即披露了兼容 PUT 会往企业分类字典写一条路径名称 |
-| S11a | 多视口：抽屉与分类下拉 | 逐个视口（320×568、375×667、414×896、768×1024、667×375 横屏）：抽屉矩形完全在视口内、`ant-drawer-body` 无横向溢出；分类下拉展开时 rect 在视口内且与 trigger 的 `overlapPx = 0`；真实鼠标能选中「洗衣篮」。`openTree` 只在「trigger 不在视口内」或「下方空间不足放下下拉」时滚动，并等几何连续两次一致再点，避免把脚本滚动问题记成 UI 缺陷 |
+| S8a | 取消确认 = 零请求（UI-RV-02） | 编辑基本资料 → 选「洗衣篮」→ 保存 → 出现「确认设为平台主分类」（含企业原分类「企业自有分类：塑料收纳」）→ **确认前 0 条** `product-update`/`product-classification` → 点「取消，保留原分类」→ 仍然 0 条、确认框已隐藏、详情仍显示原分类 |
+| S8b | 确认后：基本资料与平台分类分两条通道写入 | 再次保存并确认：**恰好 1 条** `PUT /workbench/products/prod-1`（`category_name` 为 `null`，不含 `category_code`）+ **恰好 1 条** `PUT /workbench/products/prod-1/classification`（`primary_category_id=cat-N06-02-01`、`enterprise_id=ent-1`）；确认框**不得**再出现「新增或复用企业分类字典」的旧副作用文案，且必须写明「企业自定义分类不会被删除」；保存后详情出现「平台主分类」 |
+| S13a | 平台分类与属性真实写入（PR #21 契约，mock 承载） | 编辑基本资料选「洗衣篮」→ 属性模板来自 `GET /product-categories/{id}/attributes`（字段 `#attr-N06-02-01-*`）→ 保存并确认：`product-classification` 1 条（`primary_category_id=cat-N06-02-01`）、`product-attributes` 1 条且 `expected_configuration_version` 等于分类写入返回的新版本号（不是旧值）、值含 `material=pp`/`forming=injection`/`volume=40`；`product-update` 1 条且 `category_name` 仍是企业自定义文本、不含 `/` 路径；详情出现「已关联平台主分类」 |
+| S13b | 材料明细整批替换 | 抽屉内添加一条「PP 再生料」→「保存材料明细」：`PUT /workbench/products/prod-1/materials` 请求体含**完整列表**（1 条，`material_role=main`）与 `expected_configuration_version`；保存后出现「整批替换」提示 |
+| S13c | 能力声明 CRUD | 分类选「洗衣篮」→「提交能力声明」：`POST /enterprise-product-capabilities` 带 `category_id=cat-N06-02-01`、`enterprise_id=ent-1`、`capability_scope`、`factory_ids` 数组；列表出现「已提交」；「撤回」发 `DELETE`（不是本地移除） |
+| S13d | 结构整批替换失败路径 | 「编辑型号与规格」删除被引用的 `model-1` → 保存：mock 返回 409 `A model referenced ... cannot be removed`，页面必须显示「服务端原因」+ 原文；**弹窗保持打开且用户草稿仍在**（`model-editor` 数为 0 说明删除意图被保留，没有被自动回滚覆盖） |
+| S11a | 多视口：抽屉与分类下拉 | 逐个视口（320×568、375×667、414×896、768×1024、667×375 横屏）：抽屉矩形完全在视口内、`ant-drawer-body` 无横向溢出；分类下拉展开时 rect 在视口内且与 trigger 的 `overlapPx = 0`；真实鼠标能选中「洗衣篮」。`openTree` 只在「trigger 不在视口内」或「下方空间不足放下下拉」时滚动，并等几何连续两次一致再点，避免把脚本滚动问题记成 UI 缺陷。**320px 曾实测控件本身溢出**（`selectRoot [22,-8,328,38]` vs 弹窗 304：`.invite-field` 隐式 auto 轨道按 max-content 撑到 328px），已在 `globals.css` 用 `grid-template-columns: minmax(0,1fr)` 收敛；该断言现在同时守住「控件不越界」 |
 | S11b | 多视口：覆盖确认弹窗按钮可达性 | 确认弹窗横向不出视口；按钮判定区分**初始可见**与**滚动可达**：若初始在视口外，则在 `.ant-modal-wrap` 内滚动后要求按钮完整进入视口（`scrollDelta > 0`），否则判 FAIL。320×568 与 667×375 属「需滚动但可达」的降级情形（见下节），不作为功能不可用；点取消后 0 条 PUT |
-| S9a | `empty`（分类未发布）：入口 fail-closed | 分类接口返回 `items: []` → 产品中心选择器 `ant-select-disabled`、占位「平台分类未发布，暂不可选择」、红色 Alert 说明原因、数据源行显示 `taxonomy not published`；**不出现**「采用建议分类」入口；名称与工厂都填好后点「创建产品」→ 被「请选择 NOMI 主分类」拦下，`POST /workbench/products` **0 条** |
+| S9a | `empty`（分类未发布）：只禁分类写入，不阻断建档案（D-8） | 分类接口返回 `items: []` → 选择器 `ant-select-disabled`、占位「平台分类未发布，暂不可选择」、红色 Alert 说明原因、数据源行显示 `taxonomy not published`；**不出现**「采用建议分类」入口；名称与工厂填好后点「创建产品」→ **允许创建**（`POST /workbench/products` 恰好 1 条），但 `category_name` 为 `null`、`product-classification` **0 条**，即不把样例/空分类写成正式分类 |
 | S9b | `empty`：入库快照清洗 + 自定义文本保留 | 入库产品步骤分类控件同样禁用；保存草稿后 `payload.products[0]` 的 `category_code`/`category_version` 为 `null`，且**企业自定义文本「家居与收纳用品」（与一级分类同名）原样保留** |
-| S9a | `error`（接口 503 → 契约样例）：入口 fail-closed | 与前一条同组断言，另外「采用建议分类」入口**存在但被禁用**——它是绕过禁用状态的显式路径，必须与提交门禁一致 |
+| S9a | `error`（接口 503 → 契约样例）：入口 fail-closed | 与前一条同组断言（含「允许创建但不写平台分类」），另外「采用建议分类」入口**存在但被禁用**——它是绕过禁用状态的显式路径，必须与提交门禁一致 |
 | S9b | `error`：入库快照清洗 + 自定义文本保留 | 同上 |
 
 ## 多视口矩阵与降级边界
@@ -90,7 +96,8 @@ S11 对 5 个视口逐个跑。每轮先 `POST /__reset` 再重新导航，避�
 - 分类接口按 PR #19 契约真实形状返回：**扁平列表 + `parent_id`，故意不带 `parent_code`**，因此 S1 同时验证了「客户端自行建树」这条契约
 - 分类节点集合与 PR #18 规范核对过的样例一致（见 `tests/product-taxonomy-spec.test.mts`）；**工业周转筐故意不在列表里**，S1c 据此断言它不可选——mock 不替规范「补造」编码。注意 mock 树与 `tests` 里的 fixture 是**两份数据**：单测验 fixture 的编码/父级身份，S1c 验 mock 契约形状下的渲染与层级，二者互补但不能互相代替，也不构成本地数据等于正式后端数据的结论
 - 两家企业（`ent-1` 有产品、`ent-2` 为空），用于 S7 的企业切换与目录隔离
-- 捕获所有写请求（创建/更新产品、入库步骤、图片三段链路），通过 `/__requests` 提供给 driver 断言；`/__reset` 清空
+- 捕获所有写请求（创建/更新产品、入库步骤、图片三段链路、分类写入、属性、材料、能力声明、结构），通过 `/__requests` 提供给 driver 断言；`/__reset` 清空记录**并**把可写状态复位（配置版本回到 3、平台分类/属性/材料/能力清空）
+- PR #21 契约的可写端点都有最小实现：分类写入校验分类必须存在于 NOMI v1 列表、属性写入要求先有平台主分类且必填项非空、材料拒绝重复项、能力声明校验工厂关系、结构在「删除被引用的 model-1」时返回 409 并给出真实原因。这些是**mock 行为**，不代表后端已实现或已验收
 - 未实现的路径统一返 404，**不会伪造成功**；`supplier-applications/app-1` 下的未知子路径同样 404（不做前缀兜底）
 - `TAXONOMY_MODE` 支持三种分类数据源形态：默认（正常返回）、`empty`（`items: []` → 前端 `not_published`）、`error`（503 → 前端回退 `contract_fixture`）。S9 阶段会在同一轮里**重启 mock** 切到后两种各跑一遍，切换后脚本会直接读分类端点确认形态真的生效（拿到 401/旧数据都会报错退出，不静默继续）
 
@@ -99,6 +106,7 @@ S11 对 5 个视口逐个跑。每轮先 `POST /__reset` 再重新导航，避�
 - 真实后端联调、真实数据库、权限/租户隔离
 - 正式后端返回的分类数据下的层级一致性（S1c 只验 mock 树）
 - Firefox / Safari / WebKit（脚本走 Chromium CDP）；Node 20 下跑本脚本
-- 分类写入接口 `PUT /workbench/products/{id}/classification`（前端尚未接入，界面常驻「分类代码未写入档案」提示）
-- 属性模板、材料、工艺路线、能力声明的**服务端持久化**（当前均为本页草稿，界面已显式标注接口未就绪）
+- 真实后端联调下的分类/属性/材料/能力声明持久化（S13 只证明前端请求形状与页面行为，mock 不校验数据库约束、租户隔离、审计）
+- 属性模板在**正式分类数据**下的继承与版本（mock 只给 `N06-02-01` 配了一份模板）
+- 工艺路线持久化：PR #19/#21/#22 均无工序字段或端点，界面显式标注「暂不支持」并禁用编辑，本轮不伪造保存
 - 上传后的安全扫描状态机、大文件与异常 MIME

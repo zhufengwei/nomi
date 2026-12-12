@@ -26,9 +26,9 @@ export function ProductProcessRoute({ steps, onChange, disabled, pendingBackend 
   return (
     <div className="product-process-route">
       {pendingBackend && (
-        <Alert type="warning" showIcon
-          message="工艺路线保存接口尚未就绪"
-          description="工序只保留在本地草稿，不会提交；接口（PUT /workbench/products/{id}/process-steps）就绪前不会伪造保存成功。" />
+        <Alert className="process-route-unsupported" type="warning" showIcon
+          message="暂不支持：工艺路线无法保存"
+          description="PR #19 / #21 / #22 三个 HEAD 都没有工序字段或端点（product 结构里没有 process_steps）。本区块仅作展示与草稿整理，不会提交，也不会显示保存成功。" />
       )}
       <div className="panel-toolbar">
         <Typography.Text strong>工序顺序（按当前排列保存 step_order）</Typography.Text>
