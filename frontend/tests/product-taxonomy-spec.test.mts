@@ -2,7 +2,7 @@
  * 分类样例与 PR #18 规范的一致性对照表。
  *
  * 规范文档：`docs/product/NOMI_PRODUCT_TAXONOMY_AND_ATTRIBUTE_MODEL_V1.md`
- * （PR #18 head `5c4b15b` §3.3 裁定 A/C/D/G、§4.2、§12 第 5 条）。
+ * （PR #18 head `6fe584a8` §3.3 裁定 A/C/D/G、§4.2、§12 第 5 条；FIX-006 修订后）。
  *
  * 这份文件是「样例 → 规范条款」的可执行映射：改 fixture 前先改这里，
  * 否则很容易把材料/工艺又变回分类节点，或者给待评审的周转筐补出一个编码。
@@ -23,29 +23,61 @@ import {
   type NomiCategory,
 } from "../src/lib/product-taxonomy.ts";
 
-/** 派单要求的十个对照样例：样品名 → 期望归属（一级族编码）。 */
-const SAMPLE_EXPECTATIONS: { sample: string; code: string; family: string; rule: string }[] = [
-  { sample: "藤编洗衣篮", code: "N06-01-01", family: "N06", rule: "裁定 A：藤编家居篮按用途归 N06，藤为材料属性；不归 N15" },
-  { sample: "PP 洗衣篮", code: "N06-02-01", family: "N06", rule: "裁定 A：PP 洗衣篮归 N06，材料 PP 为属性" },
-  { sample: "家用塑料收纳盒", code: "N06-03-02", family: "N06", rule: "裁定 G 例：终端收纳成品归 N06，不归 N08" },
-  { sample: "塑料水桶", code: "N08-01-01", family: "N08", rule: "裁定 D ③：用途单一且无更具体用途族，归 N08" },
-  { sample: "独立零售金属合页", code: "N09-01-01", family: "N09", rule: "裁定 G 例：独立零售五金成品归 N09" },
-  { sample: "装配金属合页", code: "N11-01-01", family: "N11", rule: "裁定 G 例：装配件无独立终端用途归 N11（与卡扣同族）" },
-  { sample: "塑料注塑卡扣", code: "N11-01-01", family: "N11", rule: "裁定 G 例：注塑卡扣归 N11，PP 与注塑为属性" },
-  { sample: "金属冲压支架", code: "N11-02-01", family: "N11", rule: "裁定 G 例：冲压支架归 N11，金属与冲压为属性" },
-  { sample: "CNC 车削轴", code: "N11-03-01", family: "N11", rule: "裁定 G 例：轴类零件归 N11，CNC/车削为工艺属性" },
-  { sample: "藤编摆件", code: "N15-01-01", family: "N15", rule: "裁定 A 反例：工艺装饰摆件才归 N15" },
+/**
+ * 派单要求的十个对照样例：样品名 → 期望归属。
+ *
+ * `name` 是**末级身份断言**：只校验一级族会让「合页被判成卡扣」这类错误漏过去，
+ * 所以每个样例都要断言落到哪个节点名上。`level: "parent"` 表示规范只批准到父级，
+ * 此时不得为了凑末级而擅造编码（FIX-004 #2）。
+ */
+const SAMPLE_EXPECTATIONS: {
+  sample: string; code: string; family: string; name: string; level: "leaf" | "parent"; rule: string;
+}[] = [
+  { sample: "藤编洗衣篮", code: "N06-02-01", family: "N06", name: "洗衣篮", level: "leaf", rule: "裁定 A：洗衣篮按用途归洗衣收纳（N06-02-01），藤只是材料属性；不得落到家居篮 N06-01-01，也不归 N15" },
+  { sample: "PP 洗衣篮", code: "N06-02-01", family: "N06", name: "洗衣篮", level: "leaf", rule: "裁定 A：PP 洗衣篮归 N06 洗衣收纳，材料 PP 为属性" },
+  { sample: "家用塑料收纳盒", code: "N06-03-02", family: "N06", name: "收纳盒", level: "leaf", rule: "裁定 G 例：终端收纳成品归 N06，不归 N08" },
+  { sample: "塑料水桶", code: "N08-01-01", family: "N08", name: "塑料水桶", level: "leaf", rule: "裁定 D ③：用途单一且无更具体用途族，归 N08" },
+  { sample: "独立零售金属合页", code: "N09-01-01", family: "N09", name: "金属合页（独立零售）", level: "leaf", rule: "裁定 G 例：独立零售五金成品归 N09" },
+  { sample: "装配金属合页", code: "N11-01", family: "N11", name: "连接与固定件", level: "parent", rule: "裁定 G 例：装配件无独立终端用途归 N11；规范只批准到「连接与固定件」父级，末级待规范批准，不得复用卡扣、也不得擅造合页节点" },
+  { sample: "塑料注塑卡扣", code: "N11-01-01", family: "N11", name: "卡扣", level: "leaf", rule: "裁定 G 例：注塑卡扣归 N11，PP 与注塑为属性" },
+  { sample: "金属冲压支架", code: "N11-02-01", family: "N11", name: "支架", level: "leaf", rule: "裁定 G 例：冲压支架归 N11，金属与冲压为属性" },
+  { sample: "CNC 车削轴", code: "N11-03-01", family: "N11", name: "轴类零件", level: "leaf", rule: "裁定 G 例：轴类零件归 N11，CNC/车削为工艺属性" },
+  { sample: "藤编摆件", code: "N15-01-01", family: "N15", name: "藤编摆件", level: "leaf", rule: "裁定 A 反例：工艺装饰摆件才归 N15" },
 ];
 
 const familyOf = (code: string): string => code.split("-")[0];
 
-test("十个对照样例的末级编码与一级族归属符合 PR #18 裁定", () => {
+test("十个对照样例的末级编码、节点名与一级族归属符合 PR #18 裁定", () => {
   for (const item of SAMPLE_EXPECTATIONS) {
     const category = categoryByCode(item.code);
     assert.ok(category, `${item.sample} 期望编码 ${item.code} 必须存在于样例树`);
     assert.equal(familyOf(category.code), item.family, `${item.sample}：${item.rule}`);
+    // 末级身份：防止「合页被判成卡扣」「洗衣篮被判成家居篮」这类族内错挂
+    assert.equal(category.name, item.name, `${item.sample} 必须落在「${item.name}」，实际是「${category.name}」`);
     assert.equal(categoryPathLabel(item.code).split(" / ")[0], categoryByCode(item.family)?.name);
+    if (item.level === "leaf") {
+      const children = NOMI_TAXONOMY_FIXTURE.filter((node) => node.parent_code === item.code);
+      assert.equal(children.length, 0, `${item.sample} 指向的 ${item.code} 必须是末级节点，不能有子节点`);
+    } else {
+      const children = NOMI_TAXONOMY_FIXTURE.filter((node) => node.parent_code === item.code);
+      assert.ok(children.length > 0, `${item.sample} 指向的 ${item.code} 必须是已存在的父级节点`);
+      // 规范只批准到父级时，不得为了凑末级而擅造编码
+      assert.equal(
+        NOMI_TAXONOMY_FIXTURE.filter((node) => /合页/.test(node.name) && node.code.startsWith("N11")).length,
+        0,
+        "N11 下不得擅自新增「合页」末级节点：规范只批准到 N11-01 父级",
+      );
+    }
   }
+});
+
+test("同一编码被多个样例共用时必须来自同一用途，不得靠改名把不同用途并成一个节点", () => {
+  // 藤编洗衣篮与 PP 洗衣篮共用 N06-02-01「洗衣篮」是正确的（用途相同、材料不同），
+  // 但若有人把「藤编家居篮」也改到该编码，节点名就不再唯一表达用途，必须拦住。
+  const shared = SAMPLE_EXPECTATIONS.filter((item) => item.code === "N06-02-01");
+  assert.equal(shared.length, 2, "洗衣篮样例应有两条，且共用 N06-02-01");
+  assert.deepEqual(shared.map((item) => item.name), ["洗衣篮", "洗衣篮"]);
+  assert.match(SAMPLE_EXPECTATIONS[0].rule, /藤只是材料属性/);
 });
 
 test("工艺名与技术中间件不得成为分类节点（注塑件/冲压件/藤编收纳/塑料外壳）", () => {

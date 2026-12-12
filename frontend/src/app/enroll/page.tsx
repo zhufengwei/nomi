@@ -20,6 +20,7 @@ import {
   type CategorySourceKind,
   type NomiCategory,
 } from "@/lib/product-taxonomy";
+import { sanitizeRevisionProductRows } from "@/lib/product-save-payload";
 
 type StepCode = "enterprise" | "factory" | "products" | "equipment_capacity" | "quality_qualification" | "site_media";
 interface ApplicationSummary {
@@ -383,15 +384,13 @@ export default function EnrollmentPage() {
       } else {
         /**
          * 硬门禁（UI-RV-04）：契约样例/未发布分类的 code 与 version 不得进入申请 revision 快照，
-         * 否则复审方会误以为平台已发布该编码。样例路径名称一并清除，企业自定义文本保留。
+         * 否则复审方会误以为平台已发布该编码。
+         *
+         * 名称清洗**不按黑名单**：企业自定义分类可能就叫「家具」「家居与收纳用品」，
+         * 名称匹配会误删合法企业文本。改由 `sanitizeRevisionProductRows` 按来源判定 ——
+         * 只有带 NOMI `category_code` 的行（名称来自选择器）才连带清除路径快照。
          */
-        const fixtureLabels = new Set(
-          NOMI_TAXONOMY_FIXTURE.map((item) => categoryPathLabel(item.code, NOMI_TAXONOMY_FIXTURE)),
-        );
-        payload.products = rows.map((row) => {
-          const fromFixture = typeof row.category_name === "string" && fixtureLabels.has(row.category_name);
-          return { ...row, category_code: null, category_version: null, ...(fromFixture ? { category_name: null } : {}) };
-        });
+        payload.products = sanitizeRevisionProductRows(rows);
       }
     }
     if (activeStep === "equipment_capacity") {

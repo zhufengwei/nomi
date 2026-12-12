@@ -8,6 +8,7 @@ import {
   LOCAL_DRAFT_ONLY_FIELDS,
   buildProductCreatePayload,
   buildProductUpdatePayload,
+  sanitizeRevisionProductRows,
 } from "../src/lib/product-save-payload.ts";
 
 const NOMI_SNAPSHOT = "轻工日用 > 家居收纳 > 洗衣篮";
@@ -125,4 +126,36 @@ test("空值与空白归一为 null，不发送空字符串占位", () => {
 test("新建缺工厂时 factory_relations 为空数组，不伪造工厂关联", () => {
   const payload = buildProductCreatePayload({ enterpriseId: "ent-1", productName: "A", factoryId: null });
   assert.deepEqual(payload.body.factory_relations, []);
+});
+
+
+test("入库快照清洗：带 NOMI code 的行，路径名称随 code 一并清除", () => {
+  const cleaned = sanitizeRevisionProductRows([
+    { product_name: "洗衣篮", category_code: "N06-02-01", category_version: "v1", category_name: "家居与收纳用品 / 洗衣收纳 / 洗衣篮" },
+  ]);
+  assert.equal(cleaned[0].category_code, null);
+  assert.equal(cleaned[0].category_version, null);
+  assert.equal(cleaned[0].category_name, null);
+  assert.equal(cleaned[0].product_name, "洗衣篮");
+});
+
+test("入库快照清洗：企业自定义文本即使等于一级/中间分类名，也不得被清空", () => {
+  // 旧实现按「名称命中 fixture 全路径」清空名称，会把这类合法企业文本一起删掉
+  const cases = [
+    "家居与收纳用品",
+    "家居与收纳用品 / 洗衣收纳",
+    "家具",
+    "企业自有分类：藤编系列",
+  ];
+  const cleaned = sanitizeRevisionProductRows(
+    cases.map((name, index) => ({ product_name: `P${index}`, category_code: null, category_name: name })),
+  );
+  assert.deepEqual(cleaned.map((row) => row.category_name), cases);
+  assert.deepEqual(cleaned.map((row) => row.category_code), [null, null, null, null]);
+});
+
+test("入库快照清洗：code 为空串（表单默认值）按企业自定义文本处理", () => {
+  const cleaned = sanitizeRevisionProductRows([{ product_name: "P", category_code: "", category_name: "家居借收纳" }]);
+  assert.equal(cleaned[0].category_name, "家居借收纳");
+  assert.equal(cleaned[0].category_code, null);
 });

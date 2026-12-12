@@ -97,3 +97,37 @@ export function buildProductCreatePayload(draft: ProductSaveDraft): ProductSaveP
 export function buildProductUpdatePayload(draft: ProductSaveDraft): ProductSavePayload {
   return envelope(baseBody(draft));
 }
+
+/** 入库申请 revision 快照里的一行产品；只声明清洗需要的三个字段。 */
+export interface RevisionProductRow {
+  category_code?: string | null;
+  category_version?: string | null;
+  category_name?: string | null;
+  [key: string]: unknown;
+}
+
+/**
+ * 非 `api` 分类来源时的入库快照清洗（finding UI-RV-04 复核项）。
+ *
+ * 之前的实现按「分类名称是否命中 fixture 全路径集合」决定清不清 `category_name`，
+ * 但企业自定义分类完全可能就叫「家具」「家居与收纳用品」这类一级/中间名，
+ * 名称匹配会把合法企业文本一起删掉。这里改为**按来源判定**：
+ *
+ * - `category_code` 非空 = 该行的名称是从 NOMI 选择器写入的路径快照（选择器在
+ *   写入 code 的同时写入 `categoryPathLabel`），因此名称也属样例派生，必须清；
+ * - `category_code` 为空 = 名称来自企业自定义输入（或历史文本），原样保留。
+ *
+ * 无论哪种情况，`category_code` / `category_version` 都不进快照：非 api 来源
+ * 的编码没有平台发布背书，写进 revision 会让复审方误以为编码已生效。
+ */
+export function sanitizeRevisionProductRows<T extends RevisionProductRow>(rows: T[]): T[] {
+  return rows.map((row) => {
+    const pickedFromNomi = typeof row.category_code === "string" && row.category_code.trim().length > 0;
+    return {
+      ...row,
+      category_code: null,
+      category_version: null,
+      category_name: pickedFromNomi ? null : (row.category_name ?? null),
+    };
+  });
+}

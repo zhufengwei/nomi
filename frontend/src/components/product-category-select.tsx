@@ -141,7 +141,11 @@ export function ProductCategorySelect({
               message={`保留企业原始分类：${legacy.label}`}
               description={legacy.suggested_code
                 ? <Space wrap>该名称与平台分类「{categoryPathLabel(legacy.suggested_code, categories)}」同名，可显式采用平台分类，系统不会自动改写。
-                    <Button size="small" onClick={() => onChange(legacy.suggested_code)} disabled={disabled}>采用建议分类</Button>
+                    {/*
+                      与主选择器保持同一门禁：fixture / not_published / 接口失败时，
+                      「采用建议分类」等于绕过禁用状态把样例编码写进表单，必须一并封堵。
+                    */}
+                    <Button size="small" onClick={() => onChange(legacy.suggested_code)} disabled={disabled || persistBlocked}>采用建议分类</Button>
                   </Space>
                 : "该名称不在 NOMI 分类树中，按企业自定义分类保留，不会被静默丢弃或自动映射。"}
             />

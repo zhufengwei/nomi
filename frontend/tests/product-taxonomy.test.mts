@@ -138,7 +138,7 @@ test("企业可生产产品类型是独立声明：无产品字段、标注自�
   assert.ok(!("product_id" in declaration), "能力声明不得携带产品档案字段");
   assert.ok(!("verified" in declaration));
   assert.equal(CAPABILITY_DISCLAIMER, "企业自主申报，非 NOMI 认证");
-  const withoutFactory = createCapabilityDeclaration({ category_code: "N08-01-01", category_label: "塑料与橡胶制品 / 注塑与成型件 / 注塑件" });
+  const withoutFactory = createCapabilityDeclaration({ category_code: "N08-01-01", category_label: "塑料与橡胶制品 / 日用塑料容器 / 塑料水桶" });
   assert.equal(withoutFactory.factory_profile_id, null, "工厂关联可选");
   assert.equal(withoutFactory.capability_scope, "self_performed");
 });

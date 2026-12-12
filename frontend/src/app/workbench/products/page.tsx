@@ -79,6 +79,19 @@ interface ProductModel {
 }
 interface MoqDraft { moq_id?: string; model_id?: string; variant_id?: string; minimum_quantity: string; unit_code: string; note: string; }
 interface PriceTierDraft { price_tier_id?: string; model_id?: string; variant_id?: string; minimum_quantity: string; maximum_quantity: string; currency_code: string; price_amount: string; price_unit_code: string; visibility_scope: "private" | "platform" | "selected_partners"; valid_from: string; valid_until: string; }
+/**
+ * 覆盖确认的上下文快照（finding FIX-004 #6）。
+ *
+ * 弹窗开着的时候用户仍可切换企业或换产品，若不在确认时校验上下文，
+ * 确认回调会对着「另一家企业 / 另一个产品」的 detail 静默 return，
+ * 弹窗却留在屏幕上，看起来像点了没反应。这里把企业 + 产品一起锁定。
+ */
+interface PendingOverwrite {
+  warning: CategoryOverwriteWarning;
+  enterpriseId: string;
+  productId: string;
+}
+
 interface ProductDetail {
   product_id: string;
   product_name: string;
@@ -163,8 +176,8 @@ export default function ProductsPage() {
   });
   const [createCategoryCode, setCreateCategoryCode] = useState<string | null>(null);
   const [editCategoryCode, setEditCategoryCode] = useState<string | null>(null);
-  /** 待确认的「选 NOMI 分类会替换企业原分类」提示（UI-RV-02），非空时弹确认框。 */
-  const [pendingOverwrite, setPendingOverwrite] = useState<CategoryOverwriteWarning | null>(null);
+  /** 待确认的「选 NOMI 分类会替换企业原分类」提示（UI-RV-02），非空时弹确认框；连带锁定上下文。 */
+  const [pendingOverwrite, setPendingOverwrite] = useState<PendingOverwrite | null>(null);
   const [createAttributes, setCreateAttributes] = useState<Record<string, string>>({});
   const [editAttributes, setEditAttributes] = useState<Record<string, string>>({});
   const [detailCategoryCode, setDetailCategoryCode] = useState<string | null>(null);
@@ -190,6 +203,14 @@ export default function ProductsPage() {
     setMaterialDrafts([]);
     setProcessSteps([]);
   }, [detailState.productId]);
+
+  /**
+   * 企业或产品一变，待确认的覆盖弹窗立刻失效（finding FIX-004 #6）。
+   * 否则弹窗会带着上一家企业的文案留在屏幕上，确认后也只会落一个无效动作。
+   */
+  useEffect(() => {
+    setPendingOverwrite(null);
+  }, [selectedEnterpriseId, detailState.productId]);
 
   useEffect(() => {
     if (!selectedEnterpriseId) return;
@@ -316,10 +337,26 @@ export default function ProductsPage() {
       taxonomy.categories,
     );
     if (overwrite) {
-      setPendingOverwrite(overwrite);
+      setPendingOverwrite({ warning: overwrite, enterpriseId: selectedEnterpriseId, productId: detail.product_id });
       return;
     }
     await persistProductBasics(false);
+  }
+
+  /**
+   * 覆盖确认的落库动作（finding FIX-004 #6）。
+   * 弹窗存在期间企业/产品可能已变，先校验再落库；不一致就提示并关闭，避免静默无效。
+   */
+  async function confirmOverwriteAndSave() {
+    if (!pendingOverwrite) return;
+    const contextChanged = pendingOverwrite.enterpriseId !== selectedEnterpriseId
+      || !detail || pendingOverwrite.productId !== detail.product_id;
+    if (contextChanged) {
+      setPendingOverwrite(null);
+      message.warning("企业或产品上下文已变更，本次分类替换已取消，请在当前企业下重新选择分类后再保存");
+      return;
+    }
+    await persistProductBasics(true);
   }
 
   async function persistProductBasics(replacedLegacyCategory: boolean) {
@@ -352,7 +389,8 @@ export default function ProductsPage() {
       await openProduct(detail.product_id);
       message.success(
         replacedLegacyCategory
-          ? "产品基本资料已更新：已按确认结果把分类替换为所选 NOMI 分类路径（企业原自定义分类关联已被覆盖）"
+          ? "产品基本资料已更新：分类已替换为所选 NOMI 分类路径，企业原自定义分类关联已被覆盖；" +
+            "企业分类字典中已新增或复用该 NOMI 路径名称（可能影响企业内其他产品可见的字典项）"
           : "产品基本资料已更新（仅保存兼容分类名称，NOMI 分类代码/版本未写入）",
       );
     } catch (reason) {
@@ -1132,15 +1170,15 @@ export default function ProductsPage() {
         title="确认替换企业自定义分类"
         open={Boolean(pendingOverwrite)}
         onCancel={() => setPendingOverwrite(null)}
-        onOk={() => void persistProductBasics(true)}
-        okText={pendingOverwrite?.confirm_text || "确认替换并保存"}
+        onOk={() => void confirmOverwriteAndSave()}
+        okText={pendingOverwrite?.warning.confirm_text || "确认替换并保存"}
         cancelText="取消，保留原分类"
         confirmLoading={editLoading}
         okButtonProps={{ danger: true }}
         width={560}
       >
         <Typography.Paragraph className="category-overwrite-warning">
-          {pendingOverwrite?.detail}
+          {pendingOverwrite?.warning.detail}
         </Typography.Paragraph>
         <Typography.Paragraph className="page-note">
           若需同时保留企业原分类与平台分类，请等后端支持「原分类 + NOMI 关联」双字段后再操作；本页不会调用未就绪的
