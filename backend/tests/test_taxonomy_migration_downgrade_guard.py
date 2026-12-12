@@ -120,6 +120,11 @@ def test_taxonomy_downgrade_is_allowed_only_without_declaration_data() -> None:
         finally:
             temporary_engine.dispose()
 
+        # Later additive revisions must be rolled back first so this test proves
+        # the taxonomy guard itself, not the repository head.
+        cleared = run_alembic("downgrade", "0025_nomi_product_taxonomy_v1")
+        assert cleared.returncode == 0, cleared.stdout + cleared.stderr
+
         blocked = run_alembic("downgrade", "0024_file_visibility_shared")
         assert blocked.returncode != 0
         output = (blocked.stdout + blocked.stderr).lower()

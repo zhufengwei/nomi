@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -81,6 +81,7 @@ class EquipmentUpdate(BaseModel):
     equipment_status: Literal["in_use", "idle", "stopped", "unknown"] = "unknown"
     facility_id: UUID | None = None
     notes: str | None = None
+    expected_updated_at: datetime | None = None
 
 
 class CapacityUpdate(BaseModel):
@@ -95,6 +96,7 @@ class CapacityUpdate(BaseModel):
     period_start: date | None = None
     period_end: date | None = None
     statistic_date: date
+    expected_updated_at: datetime | None = None
 
 
 class CapacityCreate(BaseModel):
@@ -227,11 +229,13 @@ async def list_factories(
                     SELECT count(*)
                     FROM factory_equipment_profile equipment
                     WHERE equipment.factory_profile_id = fp.id
+                      AND equipment.record_status = 'active'
                 ) AS equipment_count,
                 (
                     SELECT count(*)
                     FROM factory_capacity_record capacity
                     WHERE capacity.factory_profile_id = fp.id
+                      AND capacity.record_status = 'active'
                 ) AS capacity_record_count
             FROM enterprise_factory_relation efr
             JOIN factory_profile fp ON fp.id = efr.factory_profile_id
@@ -396,6 +400,7 @@ async def list_equipment(
     enterprise_id: UUID,
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    include_archived: bool = False,
 ) -> dict[str, Any]:
     await _membership_role(session, account["id"], enterprise_id)
     await _require_factory_access(session, enterprise_id, factory_id)
@@ -404,13 +409,15 @@ async def list_equipment(
             """
             SELECT id::text AS equipment_id, facility_id::text AS facility_id,
                    equipment_category, equipment_name, brand, model, quantity,
-                   equipment_source, equipment_status, notes, created_at, updated_at
+                   equipment_source, equipment_status, notes,
+                   record_status, archived_at, created_at, updated_at
             FROM factory_equipment_profile
             WHERE factory_profile_id = :factory_id
+              AND (:include_archived OR record_status = 'active')
             ORDER BY equipment_category, equipment_name
             """
         ),
-        {"factory_id": factory_id},
+        {"factory_id": factory_id, "include_archived": include_archived},
     )
     return {"items": [dict(row) for row in result.mappings().all()]}
 
@@ -450,9 +457,10 @@ async def create_equipment(
                 VALUES
                     (:factory_id, :facility_id, :equipment_category, :equipment_name,
                      :brand, :model, :quantity, :equipment_source, :equipment_status, :notes)
-                RETURNING id::text AS equipment_id, equipment_category, equipment_name,
+                RETURNING id::text AS equipment_id, facility_id::text AS facility_id,
+                          equipment_category, equipment_name,
                           brand, model, quantity, equipment_source, equipment_status,
-                          notes, created_at
+                          notes, record_status, created_at
                 """
             ),
             {
@@ -499,9 +507,29 @@ async def update_equipment(
 
     await session.commit()
     async with session.begin():
+        conditions = (
+            "id = :equipment_id AND factory_profile_id = :factory_id "
+            "AND record_status = 'active'"
+        )
+        params: dict[str, Any] = {
+            "equipment_id": equipment_id,
+            "factory_id": factory_id,
+            "facility_id": payload.facility_id,
+            "equipment_category": payload.equipment_category.strip(),
+            "equipment_name": payload.equipment_name.strip(),
+            "brand": payload.brand,
+            "model": payload.model,
+            "quantity": payload.quantity,
+            "equipment_source": payload.equipment_source,
+            "equipment_status": payload.equipment_status,
+            "notes": payload.notes,
+        }
+        if payload.expected_updated_at is not None:
+            conditions += " AND updated_at = :expected_updated_at"
+            params["expected_updated_at"] = payload.expected_updated_at
         result = await session.execute(
             text(
-                """
+                f"""
                 UPDATE factory_equipment_profile
                 SET facility_id = :facility_id,
                     equipment_category = :equipment_category,
@@ -513,30 +541,41 @@ async def update_equipment(
                     equipment_status = :equipment_status,
                     notes = :notes,
                     updated_at = now()
-                WHERE id = :equipment_id
-                  AND factory_profile_id = :factory_id
+                WHERE {conditions}
                 RETURNING id::text AS equipment_id, facility_id::text AS facility_id,
                           equipment_category, equipment_name, brand, model, quantity,
-                          equipment_source, equipment_status, notes, created_at, updated_at
+                          equipment_source, equipment_status, notes, record_status,
+                          created_at, updated_at
                 """
             ),
-            {
-                "equipment_id": equipment_id,
-                "factory_id": factory_id,
-                "facility_id": payload.facility_id,
-                "equipment_category": payload.equipment_category.strip(),
-                "equipment_name": payload.equipment_name.strip(),
-                "brand": payload.brand,
-                "model": payload.model,
-                "quantity": payload.quantity,
-                "equipment_source": payload.equipment_source,
-                "equipment_status": payload.equipment_status,
-                "notes": payload.notes,
-            },
+            params,
         )
         equipment = result.mappings().one_or_none()
         if equipment is None:
-            raise HTTPException(status_code=404, detail="Equipment record not found")
+            state = await session.execute(
+                text(
+                    """
+                    SELECT record_status, updated_at
+                    FROM factory_equipment_profile
+                    WHERE id = :equipment_id
+                      AND factory_profile_id = :factory_id
+                    """
+                ),
+                {"equipment_id": equipment_id, "factory_id": factory_id},
+            )
+            current = state.mappings().one_or_none()
+            if current is None:
+                raise HTTPException(status_code=404, detail="Equipment record not found")
+            if current["record_status"] == "archived":
+                raise HTTPException(status_code=409, detail="Equipment is archived")
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "equipment_conflict",
+                    "message": "Equipment changed; reload before saving",
+                    "current_updated_at": current["updated_at"].isoformat(),
+                },
+            )
     return dict(equipment)
 
 
@@ -546,6 +585,7 @@ async def list_capacity(
     enterprise_id: UUID,
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    include_archived: bool = False,
 ) -> dict[str, Any]:
     await _membership_role(session, account["id"], enterprise_id)
     await _require_factory_access(session, enterprise_id, factory_id)
@@ -555,14 +595,15 @@ async def list_capacity(
             SELECT c.id::text AS capacity_record_id, c.product_id::text AS product_id,
                    p.product_name, c.capacity_type, c.quantity, c.quantity_unit,
                    c.period_type, c.period_start, c.period_end, c.statistic_date,
-                   c.created_at
+                   c.record_status, c.archived_at, c.created_at, c.updated_at
             FROM factory_capacity_record c
             LEFT JOIN product p ON p.id = c.product_id
             WHERE c.factory_profile_id = :factory_id
+              AND (:include_archived OR c.record_status = 'active')
             ORDER BY c.statistic_date DESC, c.created_at DESC
             """
         ),
-        {"factory_id": factory_id},
+        {"factory_id": factory_id, "include_archived": include_archived},
     )
     return {"items": [dict(row) for row in result.mappings().all()]}
 
@@ -610,9 +651,29 @@ async def update_capacity(
 
     await session.commit()
     async with session.begin():
+        conditions = (
+            "id = :capacity_record_id AND factory_profile_id = :factory_id "
+            "AND record_status = 'active'"
+        )
+        params: dict[str, Any] = {
+            "capacity_record_id": capacity_record_id,
+            "factory_id": factory_id,
+            "product_id": payload.product_id,
+            "product_factory_relation_id": product_factory_relation_id,
+            "capacity_type": payload.capacity_type,
+            "quantity": payload.quantity,
+            "quantity_unit": payload.quantity_unit.strip(),
+            "period_type": payload.period_type,
+            "period_start": payload.period_start,
+            "period_end": payload.period_end,
+            "statistic_date": payload.statistic_date,
+        }
+        if payload.expected_updated_at is not None:
+            conditions += " AND updated_at = :expected_updated_at"
+            params["expected_updated_at"] = payload.expected_updated_at
         result = await session.execute(
             text(
-                """
+                f"""
                 UPDATE factory_capacity_record
                 SET product_id = :product_id,
                     product_factory_relation_id = CAST(:product_factory_relation_id AS uuid),
@@ -622,31 +683,43 @@ async def update_capacity(
                     period_type = :period_type,
                     period_start = :period_start,
                     period_end = :period_end,
-                    statistic_date = :statistic_date
-                WHERE id = :capacity_record_id
-                  AND factory_profile_id = :factory_id
+                    statistic_date = :statistic_date,
+                    updated_at = now()
+                WHERE {conditions}
                 RETURNING id::text AS capacity_record_id, product_id::text AS product_id,
                           capacity_type, quantity, quantity_unit, period_type,
-                          period_start, period_end, statistic_date, created_at
+                          period_start, period_end, statistic_date, record_status,
+                          created_at, updated_at
                 """
             ),
-            {
-                "capacity_record_id": capacity_record_id,
-                "factory_id": factory_id,
-                "product_id": payload.product_id,
-                "product_factory_relation_id": product_factory_relation_id,
-                "capacity_type": payload.capacity_type,
-                "quantity": payload.quantity,
-                "quantity_unit": payload.quantity_unit.strip(),
-                "period_type": payload.period_type,
-                "period_start": payload.period_start,
-                "period_end": payload.period_end,
-                "statistic_date": payload.statistic_date,
-            },
+            params,
         )
         capacity = result.mappings().one_or_none()
         if capacity is None:
-            raise HTTPException(status_code=404, detail="Capacity record not found")
+            state = await session.execute(
+                text(
+                    """
+                    SELECT record_status, updated_at
+                    FROM factory_capacity_record
+                    WHERE id = :capacity_record_id
+                      AND factory_profile_id = :factory_id
+                    """
+                ),
+                {"capacity_record_id": capacity_record_id, "factory_id": factory_id},
+            )
+            current = state.mappings().one_or_none()
+            if current is None:
+                raise HTTPException(status_code=404, detail="Capacity record not found")
+            if current["record_status"] == "archived":
+                raise HTTPException(status_code=409, detail="Capacity record is archived")
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "capacity_conflict",
+                    "message": "Capacity record changed; reload before saving",
+                    "current_updated_at": current["updated_at"].isoformat(),
+                },
+            )
     return dict(capacity)
 
 
