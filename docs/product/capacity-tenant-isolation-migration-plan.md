@@ -172,18 +172,36 @@ CREATE INDEX ix_factory_capacity_tenant_active
 2. **P1 DDL（不改数据）**：加 `declaring_enterprise_id`、`declaring_relation_id`、`ownership_status`（默认 `legacy_unverified`）、`quarantined_at`、CHECK、复合 FK、租户索引。DDL 完成后旧版本应用仍可正常运行（新列不参与其 SQL）。
 3. **P2 上线写路径（v2）**：应用创建产能时写入 `declaring_enterprise_id/declaring_relation_id/ownership_status='verified'`；读路径暂不切换。**必须确认所有实例均为 v2 后才可进入 P3**（滚动升级完成或维护窗口内停写产能端点）。
    - 监控查询：`SELECT count(*) FROM factory_capacity_record WHERE ownership_status='legacy_unverified' AND created_at >= :p2_start;` 必须为 0；非 0 表示仍有旧实例写入，停止 P3 并回退该实例。
-4. **P3 隔离历史行（单事务 + 表锁）**：
+4. **P3 隔离历史行（单事务：先取锁 → 锁内复核 → 再 UPDATE）**：
    ```sql
    BEGIN;
+   -- (1) 先取得 EXCLUSIVE 表锁；锁持有期间不允许任何 INSERT/UPDATE/DELETE
    LOCK TABLE factory_capacity_record IN EXCLUSIVE MODE;
+
+   -- (2) 锁内复核（必须在同一事务、同一锁持有期间执行）：
+   --     P2 检测为 0 之后、拿到锁之前，仍存活的旧实例可能提交无归属新行。
+   SELECT count(*) AS leaked_rows
+     FROM factory_capacity_record
+    WHERE ownership_status = 'legacy_unverified'
+      AND created_at >= :p2_start;
+
+   -- (3) 应用读取 leaked_rows：
+   --     * leaked_rows > 0 → ROLLBACK，中止隔离：
+   --       不更新任何行；告警、定位并停止漏网旧实例；
+   --       重新完成 P2 全实例确认后再重试。不得把这些行当历史行隔离。
+   --     * leaked_rows = 0 → 仅隔离 P2 开始前产生的历史行：
    UPDATE factory_capacity_record
       SET quarantined_at = now()
     WHERE ownership_status = 'legacy_unverified'
-      AND quarantined_at IS NULL;
+      AND quarantined_at IS NULL
+      AND created_at < :p2_start;
+
    COMMIT;
    ```
-   - v2 新写入的行是 `verified`，不会被该 UPDATE 命中；表锁保证 UPDATE 期间无并发 INSERT。
-   - 若运维选择停写窗口，同一事务内执行可进一步简化。
+   - **失败动作：** `leaked_rows > 0` 时事务 `ROLLBACK`；不产生任何隔离写入；若无法定位漏网实例，保持维护模式（产能写接口停用），不得绕过复核。
+   - **锁覆盖：** EXCLUSIVE 锁必须在同一事务内同时覆盖“锁内复核”和“历史行 UPDATE”，不得拆成锁外预检 + 独立 UPDATE，也不得只增加第二条无锁查询。
+   - `:p2_start` 取 P2 部署完成时间点，写入运维脚本/迁移记录；锁内复核与 UPDATE 使用同一参数。
+   - 即使选择停写窗口，仍保留锁内复核，防止遗漏实例。
 5. **P4 上线读路径（v3）**：所有列表/计数/更新/归档按 `declaring_enterprise_id` + `ownership_status='verified'` 过滤；隔离行对普通企业不可见。
 6. **P5 复核**：见 §4.3；任何一项不满足时：P4 之前可回滚到 v2（写归属、旧读路径）；**P4 之后禁止回滚到无租户过滤的读代码**，只能回滚到保留过滤的兼容版本 v3r（见 §4.4）或停止产能读服务进入维护模式。
 
@@ -192,7 +210,7 @@ CREATE INDEX ix_factory_capacity_tenant_active
 - `count(*)` 前后相等；
 - `sum(quantity)` 前后相等；
 - `record_status` 分布一致；
-- P3 后：`verified` 行数 = P2 期间新增行数（若有）；`legacy_unverified` 行数 = P0 基线总数；
+- P3 后：`verified` 行数 = P2 期间新增行数（若有）；`legacy_unverified` 行数 = P0 基线总数；P3 锁内复核实测 `leaked_rows = 0` 并记录日志（非 0 时事务已回滚）；
 - `legacy_unverified` 且 `quarantined_at IS NULL` 的行数 = 0；
 - 非数量字段抽样 20 行（id/factory/type/period/statistic_date）迁移前后一致；
 - `verified` 行不存在 `declaring_*` 为空；不存在复合 FK 失配。
@@ -280,6 +298,7 @@ Dry-run 输出建议（脚本化）：分类计数、隔离计数、守恒对照
 | T10 同厂多企业 legacy 对照 | 同一工厂下 A、B 各有多条 legacy 行（隔离态） | A/B 列表均不含 legacy 行；计数不含；双方无法通过 ID 看到对方行 |
 | T11 多候选/证据缺失强制隔离 | 构造 1 条产品关系可关联多家企业的历史行 | 迁移后仍为 `legacy_unverified`、不可见；不自动分配；核实端点可人工指定并写审计 |
 | T12 P4 后回滚安全 | 启用租户过滤后模拟 P5 失败与应用回滚 | B 始终无法读取 A 的产能明细、产品名称与计数；回滚版本保留过滤；无法保证隔离时产能读接口返回 503/维护而非全量共享 |
+| T13 P3 锁内复核 | P2 检测为 0 后、P3 拿锁前由仍存活的旧实例插入 1 条 legacy 行 | P3 锁内复核 `leaked_rows=1`，事务 ROLLBACK 且该行未被隔离标记；定位并停止旧实例后重试才可隔离历史行 |
 
 测试数据：一次性 PG16，构造 A/B/C 三企业、共享工厂、owner/partner/operator/authorized_manager 关系、ended 关系、archived 行、无 product_id 行、legacy 行。
 
@@ -310,3 +329,4 @@ Dry-run 输出建议（脚本化）：分类计数、隔离计数、守恒对照
 | F-05 人工核实缺口 | P3 | §2.3 增核实端点权限、审计契约、幂等与快照一致性 |
 | F-06 反例偏弱 | P3 | §6 增 T10 同厂多企业 legacy 对照、T11 多候选强制隔离 |
 | F-07 回滚安全（ChatGPT 预审） | P1 | §4.2/§4.4 区分 P4 前后：P4 后禁止回滚到无过滤读；提供保留过滤的 v3r，否则停读（503）；列与约束始终保留；增 T12 回滚反例 |
+| F-01 复审（锁内复核，ChatGPT 复核） | P1 | §4.2 P3 改为先取 `EXCLUSIVE` 锁、在同一事务内复检 `legacy_unverified AND created_at >= :p2_start`；非 0 立即 `ROLLBACK` 并停止漏网实例；UPDATE 仅处理 `created_at < :p2_start`；增 T13 |
