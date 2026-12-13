@@ -1,0 +1,49 @@
+# GAPS-002 EVIDENCE SUMMARY
+UTC: 2026-12-13T07:17:03Z
+
+## Evidence files (this task)
+  evidence/22-gaps-002-preflight.txt (47 lines)
+  evidence/23-g02-g05-fixture-seed.txt (7 lines)
+  evidence/24-g02-g05-http.txt (49 lines)
+  evidence/25-g04-cross-enterprise.txt (44 lines)
+  evidence/26-g06-fixture-seed.txt (5 lines)
+  evidence/27-g06-enum-responses.jsonl (8 lines)
+  evidence/28-g06-enum-http.txt (9 lines)
+  evidence/29-g06-enum-classify.txt (14 lines)
+  evidence/30-g08-matrix.jsonl (18 lines)
+  evidence/31-g08-matrix-http.txt (20 lines)
+  evidence/32-g10-priority.txt (14 lines)
+
+## Test scripts (this task)
+  tests/gaps-g02-g05.sh
+  tests/gaps-g04.sh
+  tests/gaps-g06-enum.py
+  tests/gaps-g06-classify.mts
+  tests/gaps-g08-matrix.py
+  tests/gaps-g10-priority.mts
+  seed/02-gaps-directory-fixture.sql  seed/03-gaps-scan-enum-fixture.sql
+
+## Fixture SQL exit codes
+  02-gaps-directory-fixture.sql: BEGIN/INSERT/COMMIT all OK (PSQL_EXIT=0, 3 product+3 moq)
+  03-gaps-scan-enum-fixture.sql: 8 asset + 8 version + 8 attachment (PSQL_EXIT=0)
+
+## Assertion totals
+  G-02 directory 404: 9 guess requests (3 actors x 3 hidden products) -> 9x404, no MOQ/factory/model fields
+  G-02 unauth: 1x401
+  G-05 list boundary: q=WB total=3 (only disclosed A products), q=Hidden total=0; public control detail=200 with moqs[100,500], no price
+  G-04 cross-enterprise: factory read/capacity/equipment 3x404; file read/content/relate/visibility 4x404; product read/bind 2x404; wrong-enterprise 1x403; nonexistent controls 3x404 identical detail -> existence NOT leaked
+  G-06 enum coverage: 8 bind cases 8x409 -> frontend classify 8/8 PASS; kinds=awaiting_scan,scan_unknown,clean_scan_generic,quarantined,rejected
+  G-08 matrix: 18 combos (3 factories x 6 literals) -> 16x201 + 2x422, 18/18 PASS, readback persisted=expected
+  G-10 priority: dual rejected+infected -> quarantined; rejected+not_scanned -> rejected; 5 details single-kind PASS; frontend two-detail conflict UNBUILDABLE
+
+## Runtime scope (truthful separation)
+  REAL: FastAPI (PR #35 3105762) + isolated PG16.15 wb_realapi_test + real HTTP/curl/urllib + real frontend module classify via node strip-types
+  NOT RUN this task: mock E2E / GitHub Actions CI E2E / pytest / browser UI / OIDC auth-code flow / real scan callback / production anything
+
+## Anomalies (all test-fixture/script issues, no product defect found)
+  A1: g04 script used bash $RANDOM builtin -> control id became 422 uuid_parsing; re-ran with fixed valid UUID -> 404 identical detail. No product defect.
+  A2: gaps-g10-priority.mts used Python '!r' format -> TS SyntaxError; fixed to JSON.stringify -> PASS. No product defect.
+  A3: PR #37 body still cites legacy HEAD 38157ca; authoritative API head_sha=7f37eef used throughout (per #7667551050).
+
+## Final environment state
+  Env kept running for independent review (no down -v), per派单. No code/PR/DB migration/production change. PR #37 remains Draft.

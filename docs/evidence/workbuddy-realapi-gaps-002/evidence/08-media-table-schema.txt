@@ -1,0 +1,238 @@
+=== supplier_application ===
+                                   Table "public.supplier_application"
+          Column           |           Type           | Collation | Nullable |          Default           
+---------------------------+--------------------------+-----------+----------+----------------------------
+ id                        | uuid                     |           | not null | gen_random_uuid()
+ applicant_account_id      | uuid                     |           | not null | 
+ application_kind          | character varying(24)    |           | not null | 
+ enterprise_id             | uuid                     |           |          | 
+ target_factory_profile_id | uuid                     |           |          | 
+ status                    | character varying(24)    |           | not null | 'draft'::character varying
+ current_revision_no       | integer                  |           | not null | 0
+ submitted_at              | timestamp with time zone |           |          | 
+ decided_at                | timestamp with time zone |           |          | 
+ created_at                | timestamp with time zone |           | not null | now()
+ updated_at                | timestamp with time zone |           | not null | now()
+Indexes:
+    "supplier_application_pkey" PRIMARY KEY, btree (id)
+    "ix_supplier_application_applicant" btree (applicant_account_id, status, updated_at DESC)
+    "ix_supplier_application_review" btree (status, submitted_at)
+    "ix_supplier_application_target_factory" btree (target_factory_profile_id, status) WHERE target_factory_profile_id IS NOT NULL
+    "uq_supplier_application_identity" UNIQUE CONSTRAINT, btree (id, enterprise_id)
+    "uq_supplier_application_target_identity" UNIQUE CONSTRAINT, btree (id, enterprise_id, target_factory_profile_id)
+Check constraints:
+    "supplier_application_application_kind_check" CHECK (application_kind::text = ANY (ARRAY['new_supplier'::character varying, 'existing_factory'::character varying]::text[]))
+    "supplier_application_check" CHECK (application_kind::text = 'new_supplier'::text OR target_factory_profile_id IS NOT NULL)
+    "supplier_application_current_revision_no_check" CHECK (current_revision_no >= 0)
+    "supplier_application_status_check" CHECK (status::text = ANY (ARRAY['draft'::character varying, 'submitted'::character varying, 'under_review'::character varying, 'supplement_required'::character varying, 'approved'::character varying, 'rejected'::character varying, 'withdrawn'::character varying, 'closed'::character varying]::text[]))
+Foreign-key constraints:
+    "fk_supplier_application_applicant" FOREIGN KEY (applicant_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    "supplier_application_enterprise_id_fkey" FOREIGN KEY (enterprise_id) REFERENCES enterprise(id) ON DELETE RESTRICT
+    "supplier_application_target_factory_profile_id_fkey" FOREIGN KEY (target_factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+Referenced by:
+    TABLE "supplier_admission" CONSTRAINT "fk_supplier_admission_application_enterprise" FOREIGN KEY (application_id, enterprise_id) REFERENCES supplier_application(id, enterprise_id) ON DELETE RESTRICT
+    TABLE "supplier_admission" CONSTRAINT "fk_supplier_admission_application_factory" FOREIGN KEY (application_id, enterprise_id, factory_profile_id) REFERENCES supplier_application(id, enterprise_id, target_factory_profile_id) ON DELETE RESTRICT
+    TABLE "supplier_attachment_upload_intent" CONSTRAINT "fk_supplier_upload_intent_application" FOREIGN KEY (application_id) REFERENCES supplier_application(id) ON DELETE RESTRICT
+    TABLE "supplier_admission" CONSTRAINT "supplier_admission_application_id_fkey" FOREIGN KEY (application_id) REFERENCES supplier_application(id) ON DELETE RESTRICT
+    TABLE "supplier_application_attachment" CONSTRAINT "supplier_application_attachment_application_id_fkey" FOREIGN KEY (application_id) REFERENCES supplier_application(id) ON DELETE RESTRICT
+    TABLE "supplier_application_review_event" CONSTRAINT "supplier_application_review_event_application_id_fkey" FOREIGN KEY (application_id) REFERENCES supplier_application(id) ON DELETE RESTRICT
+    TABLE "supplier_application_revision" CONSTRAINT "supplier_application_revision_application_id_fkey" FOREIGN KEY (application_id) REFERENCES supplier_application(id) ON DELETE RESTRICT
+    TABLE "supplier_application_step" CONSTRAINT "supplier_application_step_application_id_fkey" FOREIGN KEY (application_id) REFERENCES supplier_application(id) ON DELETE RESTRICT
+
+=== supplier_application_attachment ===
+                                   Table "public.supplier_application_attachment"
+         Column         |           Type           | Collation | Nullable |                 Default                 
+------------------------+--------------------------+-----------+----------+-----------------------------------------
+ id                     | uuid                     |           | not null | gen_random_uuid()
+ application_id         | uuid                     |           | not null | 
+ revision_id            | uuid                     |           |          | 
+ step_code              | character varying(32)    |           | not null | 
+ storage_key            | text                     |           | not null | 
+ file_name              | character varying(255)   |           |          | 
+ mime_type              | character varying(160)   |           |          | 
+ file_size_bytes        | bigint                   |           |          | 
+ uploaded_by_account_id | uuid                     |           | not null | 
+ created_at             | timestamp with time zone |           | not null | now()
+ file_asset_id          | uuid                     |           |          | 
+ file_asset_version_id  | uuid                     |           |          | 
+ attachment_category    | character varying(40)    |           | not null | 'general'::character varying
+ attachment_status      | character varying(24)    |           | not null | 'pending_validation'::character varying
+ declared_mime_type     | character varying(160)   |           |          | 
+ detected_mime_type     | character varying(160)   |           |          | 
+ sha256                 | character varying(64)    |           |          | 
+ scan_status            | character varying(20)    |           | not null | 'pending'::character varying
+ verified_at            | timestamp with time zone |           |          | 
+ expires_at             | timestamp with time zone |           |          | 
+ deleted_at             | timestamp with time zone |           |          | 
+Indexes:
+    "supplier_application_attachment_pkey" PRIMARY KEY, btree (id)
+    "ix_supplier_application_attachment" btree (application_id, revision_id)
+    "ix_supplier_attachment_file_asset" btree (file_asset_id, file_asset_version_id)
+    "ix_supplier_attachment_status" btree (attachment_status, scan_status, created_at)
+    "uq_supplier_attachment_id_asset_version" UNIQUE CONSTRAINT, btree (id, file_asset_version_id)
+Check constraints:
+    "ck_supplier_attachment_asset_version_pair" CHECK ((file_asset_id IS NULL) = (file_asset_version_id IS NULL))
+    "ck_supplier_attachment_expiry" CHECK (expires_at IS NULL OR expires_at >= created_at)
+    "ck_supplier_attachment_scan_status" CHECK (scan_status::text = ANY (ARRAY['not_scanned'::character varying, 'pending'::character varying, 'clean'::character varying, 'infected'::character varying, 'error'::character varying, 'unknown'::character varying]::text[]))
+    "ck_supplier_attachment_sha256" CHECK (sha256 IS NULL OR sha256::text ~ '^[0-9a-f]{64}$'::text)
+    "ck_supplier_attachment_status" CHECK (attachment_status::text = ANY (ARRAY['pending_validation'::character varying, 'available'::character varying, 'quarantined'::character varying, 'rejected'::character varying, 'deleted'::character varying, 'legacy_unverified'::character varying]::text[]))
+    "supplier_application_attachment_file_size_bytes_check" CHECK (file_size_bytes IS NULL OR file_size_bytes >= 0)
+Foreign-key constraints:
+    "fk_supplier_application_attachment_uploader" FOREIGN KEY (uploaded_by_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    "fk_supplier_attachment_asset_version_pair" FOREIGN KEY (file_asset_version_id, file_asset_id) REFERENCES file_asset_version(id, file_asset_id) ON DELETE RESTRICT
+=== file_asset ===
+                                        Table "public.file_asset"
+         Column         |           Type           | Collation | Nullable |           Default            
+------------------------+--------------------------+-----------+----------+------------------------------
+ id                     | uuid                     |           | not null | gen_random_uuid()
+ storage_key            | text                     |           | not null | 
+ original_name          | character varying(255)   |           |          | 
+ mime_type              | character varying(160)   |           |          | 
+ byte_size              | bigint                   |           |          | 
+ sha256                 | character(64)            |           |          | 
+ uploaded_by_account_id | uuid                     |           | not null | 
+ ownership_scope        | character varying(24)    |           | not null | 
+ visibility             | character varying(24)    |           | not null | 'private'::character varying
+ created_at             | timestamp with time zone |           | not null | now()
+ archived_at            | timestamp with time zone |           |          | 
+Indexes:
+    "file_asset_pkey" PRIMARY KEY, btree (id)
+    "file_asset_storage_key_key" UNIQUE CONSTRAINT, btree (storage_key)
+    "ix_file_asset_scope" btree (ownership_scope, visibility, created_at DESC)
+Check constraints:
+    "ck_file_asset_ownership_scope" CHECK (ownership_scope::text = ANY (ARRAY['enterprise_owned'::character varying, 'applicant_owned'::character varying, 'operator_private'::character varying, 'platform_managed'::character varying, 'sourced_external'::character varying]::text[]))
+    "ck_file_asset_visibility" CHECK (visibility::text = ANY (ARRAY['private'::character varying, 'public'::character varying, 'restricted'::character varying, 'shared'::character varying, 'shared_with_operator'::character varying]::text[]))
+    "file_asset_byte_size_check" CHECK (byte_size IS NULL OR byte_size >= 0)
+Foreign-key constraints:
+    "fk_file_asset_uploader" FOREIGN KEY (uploaded_by_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+Referenced by:
+    TABLE "evidence_file" CONSTRAINT "evidence_file_file_asset_id_fkey" FOREIGN KEY (file_asset_id) REFERENCES file_asset(id) ON DELETE RESTRICT
+    TABLE "file_asset_relation" CONSTRAINT "file_asset_relation_file_asset_id_fkey" FOREIGN KEY (file_asset_id) REFERENCES file_asset(id) ON DELETE RESTRICT
+    TABLE "file_asset_version" CONSTRAINT "file_asset_version_file_asset_id_fkey" FOREIGN KEY (file_asset_id) REFERENCES file_asset(id) ON DELETE RESTRICT
+    TABLE "supplier_application_attachment" CONSTRAINT "fk_supplier_attachment_file_asset" FOREIGN KEY (file_asset_id) REFERENCES file_asset(id) ON DELETE RESTRICT
+    TABLE "site_capture_file" CONSTRAINT "site_capture_file_file_asset_id_fkey" FOREIGN KEY (file_asset_id) REFERENCES file_asset(id) ON DELETE RESTRICT
+
+=== file_asset_version ===
+                          Table "public.file_asset_version"
+    Column     |           Type           | Collation | Nullable |      Default      
+---------------+--------------------------+-----------+----------+-------------------
+ id            | uuid                     |           | not null | gen_random_uuid()
+ file_asset_id | uuid                     |           | not null | 
+ version_no    | integer                  |           | not null | 
+ storage_key   | text                     |           | not null | 
+ sha256        | character(64)            |           |          | 
+ byte_size     | bigint                   |           |          | 
+ created_at    | timestamp with time zone |           | not null | now()
+Indexes:
+    "file_asset_version_pkey" PRIMARY KEY, btree (id)
+    "file_asset_version_file_asset_id_version_no_key" UNIQUE CONSTRAINT, btree (file_asset_id, version_no)
+    "file_asset_version_storage_key_key" UNIQUE CONSTRAINT, btree (storage_key)
+    "uq_file_asset_version_id_asset" UNIQUE CONSTRAINT, btree (id, file_asset_id)
+Check constraints:
+    "file_asset_version_version_no_check" CHECK (version_no > 0)
+Foreign-key constraints:
+    "file_asset_version_file_asset_id_fkey" FOREIGN KEY (file_asset_id) REFERENCES file_asset(id) ON DELETE RESTRICT
+Referenced by:
+    TABLE "document_extraction" CONSTRAINT "document_extraction_file_asset_version_id_fkey" FOREIGN KEY (file_asset_version_id) REFERENCES file_asset_version(id) ON DELETE RESTRICT
+    TABLE "product_image" CONSTRAINT "fk_product_image_asset_version" FOREIGN KEY (file_asset_version_id, file_asset_id) REFERENCES file_asset_version(id, file_asset_id) ON DELETE RESTRICT
+    TABLE "supplier_application_attachment" CONSTRAINT "fk_supplier_attachment_asset_version_pair" FOREIGN KEY (file_asset_version_id, file_asset_id) REFERENCES file_asset_version(id, file_asset_id) ON DELETE RESTRICT
+    TABLE "supplier_application_attachment" CONSTRAINT "fk_supplier_attachment_file_asset_version" FOREIGN KEY (file_asset_version_id) REFERENCES file_asset_version(id) ON DELETE RESTRICT
+
+=== product_image ===
+                                Table "public.product_image"
+        Column         |           Type           | Collation | Nullable |      Default      
+-----------------------+--------------------------+-----------+----------+-------------------
+ id                    | uuid                     |           | not null | gen_random_uuid()
+ product_id            | uuid                     |           | not null | 
+ model_id              | uuid                     |           |          | 
+ variant_id            | uuid                     |           |          | 
+ storage_key           | text                     |           | not null | 
+ original_filename     | character varying(500)   |           |          | 
+ mime_type             | character varying(160)   |           | not null | 
+ size_bytes            | bigint                   |           |          | 
+ checksum_sha256       | character(64)            |           |          | 
+ caption               | character varying(300)   |           |          | 
+ sort_order            | integer                  |           | not null | 0
+ is_primary            | boolean                  |           | not null | false
+ created_at            | timestamp with time zone |           | not null | now()
+ enterprise_id         | uuid                     |           | not null | 
+ file_asset_id         | uuid                     |           | not null | 
+ file_asset_version_id | uuid                     |           | not null | 
+Indexes:
+    "product_image_pkey" PRIMARY KEY, btree (id)
+    "ix_product_image_file_asset" btree (file_asset_id, file_asset_version_id)
+    "ix_product_image_product" btree (product_id, sort_order)
+    "product_image_storage_key_key" UNIQUE CONSTRAINT, btree (storage_key)
+    "uq_product_image_file_asset" UNIQUE CONSTRAINT, btree (file_asset_id)
+    "uq_product_primary_image" UNIQUE, btree (product_id) WHERE is_primary = true
+Check constraints:
+    "product_image_check" CHECK (variant_id IS NULL OR model_id IS NOT NULL)
+    "product_image_checksum_sha256_check" CHECK (checksum_sha256 IS NULL OR checksum_sha256 ~ '^[0-9a-fA-F]{64}$'::text)
+    "product_image_size_bytes_check" CHECK (size_bytes IS NULL OR size_bytes > 0)
+Foreign-key constraints:
+    "fk_product_image_asset_version" FOREIGN KEY (file_asset_version_id, file_asset_id) REFERENCES file_asset_version(id, file_asset_id) ON DELETE RESTRICT
+    "fk_product_image_product_enterprise" FOREIGN KEY (product_id, enterprise_id) REFERENCES product(id, enterprise_id) ON DELETE RESTRICT
+    "product_image_model_id_product_id_fkey" FOREIGN KEY (model_id, product_id) REFERENCES product_model(id, product_id) ON DELETE RESTRICT
+    "product_image_product_id_fkey" FOREIGN KEY (product_id) REFERENCES product(id) ON DELETE RESTRICT
+    "product_image_variant_id_model_id_fkey" FOREIGN KEY (variant_id, model_id) REFERENCES product_variant(id, model_id) ON DELETE RESTRICT
+Triggers:
+    trg_validate_product_image_asset BEFORE INSERT OR UPDATE ON product_image FOR EACH ROW EXECUTE FUNCTION nomi_validate_product_image_asset()
+
+=== product_moq ===
+                               Table "public.product_moq"
+      Column      |           Type           | Collation | Nullable |      Default      
+------------------+--------------------------+-----------+----------+-------------------
+ id               | uuid                     |           | not null | gen_random_uuid()
+ product_id       | uuid                     |           | not null | 
+ model_id         | uuid                     |           |          | 
+ variant_id       | uuid                     |           |          | 
+ minimum_quantity | numeric(20,6)            |           | not null | 
+ unit_code        | character varying(48)    |           | not null | 
+ note             | character varying(500)   |           |          | 
+ created_at       | timestamp with time zone |           | not null | now()
+ updated_at       | timestamp with time zone |           | not null | now()
+Indexes:
+    "product_moq_pkey" PRIMARY KEY, btree (id)
+    "ix_product_moq_product" btree (product_id, model_id, variant_id)
+Check constraints:
+    "product_moq_check" CHECK (variant_id IS NULL OR model_id IS NOT NULL)
+    "product_moq_minimum_quantity_check" CHECK (minimum_quantity > 0::numeric)
+Foreign-key constraints:
+    "product_moq_model_id_product_id_fkey" FOREIGN KEY (model_id, product_id) REFERENCES product_model(id, product_id) ON DELETE RESTRICT
+    "product_moq_product_id_fkey" FOREIGN KEY (product_id) REFERENCES product(id) ON DELETE RESTRICT
+    "product_moq_variant_id_model_id_fkey" FOREIGN KEY (variant_id, model_id) REFERENCES product_variant(id, model_id) ON DELETE RESTRICT
+
+=== product_price_tier ===
+                                 Table "public.product_price_tier"
+      Column      |           Type           | Collation | Nullable |           Default            
+------------------+--------------------------+-----------+----------+------------------------------
+ id               | uuid                     |           | not null | gen_random_uuid()
+ product_id       | uuid                     |           | not null | 
+ model_id         | uuid                     |           |          | 
+ variant_id       | uuid                     |           |          | 
+ minimum_quantity | numeric(20,6)            |           | not null | 
+ maximum_quantity | numeric(20,6)            |           |          | 
+ currency_code    | character varying(3)     |           | not null | 
+ price_amount     | numeric(20,6)            |           | not null | 
+ price_unit_code  | character varying(48)    |           | not null | 
+ visibility_scope | character varying(24)    |           | not null | 'private'::character varying
+ valid_from       | date                     |           |          | 
+ valid_until      | date                     |           |          | 
+ created_at       | timestamp with time zone |           | not null | now()
+ updated_at       | timestamp with time zone |           | not null | now()
+Indexes:
+    "product_price_tier_pkey" PRIMARY KEY, btree (id)
+    "ix_product_price_tier_lookup" btree (product_id, model_id, variant_id, minimum_quantity)
+Check constraints:
+    "ck_product_price_tier_amount" CHECK (price_amount > 0::numeric)
+    "ck_product_price_tier_currency" CHECK (currency_code::text ~ '^[A-Z]{3}$'::text)
+    "ck_product_price_tier_minimum" CHECK (minimum_quantity > 0::numeric)
+    "ck_product_price_tier_range" CHECK (maximum_quantity IS NULL OR maximum_quantity >= minimum_quantity)
+    "ck_product_price_tier_validity" CHECK (valid_until IS NULL OR valid_from IS NULL OR valid_until >= valid_from)
+    "ck_product_price_tier_variant_model" CHECK (variant_id IS NULL OR model_id IS NOT NULL)
+    "ck_product_price_tier_visibility" CHECK (visibility_scope::text = ANY (ARRAY['private'::character varying, 'platform'::character varying, 'selected_partners'::character varying]::text[]))
+Foreign-key constraints:
+    "fk_product_price_tier_model_product" FOREIGN KEY (model_id, product_id) REFERENCES product_model(id, product_id) ON DELETE RESTRICT
+    "fk_product_price_tier_variant_model" FOREIGN KEY (variant_id, model_id) REFERENCES product_variant(id, model_id) ON DELETE RESTRICT
+    "product_price_tier_product_id_fkey" FOREIGN KEY (product_id) REFERENCES product(id) ON DELETE RESTRICT
+

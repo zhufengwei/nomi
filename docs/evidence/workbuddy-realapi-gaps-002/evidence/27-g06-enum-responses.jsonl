@@ -1,0 +1,8 @@
+{"case": "available_not_scanned", "attachment_scan": "available_not_scanned", "status": 409, "body": {"detail": "Image asset is awaiting the security scan"}, "expected": "awaiting_scan"}
+{"case": "available_error", "attachment_scan": "available_error", "status": 409, "body": {"detail": "Image asset scan status could not be confirmed"}, "expected": "scan_unknown"}
+{"case": "pending_validation", "attachment_scan": "pending_validation", "status": 409, "body": {"detail": "Only an image asset from this enterprise with a clean scan can be attached"}, "expected": "clean_scan_generic"}
+{"case": "deleted", "attachment_scan": "deleted", "status": 409, "body": {"detail": "Only an image asset from this enterprise with a clean scan can be attached"}, "expected": "clean_scan_generic"}
+{"case": "legacy_unverified", "attachment_scan": "legacy_unverified", "status": 409, "body": {"detail": "Only an image asset from this enterprise with a clean scan can be attached"}, "expected": "clean_scan_generic"}
+{"case": "available_infected", "attachment_scan": "available_infected", "status": 409, "body": {"detail": "Image asset was quarantined by the security scan"}, "expected": "quarantined"}
+{"case": "dual_rejected_infected", "attachment_scan": "dual_rejected_infected", "status": 409, "body": {"detail": "Image asset was quarantined by the security scan"}, "expected": "quarantined"}
+{"case": "dual_rejected_notscan", "attachment_scan": "dual_rejected_notscan", "status": 409, "body": {"detail": "Image asset was rejected by security validation"}, "expected": "rejected"}

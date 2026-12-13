@@ -1,0 +1,17 @@
+=== U1 目录产品详情 MOQ（真实 HTTP，角色 buyer/采购端）===
+--- LIST: GET /directory/products ---
+CMD: curl -H 'Authorization: Bearer [REDACTED]' http://127.0.0.1:18099/api/v1/directory/products
+{"items":[{"product_id":"e404374d-eb67-4373-a18a-ab7ebc44f81c","product_name":"WB MOQ Product","brand_name":"WB Test Brand","description":"isolated real-api fixture","primary_platform_category":null,"factories":[{"factory_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1","factory_name":"WB Test Own Factory","production_relation_type":"self_manufactured"}],"model_count":1},{"product_id":"b1add514-3d1c-4af0-95f8-04181e55ee2a","product_name":"WB partner-odm","brand_name":null,"description":null,"primary_platform_category":null,"factories":[{"factory_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2","factory_name":"WB Test Partner Factory","production_relation_type":"odm"}],"model_count":0},{"product_id":"4dd4beaf-0ea9-44f3-9579-5440147a77b9","product_name":"WB partner-oem","brand_name":null,"description":null,"primary_platform_category":null,"factories":[{"factory_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2","factory_name":"WB Test Partner Factory","production_relation_type":"oem"}],"model_count":0}],"total":3,"limit":20,"offset":0}
+HTTP_STATUS:200
+CURL_EXIT=0
+--- DETAIL: GET /directory/products/e404374d-eb67-4373-a18a-ab7ebc44f81c ---
+{"product_id":"e404374d-eb67-4373-a18a-ab7ebc44f81c","product_name":"WB MOQ Product","brand_name":"WB Test Brand","description":"isolated real-api fixture","enterprise":{"legal_name":"WB Test Supplier A","enterprise_id":"11111111-1111-4111-8111-111111111111"},"primary_platform_category":null,"factories":[{"factory_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1","factory_name":"WB Test Own Factory","production_relation_type":"self_manufactured"}],"models":[{"model_code":"M-1","model_name":"Model 1"}],"moqs":[{"model_id":null,"unit_code":"piece","variant_id":null,"minimum_quantity":100.0},{"model_id":null,"unit_code":"piece","variant_id":null,"minimum_quantity":500.0}]}
+HTTP_STATUS:200
+CURL_EXIT=0
+=== 响应字段静态断言 ===
+keys= ['brand_name', 'description', 'enterprise', 'factories', 'models', 'moqs', 'primary_platform_category', 'product_id', 'product_name']
+moqs= [{'model_id': None, 'unit_code': 'piece', 'variant_id': None, 'minimum_quantity': 100.0}, {'model_id': None, 'unit_code': 'piece', 'variant_id': None, 'minimum_quantity': 500.0}]
+has_price_field= False
+has_product_name= True
+ASSERT_MOQ_2= True
+ASSERT_NO_PRICE= True

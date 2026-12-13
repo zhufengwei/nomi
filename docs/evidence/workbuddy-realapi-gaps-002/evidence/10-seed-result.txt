@@ -1,0 +1,36 @@
+BEGIN
+INSERT 0 2
+INSERT 0 1
+INSERT 0 1
+INSERT 0 1
+INSERT 0 1
+INSERT 0 1
+INSERT 0 3
+INSERT 0 3
+INSERT 0 1
+INSERT 0 5
+INSERT 0 5
+INSERT 0 5
+COMMIT
+              t              | count 
+-----------------------------+-------
+ enterprise                  |     2
+ membership                  |     3
+ directory_profile           |     2
+ factory_profile             |     3
+ enterprise_factory_relation |     3
+ supplier_application        |     1
+ file_asset                  |     5
+ app_attachment              |     5
+(8 rows)
+
+=== 补充夹具：buyer 加入企业 B 为 viewer（仅隔离库）===
+INSERT 0 1
+              email               | membership_role | membership_status |     legal_name      
+----------------------------------+-----------------+-------------------+---------------------
+ buyer@wb-realapi-test.invalid    | viewer          | active            | WB Test Unrelated B
+ outsider@wb-realapi-test.invalid | owner           | active            | WB Test Unrelated B
+ supadmin@wb-realapi-test.invalid | owner           | active            | WB Test Supplier A
+ viewer@wb-realapi-test.invalid   | viewer          | active            | WB Test Supplier A
+(4 rows)
+

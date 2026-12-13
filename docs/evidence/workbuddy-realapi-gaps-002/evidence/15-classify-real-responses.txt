@@ -1,0 +1,9 @@
+awaiting | HTTP 409 | kind=awaiting_scan | level=info | text=图片正在等待安全扫描，扫描 clean 后才可绑定。 服务端原因：Image asset is awaiting the security scan
+quarantined | HTTP 409 | kind=quarantined | level=warning | text=图片已被安全扫描隔离，无法绑定；请到企业文件中心处理，不要重复提交。 服务端原因：Image asset was quarantined by the security scan
+rejected | HTTP 409 | kind=rejected | level=warning | text=图片未通过安全校验，无法绑定；请到企业文件中心处理，不要重复提交。 服务端原因：Image asset was rejected by security validation
+scan_unknown | HTTP 409 | kind=scan_unknown | level=warning | text=无法确认图片的安全扫描状态，请到企业文件中心核实后再操作。 服务端原因：Image asset scan status could not be confirmed
+REAL_RESPONSE_CLASSIFY_ASSERTIONS=4/4 PASS
+(node:13336) [MODULE_TYPELESS_PACKAGE_JSON] Warning: Module type of file:///<ISOLATED_ROOT>/frontend/src/lib/product-media-bind-error.ts is not specified and it doesn't parse as CommonJS.
+Reparsing as ES module because module syntax was detected. This incurs a performance overhead.
+To eliminate this warning, add "type": "module" to <ISOLATED_ROOT>\frontend\package.json.
+(Use `node --trace-warnings ...` to show where the warning was created)

@@ -1,0 +1,12 @@
+{
+  "kid": "wb-realapi-test-key-1",
+  "issuer": "https://wb-realapi-test.invalid/issuer",
+  "audience": "wb-realapi-audience",
+  "roles": [
+    "buyer",
+    "outsider",
+    "supplier_admin",
+    "unprivileged"
+  ],
+  "jwks": "C:\\Users\\001\\WorkBuddy\\2026-12-11-08-24-58\\wb-realapi-isolated\\test-oidc\\jwks.json"
+}

@@ -1,0 +1,12 @@
+CHROME_STDERR=[11676:39284:1213/135315.410:ERROR:chrome\browser\extensions\external_registry_loader_win.cc:147] Missing value path for key Software\Google\Chrome\Extensions\dngcpimnedloihjnnfngkgjoidhnaolf.
+[11676:39284:1213/135315.410:ERROR:chrome\browser\extensions\external_registry_loader_win.cc:147] Missing 
+U3_NO_AUTO_SELECTED=true
+U3_FACTORY_OPTIONS=["WB Test Other Factory · 其他关系","WB Test Own Factory · 自有工厂","WB Test Partner Factory · 合作工厂"]
+U3_PARTNER_NOTICE=true
+U3_RELATION_SELECT_RECT={"x":712.5,"y":605.28125,"w":572,"h":38}
+U3_PRODUCTION_RELATION_OPTIONS=["OEM（委托方品牌代工）","ODM（设计制造代工）","受托生产","授权生产","其他（企业申报）"]
+U3_HAS_ENTERPRISE_FACTORY_LABELS=true U3_FILTERS_SELF_MANUFACTURED=true U3_STILL_NOT_AUTO=true U3_PARTNER_NOTICE=true
+U3_PAGE_ASSERTIONS=PASS
+CAPTURED_NETWORK_EVENTS=14
+SCENARIO_RESULT=PASS
+CHROME_EXIT=1

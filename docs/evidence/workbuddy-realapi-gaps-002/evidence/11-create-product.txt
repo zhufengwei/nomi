@@ -1,0 +1,5 @@
+=== [真实 HTTP] POST /workbench/products ===
+CMD: curl -X POST http://127.0.0.1:18099/api/v1/workbench/products -H 'Authorization: Bearer [REDACTED]' -d @tests/create-product-1.json
+{"product_id":"e404374d-eb67-4373-a18a-ab7ebc44f81c"}
+HTTP_STATUS:201
+CURL_EXIT=0

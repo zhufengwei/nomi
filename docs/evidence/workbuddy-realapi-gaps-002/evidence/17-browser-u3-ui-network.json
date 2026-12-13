@@ -1,0 +1,100 @@
+[
+  {
+    "type": "request",
+    "requestId": "4752.56",
+    "method": "GET",
+    "url": "http://127.0.0.1:3119/api/backend/workbench/organizations"
+  },
+  {
+    "type": "response",
+    "requestId": "4752.56",
+    "status": 200,
+    "url": "http://127.0.0.1:3119/api/backend/workbench/organizations",
+    "mimeType": "application/json",
+    "body": "{\"items\":[{\"enterprise_id\":\"11111111-1111-4111-8111-111111111111\",\"legal_name\":\"WB Test Supplier A\",\"membership_role\":\"owner\",\"business_types\":\"\",\"factory_count\":3}]}"
+  },
+  {
+    "type": "request",
+    "requestId": "4752.57",
+    "method": "GET",
+    "url": "http://127.0.0.1:3119/api/backend/workbench/enterprise-product-capabilities?enterprise_id=11111111-1111-4111-8111-111111111111"
+  },
+  {
+    "type": "request",
+    "requestId": "4752.58",
+    "method": "GET",
+    "url": "http://127.0.0.1:3119/api/backend/workbench/product-categories?scheme_code=NOMI&scheme_version=v1"
+  },
+  {
+    "type": "request",
+    "requestId": "4752.59",
+    "method": "GET",
+    "url": "http://127.0.0.1:3119/api/backend/workbench/products?enterprise_id=11111111-1111-4111-8111-111111111111"
+  },
+  {
+    "type": "request",
+    "requestId": "4752.60",
+    "method": "GET",
+    "url": "http://127.0.0.1:3119/api/backend/workbench/factories?enterprise_id=11111111-1111-4111-8111-111111111111"
+  },
+  {
+    "type": "request",
+    "requestId": "4752.61",
+    "method": "GET",
+    "url": "http://127.0.0.1:3119/api/backend/platform/supplier-applications?limit=1"
+  },
+  {
+    "type": "response",
+    "requestId": "4752.57",
+    "status": 200,
+    "url": "http://127.0.0.1:3119/api/backend/workbench/enterprise-product-capabilities?enterprise_id=11111111-1111-4111-8111-111111111111",
+    "mimeType": "application/json",
+    "body": "{\"items\":[]}"
+  },
+  {
+    "type": "response",
+    "requestId": "4752.58",
+    "status": 200,
+    "url": "http://127.0.0.1:3119/api/backend/workbench/product-categories?scheme_code=NOMI&scheme_version=v1",
+    "mimeType": "application/json",
+    "body": "{\"scheme_code\":\"NOMI\",\"scheme_version\":\"v1\",\"items\":[]}"
+  },
+  {
+    "type": "response",
+    "requestId": "4752.59",
+    "status": 200,
+    "url": "http://127.0.0.1:3119/api/backend/workbench/products?enterprise_id=11111111-1111-4111-8111-111111111111",
+    "mimeType": "application/json",
+    "body": "{\"items\":[{\"product_id\":\"b1add514-3d1c-4af0-95f8-04181e55ee2a\",\"product_name\":\"WB partner-odm\",\"description\":null,\"material\":null,\"brand_name\":null,\"created_at\":\"2026-12-13T05:40:19.791702Z\",\"updated_at\":\"2026-12-13T05:40:19.791702Z\",\"category_name\":null,\"factories\":[{\"factory_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2\",\"factory_name\":\"WB Test Partner Factory\",\"production_relation_type\":\"odm\"}],\"model_count\":0,\"image_count\":0,\"moq_count\":0,\"price_tier_count\":0},{\"product_id\":\"4dd4beaf-0ea9-44f3-9579-5440147a77b9\",\"product_name\":\"WB partner-oem\",\"description\":null,\"material\":null,\"brand_name\":null,\"created_at\":\"2026-12-13T05:40:19.480990Z\",\"updated_at\":\"2026-12-13T05:40:19.480990Z\",\"category_name\":null,\"factories\":[{\"factory_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2\",\"factory_name\":\"WB Test Partner Factory\",\"production_relation_type\":\"oem\"}],\"model_count\":0,\"image_count\":0,\"moq_count\":0,\"price_tier_count\":0},{\"product_id\":\"e404374d-eb67-4373-a18a-ab7ebc44f81c\",\"product_name\":\"WB MOQ Product\",\"description\":\"isolated real-api fixture\",\"material\":\"cotton\",\"brand_name\":\"WB Test Brand\",\"created_at\":\"2026-12-13T05:40:11.450720Z\",\"updated_at\":\"2026-12-13T05:40:11.450720Z\",\"category_name\":\"WB Test Category\",\"factories\":[{\"factory_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1\",\"factory_name\":\"WB Test Own Factory\",\"production_relation_type\":\"self_manufactured\"}],\"model_count\":1,\"image_count\":1,\"moq_count\":2,\"price_tier_count\":1}]}"
+  },
+  {
+    "type": "response",
+    "requestId": "4752.60",
+    "status": 200,
+    "url": "http://127.0.0.1:3119/api/backend/workbench/factories?enterprise_id=11111111-1111-4111-8111-111111111111",
+    "mimeType": "application/json",
+    "body": "{\"items\":[{\"factory_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3\",\"profile_name\":\"WB Test Other Factory\",\"profile_description\":null,\"profile_status\":\"active\",\"relation_type\":\"other\",\"facilities\":[],\"equipment_count\":0,\"capacity_record_count\":0},{\"factory_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1\",\"profile_name\":\"WB Test Own Factory\",\"profile_description\":null,\"profile_status\":\"active\",\"relation_type\":\"owner\",\"facilities\":[],\"equipment_count\":0,\"capacity_record_count\":0},{\"factory_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2\",\"profile_name\":\"WB Test Partner Factory\",\"profile_description\":null,\"profile_status\":\"active\",\"relation_type\":\"partner\",\"facilities\":[],\"equipment_count\":0,\"capacity_record_count\":0}]}"
+  },
+  {
+    "type": "response",
+    "requestId": "4752.61",
+    "status": 403,
+    "url": "http://127.0.0.1:3119/api/backend/platform/supplier-applications?limit=1",
+    "mimeType": "application/json",
+    "body": "{\"detail\":\"Required platform permission is not assigned\"}"
+  },
+  {
+    "type": "request",
+    "requestId": "4752.62",
+    "method": "GET",
+    "url": "http://127.0.0.1:3119/api/backend/workbench/factories?enterprise_id=11111111-1111-4111-8111-111111111111"
+  },
+  {
+    "type": "response",
+    "requestId": "4752.62",
+    "status": 200,
+    "url": "http://127.0.0.1:3119/api/backend/workbench/factories?enterprise_id=11111111-1111-4111-8111-111111111111",
+    "mimeType": "application/json",
+    "body": "{\"items\":[{\"factory_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3\",\"profile_name\":\"WB Test Other Factory\",\"profile_description\":null,\"profile_status\":\"active\",\"relation_type\":\"other\",\"facilities\":[],\"equipment_count\":0,\"capacity_record_count\":0},{\"factory_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1\",\"profile_name\":\"WB Test Own Factory\",\"profile_description\":null,\"profile_status\":\"active\",\"relation_type\":\"owner\",\"facilities\":[],\"equipment_count\":0,\"capacity_record_count\":0},{\"factory_id\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2\",\"profile_name\":\"WB Test Partner Factory\",\"profile_description\":null,\"profile_status\":\"active\",\"relation_type\":\"partner\",\"facilities\":[],\"equipment_count\":0,\"capacity_record_count\":0}]}"
+  }
+]

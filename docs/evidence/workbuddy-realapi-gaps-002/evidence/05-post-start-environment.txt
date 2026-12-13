@@ -1,0 +1,102 @@
+# 启动后环境清单
+记录时间(UTC): 2026-12-13T05:38:16Z
+
+## A. 全部容器
+wb-realapi-api|Up 15 seconds (healthy)|127.0.0.1:18099->8000/tcp|compose=wb-realapi-20261213
+wb-realapi-db-grants|Exited (0) 15 seconds ago||compose=wb-realapi-20261213
+wb-realapi-migrate|Exited (0) 16 seconds ago||compose=wb-realapi-20261213
+wb-realapi-db-roles|Exited (0) 18 seconds ago||compose=wb-realapi-20261213
+wb-realapi-pg|Up 24 seconds (healthy)|127.0.0.1:15460->5432/tcp|compose=wb-realapi-20261213
+wb-realapi-jwks|Up 24 seconds (healthy)||compose=wb-realapi-20261213
+nomi-fullstack-pg|Exited (255) 2 hours ago|127.0.0.1:54461->5432/tcp|compose=
+nomi-e2e-postgres|Up About an hour (healthy)|0.0.0.0:15439->5432/tcp, [::]:15439->5432/tcp|compose=nomi-e2e-pr6
+compose-rc-test-x-1|Exited (3) 2 days ago||compose=compose-rc-test
+claude-own033-probe|Exited (255) 31 hours ago|127.0.0.1:15433->5432/tcp|compose=
+nomi-supplier-migrate|Exited (0) 2 days ago||compose=nomi-supplier
+nomi-supplier-db-roles|Exited (0) 2 days ago||compose=nomi-supplier
+nomi-supplier-postgres|Up About an hour (healthy)|0.0.0.0:5437->5432/tcp, [::]:5437->5432/tcp|compose=nomi-supplier
+nomi-pr2-postgres|Exited (255) 31 hours ago|0.0.0.0:5436->5432/tcp|compose=
+gbn-postgres|Up About an hour (healthy)|127.0.0.1:5432->5432/tcp, [::1]:5432->5432/tcp|compose=gbn
+wgos-redis|Up About an hour|0.0.0.0:6379->6379/tcp, [::]:6379->6379/tcp|compose=
+wgos-iam-db|Up About an hour|0.0.0.0:5434->5432/tcp, [::]:5434->5432/tcp|compose=
+
+## B. 命名卷
+gbn_postgres_data
+nomi-e2e-pr6_nomi_supplier_postgres_data
+nomi-supplier_nomi_supplier_postgres_data
+wb_realapi_20261213_pg_data
+
+## C. 网络
+bridge
+compose-rc-test_default
+gbn_default
+host
+nomi-e2e-pr6_default
+nomi-supplier_default
+none
+wb-realapi-20261213_default
+
+## D. 监听端口
+0.0.0.0:135
+0.0.0.0:15439
+0.0.0.0:3389
+0.0.0.0:445
+0.0.0.0:49664
+0.0.0.0:49665
+0.0.0.0:49666
+0.0.0.0:49667
+0.0.0.0:49668
+0.0.0.0:49669
+0.0.0.0:49700
+0.0.0.0:5040
+0.0.0.0:5434
+0.0.0.0:5437
+0.0.0.0:6379
+0.0.0.0:7680
+0.0.0.0:8080
+127.0.0.1:14013
+127.0.0.1:14016
+127.0.0.1:14019
+127.0.0.1:14022
+127.0.0.1:14023
+127.0.0.1:15460
+127.0.0.1:15721
+127.0.0.1:17960
+127.0.0.1:18099
+127.0.0.1:18488
+127.0.0.1:39099
+127.0.0.1:39140
+127.0.0.1:49853
+127.0.0.1:53362
+127.0.0.1:5432
+127.0.0.1:55721
+127.0.0.1:55722
+127.0.0.1:55724
+127.0.0.1:56932
+127.0.0.1:59703
+127.0.0.1:59858
+127.0.0.1:63505
+127.0.0.1:63533
+172.27.32.1:139
+192.168.100.166:139
+[::1]:15439
+[::1]:5432
+[::1]:5434
+[::1]:5437
+[::1]:6379
+[::]:135
+[::]:15439
+[::]:3389
+[::]:445
+[::]:49664
+[::]:49665
+[::]:49666
+[::]:49667
+[::]:49668
+[::]:49669
+[::]:49700
+[::]:5434
+[::]:5437
+[::]:6379
+[::]:7680
+[::]:8080

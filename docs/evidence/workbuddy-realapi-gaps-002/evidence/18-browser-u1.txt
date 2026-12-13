@@ -1,0 +1,12 @@
+DEBUG_NET=[{"type":"request","requestId":"42224.50","method":"GET","url":"http://127.0.0.1:3119/api/backend/workbench/organizations"},{"type":"response","requestId":"42224.50","status":200,"url":"http://127.0.0.1:3119/api/backend/workbench/organizations","mimeType":"application/json"},{"type":"request","requestId":"42224.51","method":"GET","url":"http://127.0.0.1:3119/api/backend/platform/supplier-applications?limit=1"},{"type":"response","requestId":"42224.51","status":403,"url":"http://127.0.0.1:3119/api/backend/platform/supplier-applications?limit=1","mimeType":"application/json"}]
+TYPE_QUERY=ok
+CLICK_SEARCH=ok
+SEARCH_ROWS=["WB Test Supplier A\nWB Test Supplier A\n\t企业\t企业未披露\t—\t\n企业资料","WB Test Unrelated B\nWB Test Unrelated B\n\t企业\t企业未披露\t—\t\n企业资料","WB Test Other Factory\nWB Test Supplier A\n\t工厂\t企业未披露\tfactory\t\n企业资料","WB Test Own Factory\nWB Test Supplier A\n\t工厂\t企业未披露\tfactory\t\n企业资料","WB Test Partner Factory\nWB Test Supplier A\n\t工厂\t企业未披露\tfactory\t\n企业资料","WB MOQ Product\nWB Test Supplier A\n\t产品\t企业未披露\tproduct\t\n企业资料\n产品详情","WB partner-odm\nWB Test Supplier A\n\t产品\t企业未披露\tproduct\t\n企业资料\n产品详情","WB partner-oem\nWB Test Supplier A\n\t产品\t企业未披露\tproduct\t\n企业资料\n产品详情"]
+BUTTONS=["入库申请","WB Test Buyer\nviewer","搜 索","企业资料","企业资料","企业资料","企业资料","企业资料","企业资料","产品详情","企业资料","产品详情","企业资料","产品详情"]
+CLICK_PRODUCT_DETAIL=ok
+DRAWER_TEXT="WB MOQ Product\n产品名称\tWB MOQ Product\n品牌\tWB Test Brand\n所属企业\tWB Test Supplier A\n平台主分类\t未关联\n最小起订量（MOQ）\n最小起订量 100 piece\n最小起订量 500 piece\n披露的生产工厂\nWB Test Own Factory企业自行生产\n产品对外档案只展示最小起订量（MOQ），不展示阶梯价格或企业内部商业条款。 本页数据来自采购目录产品详情接口，只展示平台目录已披露字段。"
+ASSERT_MOQ_100=true ASSERT_MOQ_500=true ASSERT_NO_PRICE_DATA=true ASSERT_DISCLOSURE_NOTICE=true
+U1_PAGE_ASSERTIONS=PASS
+CAPTURED_NETWORK_EVENTS=8
+SCENARIO_RESULT=PASS
+CHROME_EXIT=1

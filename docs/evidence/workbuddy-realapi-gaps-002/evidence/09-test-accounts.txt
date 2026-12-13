@@ -1,0 +1,13 @@
+=== 通过真实 HTTP 创建测试账号（auth/me 自动落库）===
+--- buyer ---
+{"id":"abce31be-5a43-4860-8da8-5b8b1932520f","email":"buyer@wb-realapi-test.invalid","display_name":"WB Test Buyer","account_status":"active"}
+HTTP_STATUS:200
+--- supplier_admin ---
+{"id":"5051d15f-db03-4cba-8e46-cb254a357e51","email":"supadmin@wb-realapi-test.invalid","display_name":"WB Test Supplier Admin","account_status":"active"}
+HTTP_STATUS:200
+--- outsider ---
+{"id":"8d78beea-901c-478a-91ce-5683c232e381","email":"outsider@wb-realapi-test.invalid","display_name":"WB Test Outsider","account_status":"active"}
+HTTP_STATUS:200
+--- unprivileged ---
+{"id":"8ce865cf-e286-4c55-b762-0c90461ec673","email":"viewer@wb-realapi-test.invalid","display_name":"WB Test Viewer","account_status":"active"}
+HTTP_STATUS:200

@@ -1,0 +1,95 @@
+# 隔离证明 — 启动前现有环境清单
+记录时间(UTC): 2026-12-13T05:29:18Z
+
+## A. 现有容器
+nomi-fullstack-pg|postgres:16-alpine|Exited (255) 2 hours ago|127.0.0.1:54461->5432/tcp|compose=
+nomi-e2e-postgres|postgres:16-alpine|Up About an hour (healthy)|0.0.0.0:15439->5432/tcp, [::]:15439->5432/tcp|compose=nomi-e2e-pr6
+compose-rc-test-x-1|postgres:16-alpine|Exited (3) 2 days ago||compose=compose-rc-test
+claude-own033-probe|postgres:16-alpine|Exited (255) 31 hours ago|127.0.0.1:15433->5432/tcp|compose=
+nomi-supplier-migrate|nomi-supplier-migrate|Exited (0) 2 days ago||compose=nomi-supplier
+nomi-supplier-db-roles|postgres:16-alpine|Exited (0) 2 days ago||compose=nomi-supplier
+nomi-supplier-postgres|postgres:16-alpine|Up About an hour (healthy)|0.0.0.0:5437->5432/tcp, [::]:5437->5432/tcp|compose=nomi-supplier
+nomi-pr2-postgres|postgres:16-alpine|Exited (255) 31 hours ago|0.0.0.0:5436->5432/tcp|compose=
+gbn-postgres|postgres:16-alpine|Up About an hour (healthy)|127.0.0.1:5432->5432/tcp, [::1]:5432->5432/tcp|compose=gbn
+wgos-redis|redis:7-alpine|Up About an hour|0.0.0.0:6379->6379/tcp, [::]:6379->6379/tcp|compose=
+wgos-iam-db|postgres:16-alpine|Up About an hour|0.0.0.0:5434->5432/tcp, [::]:5434->5432/tcp|compose=
+
+## B. 现有卷（命名卷）
+gbn_postgres_data
+nomi-e2e-pr6_nomi_supplier_postgres_data
+nomi-supplier_nomi_supplier_postgres_data
+
+## C. 现有网络
+bridge
+compose-rc-test_default
+gbn_default
+host
+nomi-e2e-pr6_default
+nomi-supplier_default
+none
+
+## D. 现有 compose 项目
+[{"Name":"compose-rc-test","Status":"exited(1)","ConfigFiles":"C:\\Users\\001\\AppData\\Local\\Temp\\compose-rc-test\\docker-compose.yml"},{"Name":"gbn","Status":"running(1)","ConfigFiles":"D:\\global-business-network\\infrastructure\\docker\\docker-compose.yml"},{"Name":"nomi-e2e-pr6","Status":"running(1)","ConfigFiles":"C:\\Users\\001\\WorkBuddy\\2026-12-11-08-24-58\\nomi-e2e-pr6\\docker-compose.yml,C:\\Users\\001\\WorkBuddy\\2026-12-11-08-24-58\\e2e\\docker-compose.e2e.yml"},{"Name":"nomi-supplier","Status":"exited(2), running(1)","ConfigFiles":"D:\\nomi-pr2-db-audit\\docker-compose.yml"}]
+
+## E. 主机监听端口
+0.0.0.0:135
+0.0.0.0:15439
+0.0.0.0:3389
+0.0.0.0:445
+0.0.0.0:49664
+0.0.0.0:49665
+0.0.0.0:49666
+0.0.0.0:49667
+0.0.0.0:49668
+0.0.0.0:49669
+0.0.0.0:49700
+0.0.0.0:5040
+0.0.0.0:5434
+0.0.0.0:5437
+0.0.0.0:6379
+0.0.0.0:7680
+0.0.0.0:8080
+127.0.0.1:14013
+127.0.0.1:14016
+127.0.0.1:14019
+127.0.0.1:14022
+127.0.0.1:14023
+127.0.0.1:15721
+127.0.0.1:17960
+127.0.0.1:18488
+127.0.0.1:39099
+127.0.0.1:39140
+127.0.0.1:49853
+127.0.0.1:53362
+127.0.0.1:5432
+127.0.0.1:55721
+127.0.0.1:55722
+127.0.0.1:55724
+127.0.0.1:56932
+127.0.0.1:59703
+127.0.0.1:59858
+127.0.0.1:63505
+127.0.0.1:63533
+172.27.32.1:139
+192.168.100.166:139
+[::1]:15439
+[::1]:5432
+[::1]:5434
+[::1]:5437
+[::1]:6379
+[::]:135
+[::]:15439
+[::]:3389
+[::]:445
+[::]:49664
+[::]:49665
+[::]:49666
+[::]:49667
+[::]:49668
+[::]:49669
+[::]:49700
+[::]:5434
+[::]:5437
+[::]:6379
+[::]:7680
+[::]:8080

@@ -1,0 +1,20 @@
+owner    + self_manufactured      | create=201 expected=201 persisted=['self_manufactured'] pass=True
+owner    + oem                    | create=201 expected=201 persisted=['oem'] pass=True
+owner    + odm                    | create=201 expected=201 persisted=['odm'] pass=True
+owner    + contract_manufactured  | create=201 expected=201 persisted=['contract_manufactured'] pass=True
+owner    + authorized_production  | create=201 expected=201 persisted=['authorized_production'] pass=True
+owner    + other                  | create=201 expected=201 persisted=['other'] pass=True
+partner  + self_manufactured      | create=422 expected=422 persisted=- pass=True
+partner  + oem                    | create=201 expected=201 persisted=['oem'] pass=True
+partner  + odm                    | create=201 expected=201 persisted=['odm'] pass=True
+partner  + contract_manufactured  | create=201 expected=201 persisted=['contract_manufactured'] pass=True
+partner  + authorized_production  | create=201 expected=201 persisted=['authorized_production'] pass=True
+partner  + other                  | create=201 expected=201 persisted=['other'] pass=True
+other    + self_manufactured      | create=422 expected=422 persisted=- pass=True
+other    + oem                    | create=201 expected=201 persisted=['oem'] pass=True
+other    + odm                    | create=201 expected=201 persisted=['odm'] pass=True
+other    + contract_manufactured  | create=201 expected=201 persisted=['contract_manufactured'] pass=True
+other    + authorized_production  | create=201 expected=201 persisted=['authorized_production'] pass=True
+other    + other                  | create=201 expected=201 persisted=['other'] pass=True
+G08_MATRIX_ASSERTIONS=18/18 PASS
+STATUS_201=16 STATUS_422=2

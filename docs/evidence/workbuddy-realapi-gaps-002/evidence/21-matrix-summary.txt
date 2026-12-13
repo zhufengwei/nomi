@@ -1,0 +1,105 @@
+WORKBUDDY-NOMI-PHASE1-REAL-API-INTEGRATION-001 — 真实 API 联调矩阵汇总
+记录时间(UTC): 2026-12-13T05:55:00Z
+环境: 隔离 compose 项目 wb-realapi-20261213；PG16.15 容器 wb-realapi-pg:15460；库 wb_realapi_test；
+      后端 wb-realapi-api:18099（uvicorn）；前端 Next start :3119（NOMI_API_BASE_URL=http://127.0.0.1:18099）；
+      测试 OIDC wb-realapi-jwks:8100（仅隔离网络内）。全部非生产，未连任何现有业务库。
+
+代码组合（git archive 导出到独立目录，未改任何已验收分支）:
+  backend  = 3105762ba4f22d5ebb73f50e0779b9dccdb3c8cd (PR #35)
+  frontend = 7f37eefe7e5becca3e6159009b7ee767c4e2a041 (PR #37, base #27 d1d46cfd54dceacfa439aa0145b7de2b62a6d756)
+
+隔离证明:
+  00-baseline-environment.txt     启动前容器/卷/网络/端口/compose 项目清单
+  01-isolation-crosscheck.txt     16 项交叉检查 CROSSCHECK_RESULT=PASS
+  04-compose-config-redacted.yml  脱敏后的 compose 解析配置（项目/容器/端口/卷/DB/OIDC）
+  05-post-start-environment.txt   启动后对比：原有条目全部保留且状态未变，仅新增 wb-realapi-* / 15460 / 18099
+  06-isolated-db-tables.txt       112 张表
+  alembic upgrade head 只经 wb-realapi-migrate 的 DATABASE_URL=...@postgres:5432/wb_realapi_test 执行；
+  退出码 0；隔离库 alembic_version=0028_factory_oem_capability；db-roles / db-grants 退出码均 0。
+
+测试账号（均由隔离 test-OIDC RSA key 签发 RS256 JWT，经真实后端 JWKS 校验；证据 09）:
+  buyer            WB Test Buyer           采购端，企业 B viewer
+  supplier_admin   WB Test Supplier Admin  企业 A owner（writer）
+  outsider         WB Test Outsider        企业 B owner（无关企业）
+  unprivileged     WB Test Viewer          企业 A viewer（无权成员）
+
+测试数据（仅隔离库，证据 10）:
+  enterprise 2 / membership 4 / directory_profile 2 / factory_profile 3 /
+  enterprise_factory_relation 3 (owner,partner,other) / supplier_application 1 /
+  file_asset 5 / supplier_application_attachment 5（四类扫描状态 + clean）
+  产品 3 个、MOQ 2 条、价格阶梯 1 条、图片 1 张均由**真实 HTTP API** 创建（非 SQL 注入）。
+
+U1 目录产品详情 MOQ（证据 13 / 17-browser-u1-network.json / 18）:
+  buyer GET /api/v1/directory/products                      → 200，列表不含 moqs（仅 model_count 等摘要）
+  buyer GET /api/v1/directory/products/{id}                → 200，moqs=[100 piece, 500 piece]，无价格字段
+  浏览器: 采购搜索页输入 "WB" → 搜索 → 点 "WB MOQ Product" 行「产品详情」→
+          抽屉渲染「最小起订量（MOQ）/ 最小起订量 100 piece / 最小起订量 500 piece」；
+          断言无 12.5 / CNY / ¥ / price_amount / price_tier 数据；含「不展示阶梯价格」披露说明。
+  捕获真实网络: GET /api/backend/directory/products/{id} 200，响应体含 moqs。
+  U1_PAGE_ASSERTIONS=PASS
+
+U2 媒体扫描状态（证据 14 / 15 / 17-browser-u2-ui-network.json / 19）:
+  supplier_admin POST /workbench/products/{id}/images，五组真实 HTTP：
+    awaiting     → 409 "Image asset is awaiting the security scan"
+    quarantined  → 409 "Image asset was quarantined by the security scan"
+    rejected     → 409 "Image asset was rejected by security validation"
+    scan_unknown → 409 "Image asset scan status could not be confirmed"
+    clean        → 201 绑定成功（image_id=adde787a...）
+  前端真实模块 product-media-bind-error.ts 对这 4 个真实响应分类（4/4 PASS）：
+    只有 awaiting_scan 文案含「等待安全扫描」且 level=info；quarantined/rejected/scan_unknown
+    不出现「等待扫描/重试绑定」、均带服务端原因；MEDIA_BIND_RETRY_ENABLED=false。
+  浏览器代理链路复验 quarantined：POST /api/backend/.../images → 409 同一 detail（19）。
+
+U3 合作工厂生产关系（证据 12 / 20）:
+  真实 HTTP（supplier_admin/owner）:
+    partner + self_manufactured → 422 "A partner or other factory relation cannot be declared as self_manufactured; choose the actual production relation"
+    other   + self_manufactured → 422 同上
+    partner + oem               → 201
+    partner + odm               → 201
+  浏览器页面断言（产品中心「新建产品」弹窗，U3_PAGE_ASSERTIONS=PASS）:
+    生产关系默认未自动选中（placeholder「请按实际申报选择，系统不会自动推导」）；
+    工厂下拉显示企业—工厂关系标签（自有工厂/合作工厂/其他关系）；
+    选 partner 工厂后出现 PARTNER_RELATION_NOTICE，生产关系仍未自动选择；
+    生产关系下拉 5 项均为真实枚举（OEM/ODM/受托生产/授权生产/其他），
+    已过滤「企业自行生产」；无自动推导 OEM/ODM/自有工厂。
+
+U4 权限与租户（证据 16，均为服务端 HTTP 证据，非 UI 隐藏）:
+  owner 读企业 A 产品详情（带 enterprise_id）→ 200（含 moqs / price_tiers / images，工作台内部）
+  无关企业 B owner 读企业 A 工作台产品       → 403 "Active enterprise membership required"
+  采购 buyer 读企业 A 工作台产品             → 403 同上
+  企业 A viewer 创建产品                     → 403 "Enterprise editor membership required"
+  企业 B owner 写企业 A 产品                 → 403 "Active enterprise membership required"
+  说明：采购目录 GET /directory/products/{id} 是设计上的跨企业公开只读端点；
+        工作台数据仍按企业成员关系隔离（403），目录响应只含白名单字段、不含价格。
+
+U5 失败路径（证据 16 / 19）:
+  401 无 token                     → "Bearer identity token required"
+  401 无效 JWT                     → "Unable to verify identity token"
+  403 / 404 目录不存在产品         → "Product not found in directory"
+  409 重复绑定同一 clean 资产      → "This image asset is already attached to a product"
+  422 factory_relations 空数组     → pydantic 结构化 detail（数组，非堆栈）
+  422 工厂不属于当前企业           → "Every producing factory must belong to this enterprise"
+  422 partner/other + self_manufactured → 见 U3
+  422 缺 enterprise_id query       → pydantic 结构化 detail（补正见 16 末尾）
+  前端对结构化 422 detail 回退通用文案，未泄漏堆栈或跨租户数据（apiErrorServerDetail 模块）。
+
+统计:
+  真实 HTTP 请求 29 次（curl 证据中 HTTP_STATUS 行）：200×7 / 201×4 / 401×2 / 403×4 / 404×1 / 409×5 / 422×6；
+  全部 curl 退出码 0。
+  前端契约模块真实响应断言 4/4 PASS；浏览器场景 3 个（u1 / u2-ui / u3-ui）均 SCENARIO_RESULT=PASS；
+  捕获浏览器网络事件 8 + 14 + 14 条（17-browser-*-network.json，含响应体）。
+  命令退出码：crosscheck=0、compose config=0、compose up -d --build=0、alembic migrate=0、
+  db-roles=0、db-grants=0、seed=0（首次因 VALUES uuid 类型回滚，修正后成功）、
+  next build --webpack=0、classify-real-responses=0、browser u1/u2-ui/u3-ui=0。
+
+严格区分:
+  真实 API 联调 = 上述 curl + 浏览器代理链路（后端为真实 FastAPI + 隔离 PG16，非 mock）。
+  本机 mock E2E（frontend/e2e/mock-server.mjs）本轮**未运行**，不作为本报告结论。
+  GitHub Actions / CI E2E 本轮**未运行**；PG16 容器仅用于隔离库迁移与夹具，未跑后端 pytest 套件。
+  headless Chrome 仅用于页面断言与网络捕获；真机/读屏器未测。
+
+NOT RUN / 残留风险:
+  - 浏览器 OIDC 授权码交互（用测试夹具直接写入 nomi_id_token；token 本身经真实后端 JWKS 校验）。
+  - 完整 UI 上传 intent → 扫描回调 → 绑定失败文案的页面级点击链路（U2 页面级仅覆盖代理 409 + 前端契约模块分类）。
+  - 后端 pytest / 隔离 PG16 迁移链 guard 测试、CI E2E、真实设备/读屏器、生产部署/迁移/数据操作（全部禁止且未执行）。
+  - PR #35 / #27 / #37 均未改；PR #37 保持 Draft；未合并、未部署、未操作生产数据。

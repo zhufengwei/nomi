@@ -1,0 +1,47 @@
+# GAPS-002 PREFLIGHT EVIDENCE
+UTC: 2026-12-13T07:12:31Z
+TASK: WORKBUDDY-NOMI-PHASE1-REAL-API-GAPS-002
+
+## A. PR API head_sha (authoritative)
+PR #35 head=3105762ba4f22d5ebb73f50e0779b9dccdb3c8cd base=6ea90eb5a1194d3c2b8f205aa46f535512b505bd state=open draft=true
+PR #27 head=d1d46cfd54dceacfa439aa0145b7de2b62a6d756 base=f727de792813f8965cb000e44f64aa4eab533547 state=open draft=true
+PR #37 head=7f37eefe7e5becca3e6159009b7ee767c4e2a041 base=d1d46cfd54dceacfa439aa0145b7de2b62a6d756 state=open draft=true
+
+## B. PR #37 body legacy SHA (drift notice)
+- **精确 HEAD:** `38157ca4c48bc24b42c27e83608066b5a54345e6`；**父提交 / 起点:** `d1d46cfd54dceacfa439aa0145b7de2b62a6d756`（PR #27 HEAD）
+
+## C. CI runs (exact head_sha)
+run 49067450243 [Backend CI] status=completed conclusion=success sha=3105762ba4f22d5ebb73f50e0779b9dccdb3c8cd
+run 49067467528 [Backend CI] status=completed conclusion=success sha=3105762ba4f22d5ebb73f50e0779b9dccdb3c8cd
+run 49070706967 [Frontend CI] status=completed conclusion=success sha=7f37eefe7e5becca3e6159009b7ee767c4e2a041
+
+## D. Source git state (nomi-push, read-only)
+branch=design/upload-lifecycle-acceptance-spec-v1
+HEAD=c24b927533b6c61b254db5f12eb9494967bb63a3
+dirty_files=0
+branch_27=d1d46cfd54dceacfa439aa0145b7de2b62a6d756
+branch_37=7f37eefe7e5becca3e6159009b7ee767c4e2a041
+
+## E. Isolated env (read-only)
+code_combination:
+  backend = 3105762ba4f22d5ebb73f50e0779b9dccdb3c8cd (PR #35)
+  frontend = 7f37eefe7e5becca3e6159009b7ee767c4e2a041 (PR #37, base #27 d1d46cf)
+compose_project=name: wb-realapi-20261213
+wb-realapi-api	Up 2 hours (healthy)	127.0.0.1:18099->8000/tcp
+wb-realapi-jwks	Up 2 hours (healthy)	
+wb-realapi-pg	Up 2 hours (healthy)	127.0.0.1:15460->5432/tcp
+db=wb_realapi_test
+pg_version=16.15
+alembic=0028_factory_oem_capability
+DATABASE_URL targets (redacted):
+        DATABASE_URL: postgresql+asyncpg://nomi_runtime:[REDACTED]@postgres:5432/wb_realapi_test
+        DATABASE_URL: postgresql+psycopg://nomi_migration:[REDACTED]@postgres:5432/wb_realapi_test
+
+## F. Token validity (real backend /auth/me, no token value printed)
+  buyer HTTP=200 token_bytes=715
+  outsider HTTP=200 token_bytes=727
+  supplier_admin HTTP=200 token_bytes=743
+  unprivileged HTTP=200 token_bytes=719
+
+## G. Deterministic assertion
+PREFLIGHT=PASS (SHA match, isolated DB match)

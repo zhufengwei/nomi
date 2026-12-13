@@ -1,0 +1,482 @@
+[
+  {
+    "file": "evidence/00-baseline-environment.txt",
+    "group": "evidence",
+    "sha256": "db0388dfe6a6389155c763846833032aea6affbb4d3c3a00476490bcb372bd19",
+    "bytes_orig": 2966,
+    "bytes": 2966,
+    "lines": 95,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/01-isolation-crosscheck.sh",
+    "group": "evidence",
+    "sha256": "c0c3d2b0984b75c49927d48c2ca1dcb5a3b278cccf743a68ed2597498eef5e4d",
+    "bytes_orig": 1611,
+    "bytes": 1611,
+    "lines": 30,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/01-isolation-crosscheck.txt",
+    "group": "evidence",
+    "sha256": "71393a73c169038f5b176d68e5fc7b146bf90dbe3a00592dde41db59739fcf69",
+    "bytes_orig": 1346,
+    "bytes": 1346,
+    "lines": 21,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/02-combined-code-sha.txt",
+    "group": "evidence",
+    "sha256": "29a2778582b341f6cd95a9e6e42c962dd9501ee303cad512be40eaa7c57652ae",
+    "bytes_orig": 139,
+    "bytes": 139,
+    "lines": 2,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/03-test-oidc.json",
+    "group": "evidence",
+    "sha256": "3df1878348f33e24e439e20b7ba5a346d8fcc7da16225303cc8cec781decaebc",
+    "bytes_orig": 331,
+    "bytes": 331,
+    "lines": 12,
+    "sanitized": false,
+    "note": "JWKS 本地路径→<ISOLATED_ROOT>；不含私钥/token 值"
+  },
+  {
+    "file": "evidence/04-compose-config-redacted.yml",
+    "group": "evidence",
+    "sha256": "ac818162352df918dfda0d788bf83fac867eb13325b0238d94d9dbf08d28a192",
+    "bytes_orig": 5039,
+    "bytes": 4804,
+    "lines": 192,
+    "sanitized": true,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/04-compose-config-resolved.yml",
+    "group": "evidence",
+    "sha256": "ac818162352df918dfda0d788bf83fac867eb13325b0238d94d9dbf08d28a192",
+    "bytes_orig": 5039,
+    "bytes": 4804,
+    "lines": 192,
+    "sanitized": true,
+    "note": "本机绝对路径→<ISOLATED_ROOT>；密码字段原已[REDACTED]"
+  },
+  {
+    "file": "evidence/05-post-start-environment.txt",
+    "group": "evidence",
+    "sha256": "d850fe364a048925460bf1b4e5eacda23bd718dfa33970d89c3e0ce479c997a6",
+    "bytes_orig": 2646,
+    "bytes": 2646,
+    "lines": 102,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/06-isolated-db-tables.txt",
+    "group": "evidence",
+    "sha256": "0ae1db53c9b06c8285edce2d855b186cb1badd5db61e40505b555c1ca1091b13",
+    "bytes_orig": 8192,
+    "bytes": 8192,
+    "lines": 112,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/07-seed-table-schema.txt",
+    "group": "evidence",
+    "sha256": "4c48e3f0d234d37c41475a1d5dfa577670747da8bcd677388a8d74423c8e3f7c",
+    "bytes_orig": 26503,
+    "bytes": 26503,
+    "lines": 226,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/08-media-table-schema.txt",
+    "group": "evidence",
+    "sha256": "d7749f9d4eab15a6f213ac9b6061b36b65b18cba83cacce6575ec28816fb29e0",
+    "bytes_orig": 20842,
+    "bytes": 20842,
+    "lines": 238,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/09-test-accounts.txt",
+    "group": "evidence",
+    "sha256": "ff661886f37b1fe2a5a6eda0af1818a64bcb047824f9225f4eb2122c94229897",
+    "bytes_orig": 801,
+    "bytes": 801,
+    "lines": 13,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/10-seed-result.txt",
+    "group": "evidence",
+    "sha256": "440a4777f5d7d1c1aed627a2faac117254f409ad7506b2b7feacc868d65e6fcd",
+    "bytes_orig": 1184,
+    "bytes": 1184,
+    "lines": 36,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/11-create-product.txt",
+    "group": "evidence",
+    "sha256": "942228ab502e3e7e107d06778fa667cfc075ca69b455352e564485a0f8557c55",
+    "bytes_orig": 266,
+    "bytes": 266,
+    "lines": 5,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/11-product-id.txt",
+    "group": "evidence",
+    "sha256": "9edf224ade02ed8e1a0ce35fb6b697d541f99724f30f17a8795051e02311f427",
+    "bytes_orig": 48,
+    "bytes": 48,
+    "lines": 1,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/12-f01-production-relation.txt",
+    "group": "evidence",
+    "sha256": "4489b7f759a1c0666f6772052c54c5bd3fb7da16e79726b0d771082e034d4df9",
+    "bytes_orig": 1500,
+    "bytes": 1500,
+    "lines": 21,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/13-u1-directory-moq.txt",
+    "group": "evidence",
+    "sha256": "70d8f89f32555cdd4a9990f80f557662a25280224edd1b3dbcb71697b34a6627",
+    "bytes_orig": 2496,
+    "bytes": 2496,
+    "lines": 17,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/14-u2-media-scan-states.txt",
+    "group": "evidence",
+    "sha256": "dbfe80719d2d03a9357c867d5556ff92331ec7e84c32b538af7daa58708873d3",
+    "bytes_orig": 2144,
+    "bytes": 2144,
+    "lines": 26,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/14-u2-responses.jsonl",
+    "group": "evidence",
+    "sha256": "e3a066d7a3b9b51ce6af6d6f6215321fd2a7e628d6ae4d94109cb9ecf4102f40",
+    "bytes_orig": 887,
+    "bytes": 887,
+    "lines": 5,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/15-classify-real-responses.txt",
+    "group": "evidence",
+    "sha256": "7d67e86feaa5b471acaab373ee9010efdea5322b83c1dffbdc18398362a48239",
+    "bytes_orig": 1448,
+    "bytes": 1354,
+    "lines": 9,
+    "sanitized": true,
+    "note": "Node 警告中的本机绝对路径→<ISOLATED_ROOT>"
+  },
+  {
+    "file": "evidence/16-u4-u5-permissions-and-failures.txt",
+    "group": "evidence",
+    "sha256": "13e03d9e77d22a2e10fbf8402d5726eec6a82e160ab0b87b3625f819e9d1f63f",
+    "bytes_orig": 6422,
+    "bytes": 6422,
+    "lines": 67,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/17-browser-u1-network.json",
+    "group": "evidence",
+    "sha256": "0968ab9e1a8f9aebb4ec3e15e8a2d98574e92b646626707f5a5fe1344710c52c",
+    "bytes_orig": 4814,
+    "bytes": 4814,
+    "lines": 57,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/17-browser-u2-ui-network.json",
+    "group": "evidence",
+    "sha256": "1ad1dc3ff5ada8fc2bd6694039f972f18841f71ee6fd49eb0110aecffdb1583a",
+    "bytes_orig": 5774,
+    "bytes": 5774,
+    "lines": 99,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/17-browser-u3-ui-network.json",
+    "group": "evidence",
+    "sha256": "b7839316c62843c05f90d96fc808670f7674b61857d9115c106f25e3b66ee30a",
+    "bytes_orig": 6493,
+    "bytes": 6493,
+    "lines": 99,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/18-browser-u1.txt",
+    "group": "evidence",
+    "sha256": "3ef3abf0e53ae0cfa2ad9a756a9c49c41853c565c941723171b5681ae70c26e2",
+    "bytes_orig": 2326,
+    "bytes": 2326,
+    "lines": 12,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/19-browser-u2-ui.txt",
+    "group": "evidence",
+    "sha256": "5238c12b0b425c68b20819e89e02f51c860fd40b42d0e2eeebd12d9be466cbc1",
+    "bytes_orig": 493,
+    "bytes": 493,
+    "lines": 6,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/20-browser-u3-ui.txt",
+    "group": "evidence",
+    "sha256": "48c6e0187783eb35308f0fa13ce6561a6288a9562879aa9f1eb288c1b6c11fa7",
+    "bytes_orig": 926,
+    "bytes": 926,
+    "lines": 12,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/21-matrix-summary.txt",
+    "group": "evidence",
+    "sha256": "af583495d3470ac74eaa017fdc9dca2d74b6bd6a97fad1656609df884e91ca7d",
+    "bytes_orig": 8155,
+    "bytes": 8155,
+    "lines": 105,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/22-gaps-002-preflight.txt",
+    "group": "evidence",
+    "sha256": "2ebe0c0728b354ae5cef19cf23d5c4eab77f3c635d5b58e2aeb66a5eae7b5f5c",
+    "bytes_orig": 2314,
+    "bytes": 2314,
+    "lines": 47,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/23-g02-g05-fixture-seed.txt",
+    "group": "evidence",
+    "sha256": "015aefe469f143edf2ca8c85e7fd4e7d77eb7039f0c0a126be81732761bc5980",
+    "bytes_orig": 68,
+    "bytes": 68,
+    "lines": 7,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/24-g02-g05-http.txt",
+    "group": "evidence",
+    "sha256": "5cf38c8873b5c14556fb06b3fad98f2db84032b66342be8ba53e76105425e5ee",
+    "bytes_orig": 4199,
+    "bytes": 4199,
+    "lines": 49,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/25-g04-cross-enterprise.txt",
+    "group": "evidence",
+    "sha256": "7b021fd712937b12abbce01d60781731739a64e6f515b1594be75f6ee9f7f7bf",
+    "bytes_orig": 4268,
+    "bytes": 4268,
+    "lines": 44,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/26-g06-fixture-seed.txt",
+    "group": "evidence",
+    "sha256": "5448c7468768b219c878e3c53f88700c72619041f211c2b3a7faa5400ff9ad7d",
+    "bytes_orig": 46,
+    "bytes": 46,
+    "lines": 5,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/27-g06-enum-responses.jsonl",
+    "group": "evidence",
+    "sha256": "3baa405e173fb4dffb452bfe7d417ce3328083f150c935d981bb567979587627",
+    "bytes_orig": 1575,
+    "bytes": 1575,
+    "lines": 8,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/28-g06-enum-http.txt",
+    "group": "evidence",
+    "sha256": "7c13b6be2f0ae748c381a6e61f02345ab559792fb92bfee7e65cd1444a54bdb1",
+    "bytes_orig": 1094,
+    "bytes": 1094,
+    "lines": 9,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/29-g06-enum-classify.txt",
+    "group": "evidence",
+    "sha256": "b5c9700f02c4341c6202ff3106566ba53666da2ca2a4372b3a93af7feb5c73be",
+    "bytes_orig": 1720,
+    "bytes": 1626,
+    "lines": 14,
+    "sanitized": true,
+    "note": "Node 警告中的本机绝对路径→<ISOLATED_ROOT>"
+  },
+  {
+    "file": "evidence/30-g08-matrix.jsonl",
+    "group": "evidence",
+    "sha256": "4cdf005e0d59db7cedc3d409a8f4d9c21c4883b0cefdd3e34cd9c2147037e79e",
+    "bytes_orig": 4966,
+    "bytes": 4966,
+    "lines": 18,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/31-g08-matrix-http.txt",
+    "group": "evidence",
+    "sha256": "c99f7f0a00ad615f91d9bb0d5041bf59c1f511dfb4d51feb1eee8e9a274f819c",
+    "bytes_orig": 1780,
+    "bytes": 1780,
+    "lines": 20,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "evidence/32-g10-priority.txt",
+    "group": "evidence",
+    "sha256": "14df1dd26f4b43413ac891dd06f3066aade5385dea7d4ba42e66ae8563b66f8c",
+    "bytes_orig": 1332,
+    "bytes": 1238,
+    "lines": 14,
+    "sanitized": true,
+    "note": "Node 警告中的本机绝对路径→<ISOLATED_ROOT>"
+  },
+  {
+    "file": "evidence/33-gaps-summary.txt",
+    "group": "evidence",
+    "sha256": "4839a1f9035a6eb9c518316fa724649b6eadce71be20da40a1151d5fc7b5fb84",
+    "bytes_orig": 2927,
+    "bytes": 2927,
+    "lines": 49,
+    "sanitized": false,
+    "note": "原样（已脱敏文本）"
+  },
+  {
+    "file": "scripts/gaps-g02-g05.sh",
+    "group": "scripts",
+    "sha256": "7b69e88ebf8c5a74dca14fb5fd7d1256de7eb01ec417459824a3072b96abaded",
+    "bytes_orig": 2002,
+    "bytes": 2002,
+    "lines": 37,
+    "sanitized": false,
+    "note": "测试脚本/夹具，token 仅从文件读取不打印"
+  },
+  {
+    "file": "scripts/gaps-g04.sh",
+    "group": "scripts",
+    "sha256": "69d1de0c415ad7a2585d16c5bc5ca598aecd9559798161e3770dc18f1d5ef224",
+    "bytes_orig": 2772,
+    "bytes": 2772,
+    "lines": 50,
+    "sanitized": false,
+    "note": "测试脚本/夹具，token 仅从文件读取不打印"
+  },
+  {
+    "file": "scripts/gaps-g06-enum.py",
+    "group": "scripts",
+    "sha256": "cf793b5bfa9a9f344a85e770e5531a49458dcb5df2767bc82eeba5d2df7fe573",
+    "bytes_orig": 2507,
+    "bytes": 2507,
+    "lines": 41,
+    "sanitized": false,
+    "note": "测试脚本/夹具，token 仅从文件读取不打印"
+  },
+  {
+    "file": "scripts/gaps-g06-classify.mts",
+    "group": "scripts",
+    "sha256": "2d51c7b21df7a9544c4ae2e565f9b7175648db8104dea939086c609ac2984a55",
+    "bytes_orig": 1728,
+    "bytes": 1728,
+    "lines": 39,
+    "sanitized": false,
+    "note": "测试脚本/夹具，token 仅从文件读取不打印"
+  },
+  {
+    "file": "scripts/gaps-g08-matrix.py",
+    "group": "scripts",
+    "sha256": "10356bec9b2a829c27489ad5a05735cf89dcae679603d08a76b8c98fb9f8ee92",
+    "bytes_orig": 2801,
+    "bytes": 2801,
+    "lines": 56,
+    "sanitized": false,
+    "note": "测试脚本/夹具，token 仅从文件读取不打印"
+  },
+  {
+    "file": "scripts/gaps-g10-priority.mts",
+    "group": "scripts",
+    "sha256": "c9a5e35d55e37f4e6834c8c89e34928dff22cc0182d8da4b564e7c221825b4a8",
+    "bytes_orig": 2317,
+    "bytes": 2317,
+    "lines": 38,
+    "sanitized": false,
+    "note": "测试脚本/夹具，token 仅从文件读取不打印"
+  },
+  {
+    "file": "fixtures/02-gaps-directory-fixture.sql",
+    "group": "fixtures",
+    "sha256": "d14d0b82f8977886adb5c0a6e75d79678acfaa4c9c5a5d80f06bf65ef25fd42d",
+    "bytes_orig": 2043,
+    "bytes": 2043,
+    "lines": 31,
+    "sanitized": false,
+    "note": "测试库夹具 SQL（.invalid 测试账号）"
+  },
+  {
+    "file": "fixtures/03-gaps-scan-enum-fixture.sql",
+    "group": "fixtures",
+    "sha256": "bedaf52b45477e853c9eeb20d574b53bfde869ae9685888376d11d4814ab9543",
+    "bytes_orig": 4320,
+    "bytes": 4320,
+    "lines": 53,
+    "sanitized": false,
+    "note": "测试库夹具 SQL（.invalid 测试账号）"
+  }
+]

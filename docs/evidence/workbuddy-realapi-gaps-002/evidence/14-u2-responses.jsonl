@@ -1,0 +1,5 @@
+{"case":"awaiting","status":409,"body":{"detail":"Image asset is awaiting the security scan"}}
+{"case":"quarantined","status":409,"body":{"detail":"Image asset was quarantined by the security scan"}}
+{"case":"rejected","status":409,"body":{"detail":"Image asset was rejected by security validation"}}
+{"case":"scan_unknown","status":409,"body":{"detail":"Image asset scan status could not be confirmed"}}
+{"case":"clean","status":201,"body":{"image_id":"adde787a-bde1-440d-8f33-53f74166e18a","product_id":"e404374d-eb67-4373-a18a-ab7ebc44f81c","model_id":null,"variant_id":null,"original_filename":"clean.png","mime_type":"image/png","size_bytes":1024,"checksum_sha256":null,"caption":null,"sort_order":0,"is_primary":false,"created_at":"2026-12-13T05:40:47.289515Z","file_asset_id":"cccccccc-cccc-4ccc-8ccc-ccccccccccc5","file_asset_version_id":"dddddddd-dddd-4ddd-8ddd-ddddddddddd5"}}

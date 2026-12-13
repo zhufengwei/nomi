@@ -1,0 +1,9 @@
+available_not_scanned | HTTP 409 | detail='Image asset is awaiting the security scan' | expected_kind=awaiting_scan
+available_error | HTTP 409 | detail='Image asset scan status could not be confirmed' | expected_kind=scan_unknown
+pending_validation | HTTP 409 | detail='Only an image asset from this enterprise with a clean scan can be attached' | expected_kind=clean_scan_generic
+deleted | HTTP 409 | detail='Only an image asset from this enterprise with a clean scan can be attached' | expected_kind=clean_scan_generic
+legacy_unverified | HTTP 409 | detail='Only an image asset from this enterprise with a clean scan can be attached' | expected_kind=clean_scan_generic
+available_infected | HTTP 409 | detail='Image asset was quarantined by the security scan' | expected_kind=quarantined
+dual_rejected_infected | HTTP 409 | detail='Image asset was quarantined by the security scan' | expected_kind=quarantined
+dual_rejected_notscan | HTTP 409 | detail='Image asset was rejected by security validation' | expected_kind=rejected
+RECORDED=8 cases -> evidence/27-g06-enum-responses.jsonl

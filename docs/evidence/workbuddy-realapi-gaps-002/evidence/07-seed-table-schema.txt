@@ -1,0 +1,226 @@
+=== enterprise ===
+                                        Table "public.enterprise"
+         Column          |           Type           | Collation | Nullable |           Default            
+-------------------------+--------------------------+-----------+----------+------------------------------
+ id                      | uuid                     |           | not null | gen_random_uuid()
+ legal_name              | character varying(300)   |           | not null | 
+ country_code            | character(2)             |           | not null | 
+ registration_authority  | character varying(200)   |           |          | 
+ registration_number     | character varying(160)   |           |          | 
+ legal_form              | character varying(120)   |           |          | 
+ established_on          | date                     |           |          | 
+ registration_status     | character varying(40)    |           | not null | 'unknown'::character varying
+ registered_country_code | character(2)             |           |          | 
+ registered_admin_area_1 | character varying(160)   |           |          | 
+ registered_city         | character varying(160)   |           |          | 
+ registered_address_line | text                     |           |          | 
+ registered_postal_code  | character varying(40)    |           |          | 
+ profile_description     | text                     |           |          | 
+ record_status           | character varying(24)    |           | not null | 'active'::character varying
+ created_at              | timestamp with time zone |           | not null | now()
+ updated_at              | timestamp with time zone |           | not null | now()
+ archived_at             | timestamp with time zone |           |          | 
+Indexes:
+    "enterprise_pkey" PRIMARY KEY, btree (id)
+    "ix_enterprise_country" btree (country_code)
+    "ix_enterprise_legal_name" btree (lower(legal_name::text))
+    "uq_enterprise_registration_identity" UNIQUE, btree (country_code, registration_authority, registration_number) WHERE registration_authority IS NOT NULL AND registration_number IS NOT NULL AND record_status::text = 'active'::text
+Check constraints:
+    "enterprise_check" CHECK (registration_authority IS NULL AND registration_number IS NULL OR registration_authority IS NOT NULL AND registration_number IS NOT NULL)
+    "enterprise_country_code_check" CHECK (country_code ~ '^[A-Z]{2}$'::text)
+    "enterprise_record_status_check" CHECK (record_status::text = ANY (ARRAY['active'::character varying, 'archived'::character varying]::text[]))
+    "enterprise_registered_country_code_check" CHECK (registered_country_code IS NULL OR registered_country_code ~ '^[A-Z]{2}$'::text)
+    "enterprise_registration_status_check" CHECK (registration_status::text = ANY (ARRAY['active'::character varying, 'inactive'::character varying, 'deregistered'::character varying, 'suspended'::character varying, 'unknown'::character varying]::text[]))
+Referenced by:
+    TABLE "brand_enterprise_relation" CONSTRAINT "brand_enterprise_relation_enterprise_id_fkey" FOREIGN KEY (enterprise_id) REFERENCES enterprise(id) ON DELETE RESTRICT
+    TABLE "capability_claim" CONSTRAINT "capability_claim_enterprise_id_fkey" FOREIGN KEY (enterprise_id) REFERENCES enterprise(id) ON DELETE RESTRICT
+    TABLE "data_sharing_consent" CONSTRAINT "data_sharing_consent_enterprise_id_fkey" FOREIGN KEY (enterprise_id) REFERENCES enterprise(id) ON DELETE RESTRICT
+    TABLE "enterprise_business_type" CONSTRAINT "enterprise_business_type_enterprise_id_fkey" FOREIGN KEY (enterprise_id) REFERENCES enterprise(id) ON DELETE RESTRICT
+    TABLE "enterprise_channel" CONSTRAINT "enterprise_channel_enterprise_id_fkey" FOREIGN KEY (enterprise_id) REFERENCES enterprise(id) ON DELETE RESTRICT
+    TABLE "enterprise_claim_request" CONSTRAINT "enterprise_claim_request_enterprise_id_fkey" FOREIGN KEY (enterprise_id) REFERENCES enterprise(id) ON DELETE RESTRICT
+    TABLE "enterprise_contact" CONSTRAINT "enterprise_contact_enterprise_id_fkey" FOREIGN KEY (enterprise_id) REFERENCES enterprise(id) ON DELETE RESTRICT
+    TABLE "enterprise_cooperation_relationship" CONSTRAINT "enterprise_cooperation_relationshi_initiator_enterprise_id_fkey" FOREIGN KEY (initiator_enterprise_id) REFERENCES enterprise(id) ON DELETE RESTRICT
+    TABLE "enterprise_cooperation_relationship" CONSTRAINT "enterprise_cooperation_relationshi_recipient_enterprise_id_fkey" FOREIGN KEY (recipient_enterprise_id) REFERENCES enterprise(id) ON DELETE RESTRICT
+    TABLE "enterprise_directory_profile" CONSTRAINT "enterprise_directory_profile_enterprise_id_fkey" FOREIGN KEY (enterprise_id) REFERENCES enterprise(id) ON DELETE RESTRICT
+    TABLE "enterprise_document" CONSTRAINT "enterprise_document_enterprise_id_fkey" FOREIGN KEY (enterprise_id) REFERENCES enterprise(id) ON DELETE RESTRICT
+    TABLE "enterprise_facility_relation" CONSTRAINT "enterprise_facility_relation_enterprise_id_fkey" FOREIGN KEY (enterprise_id) REFERENCES enterprise(id) ON DELETE RESTRICT
+=== enterprise_membership ===
+                                Table "public.enterprise_membership"
+      Column       |           Type           | Collation | Nullable |           Default            
+-------------------+--------------------------+-----------+----------+------------------------------
+ id                | uuid                     |           | not null | gen_random_uuid()
+ user_account_id   | uuid                     |           | not null | 
+ enterprise_id     | uuid                     |           | not null | 
+ membership_role   | character varying(24)    |           | not null | 
+ membership_status | character varying(20)    |           | not null | 'invited'::character varying
+ invited_by        | uuid                     |           |          | 
+ joined_at         | timestamp with time zone |           |          | 
+ ended_at          | timestamp with time zone |           |          | 
+ created_at        | timestamp with time zone |           | not null | now()
+ suspended_at      | timestamp with time zone |           |          | 
+ revoked_at        | timestamp with time zone |           |          | 
+Indexes:
+    "enterprise_membership_pkey" PRIMARY KEY, btree (id)
+    "ix_enterprise_membership_enterprise" btree (enterprise_id, membership_status, membership_role)
+    "uq_enterprise_membership_active" UNIQUE, btree (user_account_id, enterprise_id) WHERE membership_status::text = 'active'::text
+    "uq_enterprise_membership_identity" UNIQUE CONSTRAINT, btree (id, user_account_id, enterprise_id)
+    "uq_enterprise_membership_invited" UNIQUE, btree (user_account_id, enterprise_id) WHERE membership_status::text = 'invited'::text
+Check constraints:
+    "ck_enterprise_membership_status_times" CHECK (membership_status::text = 'invited'::text AND joined_at IS NULL AND ended_at IS NULL AND suspended_at IS NULL AND revoked_at IS NULL OR membership_status::text = 'active'::text AND joined_at IS NOT NULL AND ended_at IS NULL AND suspended_at IS NULL AND revoked_at IS NULL OR membership_status::text = 'suspended'::text AND joined_at IS NOT NULL AND ended_at IS NULL AND suspended_at IS NOT NULL AND revoked_at IS NULL OR membership_status::text = 'revoked'::text AND revoked_at IS NOT NULL AND suspended_at IS NULL AND (joined_at IS NULL OR ended_at IS NOT NULL))
+    "enterprise_membership_check" CHECK (ended_at IS NULL OR joined_at IS NULL OR ended_at >= joined_at)
+    "enterprise_membership_membership_role_check" CHECK (membership_role::text = ANY (ARRAY['owner'::character varying, 'admin'::character varying, 'editor'::character varying, 'viewer'::character varying]::text[]))
+    "enterprise_membership_membership_status_check" CHECK (membership_status::text = ANY (ARRAY['invited'::character varying, 'active'::character varying, 'suspended'::character varying, 'revoked'::character varying]::text[]))
+Foreign-key constraints:
+    "enterprise_membership_enterprise_id_fkey" FOREIGN KEY (enterprise_id) REFERENCES enterprise(id) ON DELETE RESTRICT
+    "enterprise_membership_invited_by_fkey" FOREIGN KEY (invited_by) REFERENCES user_account(id) ON DELETE RESTRICT
+    "enterprise_membership_user_account_id_fkey" FOREIGN KEY (user_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+Referenced by:
+    TABLE "enterprise_membership_event" CONSTRAINT "enterprise_membership_event_membership_id_fkey" FOREIGN KEY (membership_id) REFERENCES enterprise_membership(id) ON DELETE RESTRICT
+    TABLE "enterprise_cooperation_relationship" CONSTRAINT "fk_cooperation_accepted_by_membership" FOREIGN KEY (accepted_by_membership_id, accepted_by_account_id, recipient_enterprise_id) REFERENCES enterprise_membership(id, user_account_id, enterprise_id) ON DELETE RESTRICT
+    TABLE "platform_conversation" CONSTRAINT "fk_platform_conversation_initiator_membership" FOREIGN KEY (initiator_membership_id, initiator_account_id, initiator_enterprise_id) REFERENCES enterprise_membership(id, user_account_id, enterprise_id) ON DELETE RESTRICT
+    TABLE "platform_message" CONSTRAINT "fk_platform_message_sender_membership" FOREIGN KEY (sender_membership_id, sender_account_id, sender_enterprise_id) REFERENCES enterprise_membership(id, user_account_id, enterprise_id) ON DELETE RESTRICT
+    TABLE "platform_conversation_read_state" CONSTRAINT "fk_platform_read_state_membership" FOREIGN KEY (membership_id, account_id, enterprise_id) REFERENCES enterprise_membership(id, user_account_id, enterprise_id) ON DELETE RESTRICT
+Triggers:
+    trg_guard_enterprise_owner AFTER INSERT OR DELETE OR UPDATE ON enterprise_membership DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION nomi_guard_enterprise_owner()
+
+=== enterprise_directory_profile ===
+                              Table "public.enterprise_directory_profile"
+        Column         |           Type           | Collation | Nullable |           Default            
+-----------------------+--------------------------+-----------+----------+------------------------------
+ enterprise_id         | uuid                     |           | not null | 
+ visibility_scope      | character varying(16)    |           | not null | 'private'::character varying
+ searchable_fields     | jsonb                    |           | not null | '["name"]'::jsonb
+ updated_by_account_id | uuid                     |           | not null | 
+ created_at            | timestamp with time zone |           | not null | now()
+ updated_at            | timestamp with time zone |           | not null | now()
+Indexes:
+    "enterprise_directory_profile_pkey" PRIMARY KEY, btree (enterprise_id)
+    "ix_enterprise_directory_visible" btree (visibility_scope, updated_at) WHERE visibility_scope::text = 'platform'::text
+Check constraints:
+    "ck_enterprise_directory_searchable_fields_array" CHECK (jsonb_typeof(searchable_fields) = 'array'::text)
+    "ck_enterprise_directory_visibility_scope" CHECK (visibility_scope::text = ANY (ARRAY['private'::character varying, 'platform'::character varying]::text[]))
+Foreign-key constraints:
+    "enterprise_directory_profile_enterprise_id_fkey" FOREIGN KEY (enterprise_id) REFERENCES enterprise(id) ON DELETE RESTRICT
+    "enterprise_directory_profile_updated_by_account_id_fkey" FOREIGN KEY (updated_by_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+
+=== factory_profile ===
+                                   Table "public.factory_profile"
+       Column        |           Type           | Collation | Nullable |           Default           
+---------------------+--------------------------+-----------+----------+-----------------------------
+ id                  | uuid                     |           | not null | gen_random_uuid()
+ profile_name        | character varying(240)   |           | not null | 
+ profile_description | text                     |           |          | 
+ profile_status      | character varying(24)    |           | not null | 'active'::character varying
+ created_at          | timestamp with time zone |           | not null | now()
+ updated_at          | timestamp with time zone |           | not null | now()
+ archived_at         | timestamp with time zone |           |          | 
+Indexes:
+    "factory_profile_pkey" PRIMARY KEY, btree (id)
+    "ix_factory_profile_name" btree (lower(profile_name::text))
+Check constraints:
+    "factory_profile_profile_status_check" CHECK (profile_status::text = ANY (ARRAY['active'::character varying, 'inactive'::character varying, 'under_review'::character varying, 'disputed'::character varying, 'archived'::character varying]::text[]))
+Referenced by:
+    TABLE "ai_capability_inference" CONSTRAINT "ai_capability_inference_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "capability_claim" CONSTRAINT "capability_claim_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "enterprise_claim_request" CONSTRAINT "enterprise_claim_request_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "enterprise_factory_relation" CONSTRAINT "enterprise_factory_relation_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "enterprise_qualification" CONSTRAINT "enterprise_qualification_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "factory_capability_declaration" CONSTRAINT "factory_capability_declaration_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "factory_capacity_record" CONSTRAINT "factory_capacity_record_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "factory_cluster_affiliation" CONSTRAINT "factory_cluster_affiliation_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "factory_equipment_profile" CONSTRAINT "factory_equipment_profile_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "factory_process_capability" CONSTRAINT "factory_process_capability_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "factory_production_line" CONSTRAINT "factory_production_line_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "factory_profile_facility" CONSTRAINT "factory_profile_facility_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "factory_profile_source_link" CONSTRAINT "factory_profile_source_link_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "factory_quality_inspection" CONSTRAINT "factory_quality_inspection_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "factory_quality_profile" CONSTRAINT "factory_quality_profile_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "factory_rd_capability" CONSTRAINT "factory_rd_capability_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "factory_rd_profile" CONSTRAINT "factory_rd_profile_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "file_asset_relation" CONSTRAINT "file_asset_relation_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "group_production" CONSTRAINT "group_production_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "operator_research_note" CONSTRAINT "operator_research_note_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "product_factory_relation" CONSTRAINT "product_factory_relation_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "site_capture_record" CONSTRAINT "site_capture_record_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "supplier_admission" CONSTRAINT "supplier_admission_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+    TABLE "supplier_application" CONSTRAINT "supplier_application_target_factory_profile_id_fkey" FOREIGN KEY (target_factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+
+=== enterprise_factory_relation ===
+                             Table "public.enterprise_factory_relation"
+       Column       |           Type           | Collation | Nullable |           Default           
+--------------------+--------------------------+-----------+----------+-----------------------------
+ id                 | uuid                     |           | not null | gen_random_uuid()
+ enterprise_id      | uuid                     |           | not null | 
+ factory_profile_id | uuid                     |           | not null | 
+ relation_type      | character varying(32)    |           | not null | 
+ relation_status    | character varying(24)    |           | not null | 'active'::character varying
+ valid_from         | date                     |           |          | 
+ valid_until        | date                     |           |          | 
+ notes              | text                     |           |          | 
+ created_at         | timestamp with time zone |           | not null | now()
+Indexes:
+    "enterprise_factory_relation_pkey" PRIMARY KEY, btree (id)
+    "enterprise_factory_relation_enterprise_id_factory_profile_i_key" UNIQUE CONSTRAINT, btree (enterprise_id, factory_profile_id, relation_type)
+    "ix_enterprise_factory_relation_factory" btree (factory_profile_id, relation_status)
+    "uq_enterprise_factory_relation_active" UNIQUE, btree (enterprise_id, factory_profile_id, relation_type) WHERE relation_status::text = 'active'::text
+    "uq_enterprise_factory_relation_id_enterprise" UNIQUE, btree (id, enterprise_id)
+    "uq_enterprise_factory_relation_identity" UNIQUE CONSTRAINT, btree (id, enterprise_id, factory_profile_id)
+Check constraints:
+    "enterprise_factory_relation_check" CHECK (valid_until IS NULL OR valid_from IS NULL OR valid_until >= valid_from)
+    "enterprise_factory_relation_relation_status_check" CHECK (relation_status::text = ANY (ARRAY['active'::character varying, 'ended'::character varying, 'disputed'::character varying, 'unknown'::character varying]::text[]))
+    "enterprise_factory_relation_relation_type_check" CHECK (relation_type::text = ANY (ARRAY['owner'::character varying, 'operator'::character varying, 'investor'::character varying, 'authorized_manager'::character varying, 'partner'::character varying, 'other'::character varying]::text[]))
+Foreign-key constraints:
+    "enterprise_factory_relation_enterprise_id_fkey" FOREIGN KEY (enterprise_id) REFERENCES enterprise(id) ON DELETE RESTRICT
+    "enterprise_factory_relation_factory_profile_id_fkey" FOREIGN KEY (factory_profile_id) REFERENCES factory_profile(id) ON DELETE RESTRICT
+Referenced by:
+    TABLE "enterprise_product_capability_factory" CONSTRAINT "enterprise_product_capability_enterprise_factory_relation__fkey" FOREIGN KEY (enterprise_factory_relation_id, enterprise_id) REFERENCES enterprise_factory_relation(id, enterprise_id) ON DELETE RESTRICT
+    TABLE "enterprise_claim_request" CONSTRAINT "fk_claim_request_approved_relation" FOREIGN KEY (approved_enterprise_factory_relation_id, enterprise_id, factory_profile_id) REFERENCES enterprise_factory_relation(id, enterprise_id, factory_profile_id) ON DELETE RESTRICT
+    TABLE "factory_capability_declaration" CONSTRAINT "fk_factory_capability_relation_identity" FOREIGN KEY (enterprise_factory_relation_id, declaring_enterprise_id, factory_profile_id) REFERENCES enterprise_factory_relation(id, enterprise_id, factory_profile_id) ON DELETE RESTRICT
+    TABLE "product_factory_relation" CONSTRAINT "fk_product_factory_relation_enterprise_relation" FOREIGN KEY (enterprise_factory_relation_id, enterprise_id, factory_profile_id) REFERENCES enterprise_factory_relation(id, enterprise_id, factory_profile_id) ON DELETE RESTRICT
+
+=== user_account ===
+                                    Table "public.user_account"
+      Column       |           Type           | Collation | Nullable |           Default           
+-------------------+--------------------------+-----------+----------+-----------------------------
+ id                | uuid                     |           | not null | gen_random_uuid()
+ identity_provider | character varying(80)    |           | not null | 
+ subject_id        | character varying(255)   |           | not null | 
+ email             | character varying(320)   |           |          | 
+ phone_e164        | character varying(32)    |           |          | 
+ display_name      | character varying(160)   |           |          | 
+ account_status    | character varying(20)    |           | not null | 'active'::character varying
+ created_at        | timestamp with time zone |           | not null | now()
+ updated_at        | timestamp with time zone |           | not null | now()
+Indexes:
+    "user_account_pkey" PRIMARY KEY, btree (id)
+    "ix_user_account_status" btree (account_status)
+    "uq_user_account_email_lower" UNIQUE, btree (lower(email::text)) WHERE email IS NOT NULL
+    "user_account_identity_provider_subject_id_key" UNIQUE CONSTRAINT, btree (identity_provider, subject_id)
+Check constraints:
+    "user_account_account_status_check" CHECK (account_status::text = ANY (ARRAY['pending'::character varying, 'active'::character varying, 'locked'::character varying, 'disabled'::character varying, 'closed'::character varying]::text[]))
+Referenced by:
+    TABLE "ai_capability_inference" CONSTRAINT "ai_capability_inference_reviewed_by_fkey" FOREIGN KEY (reviewed_by) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "capability_claim" CONSTRAINT "capability_claim_created_by_fkey" FOREIGN KEY (created_by) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "capability_claim_verification_event" CONSTRAINT "capability_claim_verification_event_reviewer_account_id_fkey" FOREIGN KEY (reviewer_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "document_extraction" CONSTRAINT "document_extraction_confirmed_by_fkey" FOREIGN KEY (confirmed_by) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "enterprise_cooperation_relationship" CONSTRAINT "enterprise_cooperation_relationship_accepted_by_account_id_fkey" FOREIGN KEY (accepted_by_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "enterprise_cooperation_relationship" CONSTRAINT "enterprise_cooperation_relationship_ended_by_account_id_fkey" FOREIGN KEY (ended_by_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "enterprise_directory_profile" CONSTRAINT "enterprise_directory_profile_updated_by_account_id_fkey" FOREIGN KEY (updated_by_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "enterprise_membership_event" CONSTRAINT "enterprise_membership_event_actor_account_id_fkey" FOREIGN KEY (actor_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "enterprise_membership_event" CONSTRAINT "enterprise_membership_event_target_account_id_fkey" FOREIGN KEY (target_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "enterprise_membership" CONSTRAINT "enterprise_membership_invited_by_fkey" FOREIGN KEY (invited_by) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "enterprise_membership" CONSTRAINT "enterprise_membership_user_account_id_fkey" FOREIGN KEY (user_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "enterprise_partner_bookmark" CONSTRAINT "enterprise_partner_bookmark_created_by_account_id_fkey" FOREIGN KEY (created_by_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "factory_capability_declaration" CONSTRAINT "factory_capability_declaration_declared_by_account_id_fkey" FOREIGN KEY (declared_by_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "factory_cluster_affiliation" CONSTRAINT "factory_cluster_affiliation_confirmed_by_fkey" FOREIGN KEY (confirmed_by) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "claim_attachment" CONSTRAINT "fk_claim_attachment_uploader" FOREIGN KEY (uploaded_by_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "enterprise_claim_request" CONSTRAINT "fk_claim_request_applicant" FOREIGN KEY (applicant_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "enterprise_claim_request" CONSTRAINT "fk_claim_request_approved_by" FOREIGN KEY (approved_by_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "factory_claim_review_event" CONSTRAINT "fk_claim_review_reviewer" FOREIGN KEY (reviewer_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "factory_claim_revision" CONSTRAINT "fk_claim_revision_submitter" FOREIGN KEY (submitted_by_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "data_sharing_consent" CONSTRAINT "fk_data_consent_grantor" FOREIGN KEY (granted_by_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "file_asset" CONSTRAINT "fk_file_asset_uploader" FOREIGN KEY (uploaded_by_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "platform_audit_event" CONSTRAINT "fk_platform_audit_actor" FOREIGN KEY (actor_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "supplier_admission" CONSTRAINT "fk_supplier_admission_approver" FOREIGN KEY (approved_by_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "supplier_application" CONSTRAINT "fk_supplier_application_applicant" FOREIGN KEY (applicant_account_id) REFERENCES user_account(id) ON DELETE RESTRICT
+    TABLE "supplier_application_attachment" CONSTRAINT "fk_supplier_application_attachment_uploader" FOREIGN KEY (uploaded_by_account_id) REFERENCES user_account(id) ON DELETE RESTRICT

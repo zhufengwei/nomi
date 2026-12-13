@@ -1,0 +1,21 @@
+PASS [compose-project] 无交叉: wb-realapi-20261213
+PASS [container] 无交叉: wb-realapi-pg
+PASS [container] 无交叉: wb-realapi-db-roles
+PASS [container] 无交叉: wb-realapi-migrate
+PASS [container] 无交叉: wb-realapi-db-grants
+PASS [container] 无交叉: wb-realapi-api
+PASS [volume] 无交叉: wb_realapi_20261213_pg_data
+PASS [network] 无交叉: wb-realapi-20261213_default
+PASS [host-port] 无交叉: 15460
+PASS [host-port] 无交叉: 18099
+PASS [host-port] 无交叉: 3119
+PASS [db-name] 全新隔离库: wb_realapi_test (不与 gnb 等现有业务库同名)
+PASS [role] 全新隔离角色: wb_realapi_admin (不与 gnb/nomi_migration/nomi_runtime 同名)
+PASS [role] 全新隔离角色: wb_migration (不与 gnb/nomi_migration/nomi_runtime 同名)
+PASS [role] 全新隔离角色: wb_runtime (不与 gnb/nomi_migration/nomi_runtime 同名)
+--- compose ConfigFiles 是否指向本隔离目录 ---
+"ConfigFiles":"C:\\Users\\001\\AppData\\Local\\Temp\\compose-rc-test\\docker-compose.yml"
+"ConfigFiles":"D:\\global-business-network\\infrastructure\\docker\\docker-compose.yml"
+"ConfigFiles":"C:\\Users\\001\\WorkBuddy\\2026-12-11-08-24-58\\nomi-e2e-pr6\\docker-compose.yml,C:\\Users\\001\\WorkBuddy\\2026-12-11-08-24-58\\e2e\\docker-compose.e2e.yml"
+"ConfigFiles":"D:\\nomi-pr2-db-audit\\docker-compose.yml"
+CROSSCHECK_RESULT=PASS

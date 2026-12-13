@@ -1,0 +1,21 @@
+=== F-01 真实 HTTP 契约矩阵 ===
+--- CASE partner-self | relation_type=partner | production_relation_type=self_manufactured ---
+CMD: curl -X POST http://127.0.0.1:18099/api/v1/workbench/products --data-binary @tests/create-partner-self.json  (Bearer [REDACTED], role=supplier_admin/owner)
+{"detail":"A partner or other factory relation cannot be declared as self_manufactured; choose the actual production relation"}
+HTTP_STATUS:422
+CURL_EXIT=0
+--- CASE other-self | relation_type=other | production_relation_type=self_manufactured ---
+CMD: curl -X POST http://127.0.0.1:18099/api/v1/workbench/products --data-binary @tests/create-other-self.json  (Bearer [REDACTED], role=supplier_admin/owner)
+{"detail":"A partner or other factory relation cannot be declared as self_manufactured; choose the actual production relation"}
+HTTP_STATUS:422
+CURL_EXIT=0
+--- CASE partner-oem | relation_type=partner | production_relation_type=oem ---
+CMD: curl -X POST http://127.0.0.1:18099/api/v1/workbench/products --data-binary @tests/create-partner-oem.json  (Bearer [REDACTED], role=supplier_admin/owner)
+{"product_id":"4dd4beaf-0ea9-44f3-9579-5440147a77b9"}
+HTTP_STATUS:201
+CURL_EXIT=0
+--- CASE partner-odm | relation_type=partner | production_relation_type=odm ---
+CMD: curl -X POST http://127.0.0.1:18099/api/v1/workbench/products --data-binary @tests/create-partner-odm.json  (Bearer [REDACTED], role=supplier_admin/owner)
+{"product_id":"b1add514-3d1c-4af0-95f8-04181e55ee2a"}
+HTTP_STATUS:201
+CURL_EXIT=0

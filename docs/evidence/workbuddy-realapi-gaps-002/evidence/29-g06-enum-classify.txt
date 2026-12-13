@@ -1,0 +1,14 @@
+available_not_scanned | HTTP 409 | kind=awaiting_scan | level=info | detail=Image asset is awaiting the security scan
+available_error | HTTP 409 | kind=scan_unknown | level=warning | detail=Image asset scan status could not be confirmed
+pending_validation | HTTP 409 | kind=clean_scan_generic | level=warning | detail=Only an image asset from this enterprise with a clean scan can be attached
+deleted | HTTP 409 | kind=clean_scan_generic | level=warning | detail=Only an image asset from this enterprise with a clean scan can be attached
+legacy_unverified | HTTP 409 | kind=clean_scan_generic | level=warning | detail=Only an image asset from this enterprise with a clean scan can be attached
+available_infected | HTTP 409 | kind=quarantined | level=warning | detail=Image asset was quarantined by the security scan
+dual_rejected_infected | HTTP 409 | kind=quarantined | level=warning | detail=Image asset was quarantined by the security scan
+dual_rejected_notscan | HTTP 409 | kind=rejected | level=warning | detail=Image asset was rejected by security validation
+G06_ENUM_CLASSIFY_ASSERTIONS=8/8 PASS
+KINDS_SEEN=awaiting_scan,clean_scan_generic,quarantined,rejected,scan_unknown
+(node:11916) [MODULE_TYPELESS_PACKAGE_JSON] Warning: Module type of file:///<ISOLATED_ROOT>/frontend/src/lib/product-media-bind-error.ts is not specified and it doesn't parse as CommonJS.
+Reparsing as ES module because module syntax was detected. This incurs a performance overhead.
+To eliminate this warning, add "type": "module" to <ISOLATED_ROOT>\frontend\package.json.
+(Use `node --trace-warnings ...` to show where the warning was created)

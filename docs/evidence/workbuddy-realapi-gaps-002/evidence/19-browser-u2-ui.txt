@@ -1,0 +1,6 @@
+CHROME_STDERR=[38936:38832:1213/134945.219:ERROR:chrome\browser\extensions\external_registry_loader_win.cc:147] Missing value path for key Software\Google\Chrome\Extensions\dngcpimnedloihjnnfngkgjoidhnaolf.
+[38936:38832:1213/134945.219:ERROR:chrome\browser\extensions\external_registry_loader_win.cc:147] Missing 
+U2_BROWSER_PROXY_RESPONSE={"status":409,"body":"{\"detail\":\"Image asset was quarantined by the security scan\"}"}
+CAPTURED_NETWORK_EVENTS=14
+SCENARIO_RESULT=PASS
+CHROME_EXIT=1

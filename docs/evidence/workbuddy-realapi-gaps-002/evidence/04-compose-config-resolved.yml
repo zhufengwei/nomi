@@ -1,0 +1,192 @@
+name: wb-realapi-20261213
+services:
+  api:
+    build:
+      context: <ISOLATED_ROOT>\backend
+      dockerfile: Dockerfile
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    container_name: wb-realapi-api
+    depends_on:
+      db-grants:
+        condition: service_completed_successfully
+        required: true
+      jwks:
+        condition: service_healthy
+        required: true
+    environment:
+      APP_ENV: test
+      APP_NAME: WB Real API Integration Test Isolated
+      CORS_ORIGINS: '["http://127.0.0.1:3119"]'
+      DATABASE_URL: postgresql+asyncpg://[REDACTED]@postgres:5432/wb_realapi_test
+      OIDC_AUDIENCE: wb-realapi-audience
+      OIDC_ISSUER: https://wb-realapi-test.invalid/issuer
+      OIDC_JWKS_URL: http://jwks:8100/jwks.json
+      OIDC_PROVIDER_ID: wb_realapi_test_oidc
+      TZ: Asia/Shanghai
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health',
+          timeout=3)
+      timeout: 5s
+      interval: 10s
+      retries: 12
+      start_period: 20s
+    networks:
+      default: null
+    ports:
+      - mode: ingress
+        host_ip: 127.0.0.1
+        target: 8000
+        published: "18099"
+        protocol: tcp
+    restart: 'no'
+  db-grants:
+    container_name: wb-realapi-db-grants
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+        required: true
+    entrypoint:
+      - psql
+      - -v
+      - ON_ERROR_STOP=1
+      - -f
+      - /scripts/grant_runtime_role.sql
+    environment:
+      PGDATABASE: wb_realapi_test
+      PGHOST: postgres
+      PGPASSWORD: [REDACTED]
+      PGUSER: nomi_migration
+      TZ: Asia/Shanghai
+    image: postgres:16-alpine
+    networks:
+      default: null
+    restart: 'no'
+    volumes:
+      - type: bind
+        source: <ISOLATED_ROOT>\backend\scripts\grant_runtime_role.sql
+        target: /scripts/grant_runtime_role.sql
+        read_only: true
+        bind: {}
+  db-roles:
+    container_name: wb-realapi-db-roles
+    depends_on:
+      postgres:
+        condition: service_healthy
+        required: true
+    entrypoint:
+      - /bin/sh
+      - /scripts/postgres-init-roles.sh
+    environment:
+      NOMI_MIGRATION_PASSWORD: [REDACTED]
+      NOMI_MIGRATION_USER: nomi_migration
+      NOMI_RUNTIME_PASSWORD: [REDACTED]
+      NOMI_RUNTIME_USER: nomi_runtime
+      PGHOST: postgres
+      POSTGRES_DB: wb_realapi_test
+      POSTGRES_PASSWORD: [REDACTED]
+      POSTGRES_USER: wb_realapi_admin
+    image: postgres:16-alpine
+    networks:
+      default: null
+    restart: 'no'
+    volumes:
+      - type: bind
+        source: <ISOLATED_ROOT>\backend\scripts\postgres-init-roles.sh
+        target: /scripts/postgres-init-roles.sh
+        read_only: true
+        bind: {}
+  jwks:
+    command:
+      - python
+      - -m
+      - http.server
+      - "8100"
+      - --bind
+      - 0.0.0.0
+    container_name: wb-realapi-jwks
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8100/jwks.json',
+          timeout=3)
+      timeout: 3s
+      interval: 5s
+      retries: 12
+    image: python:3.13-slim
+    networks:
+      default: null
+    restart: 'no'
+    volumes:
+      - type: bind
+        source: <ISOLATED_ROOT>\test-oidc
+        target: /jwks
+        read_only: true
+        bind: {}
+    working_dir: /jwks
+  migrate:
+    build:
+      context: <ISOLATED_ROOT>\backend
+      dockerfile: Dockerfile
+    command:
+      - alembic
+      - upgrade
+      - head
+    container_name: wb-realapi-migrate
+    depends_on:
+      db-roles:
+        condition: service_completed_successfully
+        required: true
+    environment:
+      DATABASE_URL: postgresql+psycopg://[REDACTED]@postgres:5432/wb_realapi_test
+      TZ: Asia/Shanghai
+    networks:
+      default: null
+    restart: 'no'
+  postgres:
+    container_name: wb-realapi-pg
+    environment:
+      POSTGRES_DB: wb_realapi_test
+      POSTGRES_PASSWORD: [REDACTED]
+      POSTGRES_USER: wb_realapi_admin
+      TZ: Asia/Shanghai
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U wb_realapi_admin -d wb_realapi_test
+      timeout: 5s
+      interval: 5s
+      retries: 20
+    image: postgres:16-alpine
+    networks:
+      default: null
+    ports:
+      - mode: ingress
+        host_ip: 127.0.0.1
+        target: 5432
+        published: "15460"
+        protocol: tcp
+    restart: 'no'
+    stop_grace_period: 30s
+    volumes:
+      - type: volume
+        source: wb_realapi_20261213_pg_data
+        target: /var/lib/postgresql/data
+        volume: {}
+networks:
+  default:
+    name: wb-realapi-20261213_default
+volumes:
+  wb_realapi_20261213_pg_data:
+    name: wb_realapi_20261213_pg_data
