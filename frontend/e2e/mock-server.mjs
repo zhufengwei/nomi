@@ -40,6 +40,30 @@ const ORGS = {
 };
 // relation_type 对齐后端 GET /workbench/factories 返回的 efr.relation_type：
 // fac-1 为自有工厂，fac-2 为合作工厂（用于 F-01 不推导生产关系的回归）。
+// F-06：采购目录产品详情（PR #35 契约），moqs 只在详情返回，且不含任何价格字段。
+const DIRECTORY_PRODUCT_DETAIL = {
+  product_id: "dir-prod-1",
+  product_name: "PP 蜂窝板洗衣篮",
+  brand_name: "NOMI Demo",
+  description: "目录展示用产品描述",
+  enterprise: { enterprise_id: "ent-1", legal_name: "示例精密制造（苏州）有限公司" },
+  primary_platform_category: null,
+  factories: [{ factory_id: "fac-1", factory_name: "苏州一号工厂", production_relation_type: "oem" }],
+  models: [{ model_code: "WL-40", model_name: "40L 标准款" }],
+  moqs: [
+    { model_id: null, variant_id: null, minimum_quantity: 500, unit_code: "pcs" },
+    { model_id: "model-1", variant_id: null, minimum_quantity: 2000, unit_code: "sets" },
+  ],
+};
+// 企业搜索返回产品行，用于打开目录产品详情抽屉。
+const SEARCH_RESPONSE = {
+  items: [{
+    entity_type: "product", entity_id: "dir-prod-1", name: "PP 蜂窝板洗衣篮",
+    enterprise_id: "ent-1", enterprise_name: "示例精密制造（苏州）有限公司",
+    location: null, summary: "塑料收纳",
+  }],
+  total: 1, limit: 20, offset: 0,
+};
 const FACTORIES = { items: [
   { factory_id: "fac-1", profile_name: "苏州一号工厂", relation_type: "owner", profile_status: "active" },
   { factory_id: "fac-2", profile_name: "越南协作工厂", relation_type: "partner", profile_status: "active" },
@@ -544,6 +568,17 @@ const server = createServer(async (req, res) => {
     return json(res, 200, enterpriseId === "ent-1" ? PRODUCTS : { items: [] });
   }
   if (path === "/api/v1/workbench/products/prod-1") return json(res, 200, detailPayload());
+
+  // F-06 真实调用链：GET /directory/products/{id} 返回 moqs（无价格字段）
+  const directoryProduct = path.match(/^\/api\/v1\/directory\/products\/([^/]+)$/);
+  if (directoryProduct && method === "GET") {
+    record({ method, path, kind: "directory-product-detail", productId: directoryProduct[1] });
+    return json(res, 200, DIRECTORY_PRODUCT_DETAIL);
+  }
+  if (path === "/api/v1/workbench/search") {
+    record({ method, path, kind: "search" });
+    return json(res, 200, SEARCH_RESPONSE);
+  }
 
   if (isMultipart(req)) await readBody(req);
   return json(res, 404, { detail: `mock route not found: ${method} ${path}` });

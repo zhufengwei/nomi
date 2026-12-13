@@ -6,6 +6,7 @@ import { useState } from "react";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
 import { useAuth } from "@/components/auth-provider";
 import { PartnerDetailDrawer } from "@/components/partner-detail-drawer";
+import { DirectoryProductDetailDrawer } from "@/components/directory-product-detail-drawer";
 
 interface SearchResult {
   entity_type: "enterprise" | "factory" | "product";
@@ -29,6 +30,8 @@ export default function SearchPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [partnerDetailId, setPartnerDetailId] = useState<string | null>(null);
+  /** F-06：产品搜索结果点开目录产品详情，消费 GET /directory/products/{id} 的 moqs。 */
+  const [directoryProductId, setDirectoryProductId] = useState<string | null>(null);
   const organization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
   const canWrite = ["owner", "admin", "editor"].includes(organization?.membership_role || "viewer");
 
@@ -75,6 +78,7 @@ export default function SearchPage() {
     { title: "摘要", dataIndex: "summary", key: "summary", render: (value?: string) => value || "—" },
     { title: "操作", key: "actions", render: (_, row) => <Space>
       <Button type="link" onClick={() => setPartnerDetailId(row.enterprise_id)}>企业资料</Button>
+      {row.entity_type === "product" && <Button type="link" onClick={() => setDirectoryProductId(row.entity_id)}>产品详情</Button>}
       {canWrite && row.entity_type === "enterprise" && row.enterprise_id !== selectedEnterpriseId
         ? <Button type="link" onClick={() => void addPartner(row.enterprise_id)}>收藏企业</Button> : null}
     </Space> },
@@ -128,6 +132,7 @@ export default function SearchPage() {
         />
       </div>
       <PartnerDetailDrawer open={Boolean(partnerDetailId)} enterpriseId={partnerDetailId} onClose={() => setPartnerDetailId(null)} />
+      <DirectoryProductDetailDrawer open={Boolean(directoryProductId)} productId={directoryProductId} onClose={() => setDirectoryProductId(null)} />
     </>
   );
 }

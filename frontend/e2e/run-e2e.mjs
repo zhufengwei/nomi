@@ -1936,7 +1936,13 @@ async function scenario15(cdp) {
   })()`);
   const factoryField = `Array.from(${MODAL}.querySelectorAll(".invite-field")).find((f) => f.innerText.includes("实际生产工厂"))`;
   const relationField = `Array.from(${MODAL}.querySelectorAll(".invite-field")).find((f) => f.innerText.includes("产品生产关系"))`;
-  const factory = await selectOption(cdp, factoryField, "越南协作工厂");
+  // 打开弹窗后 GET /workbench/factories 是异步的；单次点击可能落在数据到达之前，
+  // 这里按「打开 → 无选项 → 再打开」重试，避免把偶发时序当成产品缺陷。
+  let factory = "no-option";
+  for (let attempt = 0; attempt < 4 && factory !== "ok"; attempt++) {
+    factory = await selectOption(cdp, factoryField, "越南协作工厂");
+    if (factory !== "ok") await sleep(700);
+  }
   const factoryText = await cdp.eval(`(() => {
     const field = ${factoryField};
     const root = field && field.querySelector(".ant-select");
@@ -1986,6 +1992,45 @@ async function scenario15(cdp) {
       blockedToast, relation, relationText, createClick,
       relations, created: !!created, drawerText: drawerText.slice(0, 300),
     },
+  );
+}
+
+/**
+ * F-06 真实调用链回归（返修 `#7666291219` / `#7666308894` §A.2）。
+ *
+ * 从企业搜索结果的产品行打开「目录产品详情」，页面必须实际调用
+ * `GET /directory/products/{id}` 并渲染该响应的 `moqs`；
+ * 不渲染任何价格字段，也不把 partner detail 的不存在字段当 MOQ。
+ */
+async function scenario16(cdp) {
+  await fetch(`http://127.0.0.1:${MOCK_PORT}/__reset`, { method: "POST" });
+  await navigate(cdp, "/workbench/search");
+  await waitFor(async () => cdp.eval(`!!document.querySelector(".search-toolbar")`), 20000, "搜索页");
+  const typed = await setInput(cdp, ".search-toolbar input", "洗衣篮");
+  const searched = await clickText(cdp, "搜索", "document.querySelector('.search-toolbar')");
+  await waitFor(async () => cdp.eval(`document.querySelectorAll("tbody tr.ant-table-row").length > 0`), 15000, "搜索结果行");
+  const detailClick = await clickText(cdp, "产品详情", "document");
+  await waitFor(async () => cdp.eval(`(() => {
+    const wrapper = document.querySelector(".ant-drawer-content-wrapper");
+    return !!wrapper && wrapper.innerText.includes("最小起订量（MOQ）");
+  })()`), 15000, "目录产品详情抽屉");
+  const drawerText = await cdp.eval(`(() => {
+    const wrapper = document.querySelector(".ant-drawer-content-wrapper");
+    return wrapper ? wrapper.innerText.replace(/\\s+/g, " ").trim().slice(0, 800) : "";
+  })()`);
+  const requests = await mockRequests();
+  const detailRequests = requests.filter((item) => item.kind === "directory-product-detail");
+
+  record(
+    "S16 F-06 目录产品详情消费真实 moqs 字段且只展示 MOQ",
+    typed === "ok" && searched === "ok" && detailClick === "ok"
+      && detailRequests.length === 1
+      && detailRequests[0].path === "/api/v1/directory/products/dir-prod-1"
+      && drawerText.includes("最小起订量 500 pcs")
+      && drawerText.includes("最小起订量 2000 sets")
+      && drawerText.includes("只展示最小起订量（MOQ），不展示阶梯价格")
+      && !/价格阶梯|price_amount|currency_code|12\.50/.test(drawerText),
+    { typed, searched, detailClick, detailRequests, drawerText: drawerText.slice(0, 400) },
   );
 }
 
@@ -2062,6 +2107,7 @@ async function main() {
       }],
       ["S13", () => scenario13(cdp)],
       ["S15", () => scenario15(cdp)],
+      ["S16", () => scenario16(cdp)],
       // 分类数据源失败/未发布的 fail-closed 用例：同一脚本切两种 mock 形态各跑一遍。
       ["S9", async () => {
         await restartMockWithTaxonomy(tmp, "empty");

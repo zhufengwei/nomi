@@ -3,15 +3,7 @@
 import { Alert, Descriptions, Drawer, List, Spin, Tag, Typography } from "antd";
 import { useEffect, useState } from "react";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
-import { MOQ_DISCLOSURE_NOTICE, directoryMoqOf, moqDisplayText } from "@/lib/product-directory-moq";
 import { useAuth } from "@/components/auth-provider";
-
-/** 后端目前只返回 product_id / product_name；多余字段留给后续 MOQ 契约补齐。 */
-interface PartnerProduct {
-  product_id: string;
-  product_name: string;
-  [key: string]: unknown;
-}
 
 interface PartnerDetail {
   enterprise_id: string;
@@ -20,7 +12,7 @@ interface PartnerDetail {
   registered_city?: string | null;
   registered_admin_area_1?: string | null;
   business_types: string[];
-  products: PartnerProduct[];
+  products: { product_id: string; product_name: string }[];
   factories: { factory_id: string; factory_name?: string | null; location?: string | null }[];
   is_bookmarked: boolean;
   note?: string | null;
@@ -107,14 +99,7 @@ export function PartnerDetailDrawer({
           <section>
             <Typography.Title level={5}>公开产品</Typography.Title>
             <List size="small" dataSource={detail.products} locale={{ emptyText: "企业未向当前访问范围披露产品，或尚未登记产品" }}
-              renderItem={(item) => (
-                <List.Item>
-                  <div>
-                    <div>{item.product_name}</div>
-                    <div className="table-subtext">{moqDisplayText(directoryMoqOf(item)) || "未披露 MOQ"}</div>
-                  </div>
-                </List.Item>
-              )} />
+              renderItem={(item) => <List.Item>{item.product_name}</List.Item>} />
           </section>
           <section>
             <Typography.Title level={5}>公开工厂</Typography.Title>
@@ -124,7 +109,7 @@ export function PartnerDetailDrawer({
               </List.Item>} />
           </section>
           <Typography.Paragraph className="page-note">
-            {MOQ_DISCLOSURE_NOTICE} 页面只展示目标企业授权给平台目录的字段；企业撤回披露后，相关公开字段会隐藏，当前企业自己的收藏备注仍由当前企业管理。
+            页面只展示目标企业授权给平台目录的字段。企业撤回披露后，相关公开字段会隐藏；当前企业自己的收藏备注仍由当前企业管理。
           </Typography.Paragraph>
         </div>
       ) : null}
