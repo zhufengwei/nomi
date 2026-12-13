@@ -1,7 +1,7 @@
 # 企业注册与准入闭环设计 V1（DESIGN ONLY）
 
 - **任务：** `CLAUDE-NOMI-AUTH-ADMISSION-DESIGN-001`
-- **修订：** Rev 3（2026-12-13），在 Rev 2 基础上自检补强 admission↔authorization 直连、续期重叠、existing_factory 复用与 outbox/RLS 细节；Rev 2 已纳入 Gate 0 十一条必修主题、豆包 D-01~D-26 与 N-1~N-5、ChatGPT PR #39 审查。
+- **修订：** Rev 4（2026-12-13），关闭 Rev 3 复审残留 N-6（自然人核验受控写入口）与 N-7（核验有效期/撤销状态），并处置 N-8/N-9/N-10/N-12/N-13/N-14；Rev 2 已纳入 Gate 0 十一条必修主题、豆包 D-01~D-26 与 N-1~N-5、ChatGPT PR #39 审查。
 - **基线：** PR #2 HEAD `4610327fa8f9c47b57696e0370f18be96603bfa2`；branch `design/page-inventory-v1`；base `main` `57ae9a9ef90917c6cb01f4427f6b19d9c8eea946`；PR #2 Open/Draft。
 - **状态：** 仅设计交付。未修改业务代码、SQL/DDL、Alembic、测试、配置或 secrets；未执行 SQL/PG16/Alembic/API/E2E；未连接数据库或生产；不合并、不部署。
 - **输入：** Claude AUDIT-001；豆包 X-01/X-02/X-03、D-01~D-26、N-1~N-5；ChatGPT 协调裁定 `#7670018582` 与 PR #39 审查 `#7670252120`；既有 `docs/product/SUPPLIER_ADMISSION_TRANSACTION_DESIGN_V1.md`（D1–D10）。
@@ -145,29 +145,63 @@ CREATE TABLE natural_person_verification (
     'legal_representative','authorized_agent','signer')),
   identity_document_type varchar(40) NOT NULL,
   identity_document_masked varchar(32) NOT NULL,       -- 仅掩码，不存完整证件号
+  identity_document_number_hash char(64) NOT NULL,     -- 带服务端 pepper 的不可逆哈希，用于跨账号唯一绑定
   identity_document_sha256 char(64),                    -- 证件影像/文件哈希；官方渠道核验可空
   identity_document_version_id uuid REFERENCES file_asset_version(id) ON DELETE RESTRICT,
   verification_method varchar(32) NOT NULL CHECK (verification_method IN (
     'document_review','official_registry','notarization','video_identity')),
   evidence_reference varchar(500) NOT NULL,
+  evidence_captured_at timestamptz,                     -- official_registry 必填；记录取证时点
+  evidence_sha256 char(64),                             -- 官方回执/截图哈希，可选
   status varchar(20) NOT NULL DEFAULT 'pending'
-    CHECK (status IN ('pending','verified','rejected','expired')),
+    CHECK (status IN ('pending','submitted','verified','rejected','expired','revoked')),
+  submitted_at timestamptz,
   verified_by_account_id uuid REFERENCES user_account(id),
   verified_at timestamptz,
-  valid_until date,
+  valid_until date NOT NULL,                            -- 必须显式；建议 ≤24 个月，期限 Q 未决
+  revoked_by_account_id uuid REFERENCES user_account(id),
+  revoked_at timestamptz, revoke_reason text,
+  superseded_by_id uuid REFERENCES natural_person_verification(id),
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   CHECK (subject_role <> 'legal_representative' OR person_account_id IS NOT NULL),
+  CHECK (valid_until >= (created_at AT TIME ZONE 'UTC')::date),
+  CHECK (status <> 'verified'
+         OR (verified_by_account_id IS NOT NULL AND verified_at IS NOT NULL)),
+  CHECK (status <> 'revoked'
+         OR (revoked_by_account_id IS NOT NULL AND revoked_at IS NOT NULL AND revoke_reason IS NOT NULL)),
   CHECK (verification_method = 'official_registry'
          OR status <> 'verified'
-         OR (identity_document_version_id IS NOT NULL AND identity_document_sha256 IS NOT NULL))
+         OR (identity_document_version_id IS NOT NULL AND identity_document_sha256 IS NOT NULL)),
+  CHECK (verification_method <> 'official_registry'
+         OR status <> 'verified'
+         OR evidence_captured_at IS NOT NULL)
+);
+
+-- 同一自然人证件同时只能有一条 pending/submitted/verified 绑定（N-8）
+CREATE UNIQUE INDEX uq_natural_person_document_binding
+  ON natural_person_verification (identity_document_type, identity_document_number_hash)
+  WHERE status IN ('pending','submitted','verified');
+
+CREATE TABLE natural_person_verification_event (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  verification_id uuid NOT NULL REFERENCES natural_person_verification(id) ON DELETE RESTRICT,
+  actor_account_id uuid REFERENCES user_account(id),
+  action varchar(32) NOT NULL CHECK (action IN (
+    'created','submitted','verified','rejected','revoked','expired','superseded')),
+  old_status varchar(20), new_status varchar(20),
+  reason text, request_id varchar(120) NOT NULL,
+  occurred_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (verification_id, action, request_id)          -- 幂等去重
 );
 ```
 
-- **绑定关系**：`person_account_id` 是把“自然人”与“登录账号”绑定的唯一依据；姓名相同或上传证件不能自行推导法人。
-- 法人本人快速路径（授 Owner）要求：`subject_role='legal_representative'` 且 `status='verified'`、`person_account_id` 非空、证件文件版本与哈希匹配、核验人具备平台权限、核验时间/依据可审计。
-- 未完成该绑定：法人路径降级为平台人工受控流程，不得直接授 Owner。
-- 证件号仅存掩码与哈希；完整影像走私有 `file_asset_version`，受专用权限与审计约束。
+- **受控写入口**：该表禁止 runtime 直写，创建/提交/核验决定/撤销/过期只能经 §9.2 的五个 `nomi_*_natural_person_verification*` 受控函数；事件写 `natural_person_verification_event` 与平台审计。
+- **绑定关系**：`person_account_id` 是把“自然人”与“登录账号”绑定的唯一依据；姓名相同或上传证件不能自行推导法人。法人本人路径要求 `person_account_id` 非空且等于 `enterprise_authorization.representative_account_id`。
+- **终态语义**：状态流转仅允许 `pending→submitted→verified/rejected`，`verified→expired/revoked`，`revoked/expired` 为终态，不可回到 `verified`；重新核验必须新建记录，旧记录写 `superseded_by_id` 并置 `revoked`（原因 `superseded`）。撤销/过期/替换均写 append-only 事件。
+- **有效期**：`valid_until` 非空；审批与 Owner 授予要求 `valid_until >= current_date`，且 `valid_until >= enterprise_authorization.valid_until`（核验不得短于授权）。
+- **文件绑定**：document 路径要求 `identity_document_version_id` 存在、未被 superseded、`scan_status='clean'`，且版本 sha256 与 `identity_document_sha256` 一致；official_registry 路径要求 `evidence_reference` 可回溯、`evidence_captured_at` 在有效期内，可选 `evidence_sha256`（N-13）。
+- 证件号仅存掩码与带 pepper 哈希；完整影像走私有 `file_asset_version`，受专用权限与审计约束。
 
 #### 3.3.2 授权表（统一企业级/申请级）
 
@@ -226,7 +260,9 @@ CREATE INDEX ix_authorization_enterprise_active
 - **企业级**：`enterprise_id` 非空，`application_id`/`source_revision_id` 为空；可在有效期内被多个申请复用。允许多条 approved 并存（续期/多代理），因此**必须由申请显式引用其中一条**（`supplier_application.enterprise_authorization_id`），审批不自动挑选；某条授权撤销/过期只影响引用它的 admission 与 membership。
 - `existing_factory` 申请可选择引用企业级授权或提供申请级授权；审批时二选一，不得同时生效。
 - 续期：新授权可在旧授权到期前获批，二者并存；旧授权到期只暂停引用它的 admission，新授权下新审批的 admission 不受影响。
-- `representative_verification_id`/`signer_verification_id` 必须由平台核验人创建；法人本人路径还要求 `person_account_id` 与 `representative_account_id` 一致（审批函数校验）。
+- `representative_verification_id`/`signer_verification_id` 必须由平台核验人经受控函数创建；审批时要求记录 `status='verified'`、`valid_until >= current_date` 且 `valid_until >= authorization.valid_until`、`superseded_by_id IS NULL`、未被撤销/过期；法人本人路径还要求 `person_account_id` 与 `representative_account_id` 一致（审批函数同事务校验）。
+- 申请级授权在审批时回填 `enterprise_id` 仅作溯源，不回写 `source_revision_id`/`application_id`，不改变 `authorization_level`，**不得被其他申请复用**（N-10）。
+- 企业级授权的 `enterprise_id` 必须与审批步骤 6 解析出的企业一致；不一致 409 并回滚，不按名称猜测（N-14）。
 
 #### 3.3.3 scope、映射与约束
 
@@ -256,7 +292,8 @@ CREATE UNIQUE INDEX uq_authorization_scope_identity
   NULLS NOT DISTINCT;
 ```
 
-- 映射表由迁移种子维护（建议：`enterprise.profile.manage→admin/editor`、`enterprise.membership.manage→admin`、`enterprise.membership.owner→owner`、`factory.register→admin/editor`、`supplier.apply→admin/editor`、`documents.manage→admin/editor`）。
+- 映射表 `authorization_scope_role_map` 只由 `nomi_migration` 在迁移中写入；runtime/maintenance 无 INSERT/UPDATE/DELETE（N-9）。
+- 建议种子：`enterprise.profile.manage→admin/editor`、`enterprise.membership.manage→admin`、`enterprise.membership.owner→owner`、`factory.register→admin/editor`、`supplier.apply→admin/editor`、`documents.manage→admin/editor`。
 - 未知 scope_code 或非法组合无法插入（复合 FK）；`requires_owner_evidence=true` 的组合要求自然人核验/授权证据。
 - `constraints` 首期只允许白名单键（如 `{"factory_ids":[...]}`），详细结构见 §17 D-20 处置。
 
@@ -508,8 +545,9 @@ stateDiagram-v2
   disputed --> revoked: resolved invalid
 ```
 
-- 审批要求：法人身份核验记录 verified（法人路径）或授权书/签署人核验 verified（代理路径）；材料 `review_status='verified'` 且 `scan_status='clean'`；当前 revision 快照引用的版本与 sha256 一致。
-- 提交要求：法人/代理人核验记录已创建（pending 或 verified）；`approved` 前必须 verified，未通过则停在 `supplement_required`。
+- 审批要求：法人/签署人核验记录 `status='verified'`、`valid_until >= current_date` 且 `>= authorization.valid_until`、`superseded_by_id IS NULL`、未撤销/未过期；主体账号绑定与路径匹配（法人必须 `person_account_id = representative_account_id`）；材料 `review_status='verified'` 且 `scan_status='clean'`；当前 revision 快照引用的版本与 sha256 一致。
+- 提交要求：法人/代理人核验记录已创建并至少 `submitted`；`approved` 前必须 `verified`，未通过则停在 `supplement_required`。
+- 核验记录 `revoked`/`expired` 为终态，不得回到 `verified`；审批与 Owner 授予遇到即失败；撤销时关联 authorization 转 `disputed` 供平台复核（§10.4）。
 - 申请级按 `(application_id, source_revision_id)` 唯一；企业级允许多条 approved 并存，续期不要求先撤销旧授权（见 §3.3.2）。
 
 ### 4.3 `enterprise_membership`
@@ -572,6 +610,7 @@ stateDiagram-v2
 3. **非法人被授权人**：默认 admin/editor；仅显式 Owner 级授权 + 上述证据才可首授/追加 Owner；不得因“第一个申请”自动成为 Owner。
 4. 邀请成员角色不得超过邀请人授权范围；Owner 邀请/授予 Owner 需 step-up。
 5. 角色变更/转移写 membership_event + platform_audit_event，带 authorization_id、原因、request_id。
+6. 所有 Owner 授予（首授/追加/转移/恢复）必须在同一事务锁定并复核核验记录：`status='verified'`、`valid_until` 覆盖授权、未撤销/替换、账号绑定、文件版本/哈希有效；任一失败 409 或 `recovery_required`，不得只依赖审批时快照。
 
 ### 6.3 授权材料私有性
 
@@ -585,7 +624,7 @@ stateDiagram-v2
 
 ### 7.1 全局锁序（D-11）
 
-固定顺序：`supplier_application` → `enterprise_authorization` → `enterprise_registration_identity/enterprise` → `enterprise_membership` → `supplier_admission`。撤销/到期任务使用同一顺序：`authorization` → `enterprise` → `membership` → `admission`。交叉并发测试必须覆盖。
+固定顺序：`supplier_application` → `enterprise_authorization` → `natural_person_verification` → `enterprise_registration_identity/enterprise` → `enterprise_membership` → `supplier_admission`。撤销/到期任务使用同一顺序：`authorization` → `verification` → `enterprise` → `membership` → `admission`。交叉并发测试必须覆盖。
 
 ### 7.2 事务时序
 
@@ -616,14 +655,14 @@ sequenceDiagram
    - 判定规则：`supplier_application.enterprise_authorization_id` 非空 → 只用该企业级授权；为空 → 只用申请级。两者都存在 approved 记录时，按该字段择一，另一条不参与本次授予并写审计说明。
    - 两者都必须：有效期覆盖审批日、材料 verified+clean 且版本/哈希匹配、acting account 被授权覆盖。
 4. 校验 scope→role 映射；未覆盖 → 409，不降级。
-5. 校验自然人核验：法人路径要求 `representative_verification_id` verified 且 `person_account_id = representative_account_id`；代理路径要求授权书/签署人核验 verified。
-6. 解析/创建企业身份（§5.2）；冲突/重复 → 409/disputed。
+5. 锁定并校验自然人核验（`FOR SHARE`，先于企业锁）：`status='verified'`、`valid_until >= current_date` 且 `>= authorization.valid_until`、`superseded_by_id IS NULL`、未被撤销/过期；法人路径要求 `person_account_id = representative_account_id`；代理/签署人路径要求账号绑定或 verified 授权书 + 签署人核验；document 路径校验文件版本未 superseded、`scan_status='clean'` 且 sha256 匹配；official_registry 路径校验 `evidence_captured_at` 可回溯。任一失败 → 409/补充材料。
+6. 解析/创建企业身份（§5.2）；冲突/重复 → 409/disputed。解析后校验企业级授权的 `enterprise_id` 与解析企业一致，不一致 409 回滚（N-14）。
 7. 按 D5 创建/关联 factory/facility/relation；`existing_factory` 必须满足 D3 approved claim（当前 claim 无 API，Q 未决，不得默认闭环）。
 8. Admission：
    - 新企业/新工厂：插入 admission（`source_revision_id` + `authorization_id`）；`23505` → 409 返回已有 id。
    - `existing_factory` 且 `(enterprise, factory)` 已有 active admission：**复用**，不重复插入；复用前校验其 `authorization_id` 仍 approved+有效；若已失效但本次审批授权有效，则在同一事务内把 `authorization_id` 重绑到本次授权并写 event/audit；两者都无效 → 409。写 `application_admission_reuse` 与审计，并仍完整校验 scope/证据。
    - `existing_factory` 且无 active admission：按 D5/claim 规则插入或 409，不得静默跳过。
-9. 首授/追加 Owner 规则（§6.2）；写 membership + events；申请级授权回填 `enterprise_id` 作为溯源。
+9. 首授/追加 Owner 规则（§6.2）；写 membership + events；申请级授权回填 `enterprise_id` 仅作溯源（不得被其他申请复用）。Owner 授予函数必须重复步骤 5 的核验检查，不得只依赖审批快照。
 10. 更新 approved + review event + audit + outbox；任一失败全回滚。
 
 ### 7.4 幂等、兜底与历史例外
@@ -709,7 +748,7 @@ ORDER BY a.decided_at, a.id;
 | 角色 | 能力 | 准入关键表 |
 |---|---|---|
 | `nomi_migration` | DDL/迁移/函数 owner | 全部；仅迁移窗口 |
-| `nomi_runtime` | API | 无直接 DML：enterprise、enterprise_registration_identity、enterprise_authorization*、authorization_*、natural_person_verification、supplier_admission、supplier_admission_event、application_admission_reuse、application_conflict、enterprise_membership、admission_closure_exception、admission_outbox；仅 EXECUTE 受控函数 + 必要 SELECT |
+| `nomi_runtime` | API | 无直接 DML：enterprise、enterprise_registration_identity、enterprise_authorization*、authorization_*、natural_person_verification、natural_person_verification_event、supplier_admission、supplier_admission_event、application_admission_reuse、application_conflict、enterprise_membership、admission_closure_exception、admission_outbox；仅 EXECUTE 受控函数 + 必要 SELECT |
 | `nomi_maintenance` | 到期/撤销/历史回填 | 仅经受控函数；强制审计 |
 | `nomi_readonly` | 监控/报表 | 脱敏视图 SELECT |
 
@@ -717,7 +756,7 @@ ORDER BY a.decided_at, a.id;
 REVOKE INSERT, UPDATE, DELETE ON
   enterprise, enterprise_registration_identity,
   enterprise_authorization, authorization_scope, authorization_document,
-  authorization_event, natural_person_verification,
+  authorization_event, natural_person_verification, natural_person_verification_event,
   supplier_admission, supplier_admission_event,
   application_admission_reuse, application_conflict,
   enterprise_membership, admission_closure_exception, admission_outbox
@@ -733,6 +772,11 @@ FROM nomi_runtime;
 | 函数 | 可写表 | 关键校验 | 调用角色 | 审计 |
 |---|---|---|---|---|
 | `nomi_create_enterprise_identity` | enterprise, identity | 复合键、E3+、唯一冲突 409 | runtime（经审批函数） | ✓ |
+| `nomi_create_natural_person_verification` | natural_person_verification, verification_event | 申请人/代理人、文件版本/哈希、证件号哈希唯一 | runtime | ✓ |
+| `nomi_submit_natural_person_verification` | natural_person_verification, verification_event | pending→submitted、必填证据、幂等 | runtime | ✓ |
+| `nomi_decide_natural_person_verification` | natural_person_verification, verification_event | submitted→verified/rejected；`identity.verify`、reviewer≠submitter、scan clean、版本/哈希、valid_until | platform reviewer | ✓ |
+| `nomi_revoke_natural_person_verification` | natural_person_verification, verification_event, enterprise_authorization | verified→revoked；`identity.revoke`、reason、关联授权 disputed | platform decider | ✓ |
+| `nomi_expire_natural_person_verifications` | natural_person_verification, verification_event | verified→expired；UTC 日期、幂等、锁序 | maintenance | ✓ |
 | `nomi_link_enterprise_identity` | identity | 主体一致、无冲突 | runtime | ✓ |
 | `nomi_open_application_conflict` | application_conflict, supplier_application | 同键非终结申请 | runtime | ✓ |
 | `nomi_resolve_application_conflict` | conflict, application | 独立裁决权限 | runtime | ✓ |
@@ -750,12 +794,17 @@ FROM nomi_runtime;
 
 - 未列入清单的写路径默认禁止；runtime 不拥有表级 DML。
 - SECURITY DEFINER 要求：owner 为迁移角色、固定 `search_path`、无动态 SQL、入参白名单、错误不泄漏内部信息。
+- 核验命令白名单：`create`/`submit`/`verify`/`reject`/`revoke`/`expire`/`supersede`；`supersede` 由“新建记录 + 旧记录 revoke(reason=superseded)”组合完成；未知动作或非法状态跳转一律拒绝。幂等键 `(verification_id, action, request_id)`；重复调用返回当前状态或 409，不得重复写事件。
+- 核验职责分离：提交人不得裁决自己的记录；`verify` 需 `identity.verify`，`revoke` 需 `identity.revoke` 且与核验人分离；紧急单人操作需第二人复核并单独审计。
 
 ### 9.3 平台/企业角色矩阵
 
 | 动作 | 申请人 | owner | admin | reviewer | decider | access manager |
 |---|---|---|---|---|---|---|
 | 提交/修改申请 | ✓ | ✓ | ✓ | — | — | — |
+| 创建/提交自然人核验 | ✓（本人/代理人） | ✓（按 scope） | ✓（按 scope） | — | — | — |
+| 核验决定（verify/reject） | — | — | — | ✓（`identity.verify`） | — | — |
+| 撤销自然人核验 | — | — | — | — | ✓（`identity.revoke`，与核验人分离） | — |
 | 审核材料 | — | — | — | ✓ | — | — |
 | 批准/拒绝 | — | — | — | — | ✓ | — |
 | 首授 Owner | — | — | — | — | ✓+复核+step-up | — |
@@ -764,10 +813,11 @@ FROM nomi_runtime;
 | 读取授权材料 | 本人 | ✓（按 scope） | ✓（按 scope） | ✓（专用权限） | ✓（专用权限） | — |
 
 - 申请人不得审核/裁决自己的申请；reviewer 与 decider 建议强制分离；access manager 不参与准入审批。
+- 新增平台权限 `identity.verify`（reviewer）与 `identity.revoke`（decider，且与核验人分离）；二者必须与 `platform_permissions` 的 DB 化授权和过期检查一致。
 
 ### 9.4 审计
 
-- append-only：`platform_audit_event`、`enterprise_membership_event`、`authorization_event`、`supplier_admission_event` 均加拒改触发器并 REVOKE UPDATE/DELETE（D-16）。
+- append-only：`platform_audit_event`、`enterprise_membership_event`、`authorization_event`、`natural_person_verification_event`、`supplier_admission_event` 均加拒改触发器并 REVOKE UPDATE/DELETE（D-16）。
 - 字段：actor、actor_type、action、resource_id、outcome、request_id、metadata（仅 id/sha256/原因；禁止证件号、文件内容、个人联系方式）。
 - 审计写入与业务事务同提交；审计失败 → 业务回滚。
 
@@ -795,6 +845,13 @@ FROM nomi_runtime;
 - 到期前 30/7/1 天提醒 owner 与平台运营。
 - 恢复必须重新提交授权材料并审核；禁止仅凭邮箱/手机号找回。
 - admission 状态与目录可见性由 effective admission 读取决定：存在 `admission_status='active'` 且其 `authorization_id` 对应授权 `status='approved'`、`current_date BETWEEN valid_from AND valid_until`。历史 `authorization_id IS NULL` 的 admission 在回填前按 legacy 放行并列入风险清单，不得视为已闭环。
+
+### 10.4 自然人核验记录失效（N-7）
+
+- `expired`：UTC 次日起由 `nomi_expire_natural_person_verifications` 标记；幂等，写事件。过期后不得用于新审批、续期或 Owner 授予；既有授权若已超出核验有效期，按授权失效流程处理。
+- `revoked`：平台 decider 经 `nomi_revoke_natural_person_verification` 执行，必须填原因；关联 `enterprise_authorization` 置 `disputed` 并冻结新授予，等待人工复核；不自动删除成员/准入，按复核结论走 §10.1。
+- `superseded`：重新核验时旧记录置 `revoked`（原因 `superseded`）并写 `superseded_by_id`；同一证件唯一索引保证同一时刻只有一条有效绑定。
+- 审批、Owner 授予、授权续期必须实时复核 `status/valid_until/superseded/账号绑定/文件版本与 hash`；不得只信任历史快照。
 
 ---
 
@@ -871,6 +928,14 @@ FROM nomi_runtime;
 | A-27 | P1 | 撤销授权 A，同时存在引用 B 的 admission | 仅 A 关联的 admission 暂停；B 关联不受影响 | 任务/PG16 |
 | A-28 | P2 | draft 授权未附法人核验 | draft 允许；submit/approve 拒绝 | API |
 | A-29 | P2 | 新 admission 缺 authorization_id | DB 触发器拒绝 | PG16 |
+| A-30 | P1 | 核验记录 valid_until 已过，审批/Owner 授予 | 409，无写入 | API/PG16 |
+| A-31 | P1 | 核验记录 revoked，审批/Owner 授予 | 409；关联 authorization=disputed；事件/审计 | API/PG16 |
+| A-32 | P1 | 法人核验 person_account_id 与 representative_account_id 不一致 | 409 | API |
+| A-33 | P1 | 核验文件版本被 superseded 或 sha256 不匹配 | 409 | API |
+| A-34 | P1 | 审批与核验撤销并发 | 锁序下二者互斥；审批失败或撤销后置 disputed，无部分写入 | PG16 并发 |
+| A-35 | P1 | 同一证件哈希建第二条 verified 绑定 | 唯一索引拒绝（23505） | PG16 |
+| A-36 | P2 | 同一 request_id 重放 verify/revoke | 幂等返回，事件仅 1 条 | API/DB |
+| A-37 | P2 | official_registry 无文件但 evidence_captured_at 为空 | verified 写入被 CHECK 拒绝 | PG16 |
 
 现有测试可扩展：`test_workbench_members.py`、`test_enterprise_membership_application_access.py`、`test_platform_supplier_applications.py`、`test_membership_lifecycle_constraints.py`、`test_supplier_applications.py`、`test_private_local_storage.py`、`test_runtime_db_role.py`。全部使用一次性 PG16。
 
@@ -961,6 +1026,15 @@ FROM nomi_runtime;
 | N-3 editor 审批边界 | P3 | 采纳 | §7.3：editor 仅 scope 明确覆盖时可提交；审批只能平台 decider |
 | N-4 source_revision_id DB 非空 | P2 | 采纳 | §3.5：BEFORE INSERT 强制非空；历史行例外 |
 | N-5 PR 元数据漂移 | P3 | 采纳 | 本次修订更新 PR body 的 HEAD/行数/blob |
+| N-6 核验记录无受控写入口 | P2 | 采纳 | §3.3.1 事件表 + §9.2 五个受控函数（创建/提交/核验决定/撤销/过期）+ 命令白名单/角色分离/幂等；A-36 |
+| N-7 审批未复核核验时效/撤销 | P2 | 采纳 | §3.3.1 `valid_until NOT NULL`、`revoked/superseded`；§7.3 step5 同事务锁内校验；§10.4；A-30~A-34 |
+| N-8 证件跨账号唯一绑定 | P3 | 采纳 | §3.3.1 `identity_document_number_hash` + 唯一索引（pending/submitted/verified）；A-35 |
+| N-9 authority 规范化/映射写权限 | P3 | 采纳 | §3.2 统一规范化函数；§3.3.3 映射表仅 migration 写 |
+| N-10 申请级回填企业 id 复用 | P3 | 采纳 | §3.3.2/§7.3：回填仅溯源，不改变级别、不得被其他申请复用 |
+| N-11 索引/并发/权限 [NV] | 观察 | 记录 | §16/§18：Gate 2 PG16 隔离演练，设计闭合不等于运行验证 |
+| N-12 核验变更无独立审计 | P2 | 采纳 | §3.3.1 `natural_person_verification_event` append-only；§9.4 |
+| N-13 official_registry 证据不可回溯 | P3 | 部分采纳 | §3.3.1 `evidence_captured_at` 必填 + 可选 `evidence_sha256`；无文件版本，靠引用与时间点回溯 |
+| N-14 企业级授权企业错配 | P3 | 采纳 | §3.3.2/§7.3 step6：解析企业后校验 `authorization.enterprise_id`，不一致 409 |
 
 ---
 
@@ -969,7 +1043,7 @@ FROM nomi_runtime;
 | # | 主题 | 设计关闭点 |
 |---|---|---|
 | 1 | 授权/scope 复合绑定 | §3.3.3 `(id, authorization_id)` 唯一键；§3.6 membership 复合 FK + CHECK；A-19 |
-| 2 | 法人/被授权人身份与文件版本绑定 | §3.3.1 自然人核验记录（account、文件版本、sha256、核验人/依据/时间）；§3.3.2 引用；§7.3 校验 |
+| 2 | 法人/被授权人身份与文件版本绑定 | §3.3.1 自然人核验记录（account、文件版本、sha256、核验人/依据/时间、valid_until、revoked/superseded、证件哈希唯一）；§3.3.2 引用；§7.3 同事务校验；§9.2 五个受控函数 |
 | 3 | 企业级/申请级授权统一 | §3.3.2 `authorization_level` + CHECK + 申请级唯一；企业级允许多条 approved 但申请必须显式引用；§7.3 二选一 |
 | 4 | admission/revision/application 复合 FK | §3.5 `(source_revision_id, application_id)` FK + `authorization_id` 直连 + current revision 校验；§7.4 触发器 |
 | 5 | 统一复合企业身份键 | §3.2 `(type,country,authority_normalized,value)`；§3.4 冲突键同构；DB 规范化 |
@@ -977,7 +1051,7 @@ FROM nomi_runtime;
 | 7 | 新企业首次 Owner 安全授予 | §6.2(1)：initial_owner 不要求现有 owner，要求证据+无冲突+step-up+独立复核；§7.3 |
 | 8 | 授权撤销/过期与 admission 联动 | §3.5 `supplier_admission.authorization_id` 直连；§10.1 同事务 admission+membership；effective admission；A-10/A-25/A-27 |
 | 9 | pending 身份并发唯一 | §3.2 唯一索引含 pending/verified/disputed；§5.2 初始 verified、23505→409；A-02 |
-| 10 | 准入域受控写入口清单 | §9.2 15 个函数 + 默认禁止 + 撤权清单 |
+| 10 | 准入域受控写入口清单 | §9.2 20 个函数 + 默认禁止 + 撤权清单 |
 | 11 | 最后 Owner 并发锁保护 | §10.2 enterprise 行锁内复核；recovery_required；A-20 |
 
-**自检声明：** 以上为设计层面的关闭点，不等于运行时验证；PG16 索引/并发/触发器/权限行为均 [NV]，需 Gate 2 隔离演练。D-09/D-20/D-24 为部分采纳，理由见 §17；Q1–Q10 仍需产品确认。
+**自检声明：** 以上为设计层面的关闭点，不等于运行时验证；PG16 索引/并发/触发器/权限行为均 [NV]，需 Gate 2 隔离演练。D-09/D-20/D-24/N-13 为部分采纳，理由见 §17；N-6/N-7 已在 Rev 4 关闭；Q1–Q10 仍需产品确认。
