@@ -168,48 +168,101 @@ CREATE INDEX ix_factory_capacity_tenant_active
 
 更关键的是：`factory_capacity_record.created_at` 的默认值是 `now()`（`0003...sql:192-207`），PostgreSQL `now()` 返回**事务开始时间**，不是 INSERT 执行时间。一个在屏障前开始、屏障后才 INSERT/COMMIT 的旧实例长事务，其 `created_at` 会早于屏障时间，任何基于 `created_at < :barrier` 的历史/新写入切分都会误分类。
 
-因此本方案**不依赖 `created_at` 切分**，改用可验证的**写入屏障（drain + 写冻结）**：在 P2 期间冻结产能写入、摘除旧实例并确认旧事务结束，然后以屏障后的锁内计数作为唯一分类依据。
+因此本方案**不依赖 `created_at` 切分**，改用可验证的**写入屏障（角色级 drain + DB 写冻结 + 全量摘要）**。同时，旧连接识别不能只依赖 `application_name`：基线 `backend/app/db/session.py:12` 未设置该参数，`backend/app/core/config.py:13-16` 的 URL 默认值也没有，且运行时代码共用单一 `nomi_runtime` 角色（`docker-compose.yml:92`、`backend/scripts/grant_runtime_role.sql:140-283`）。屏障必须以**版本专属登录角色**为主证据，`application_name` 仅作辅助。
 
 ### 4.2 原子切换顺序
 
 1. **P0 备份与基线**：`pg_dump`；记录 `count(*)`、`sum(quantity)`、`record_status` 分布（不使用 `created_at` 作为分类依据）。
 2. **P1 DDL（不改数据）**：加 `declaring_enterprise_id`、`declaring_relation_id`、`ownership_status`（默认 `legacy_unverified`）、`quarantined_at`、CHECK、复合 FK、租户索引。DDL 完成后旧版本应用仍可正常运行（新列不参与其 SQL）。
-3. **P2 写入屏障（drain + 写冻结）**：
-   a. **冻结写入**：在入口层对产能写接口（`POST/PUT .../capacity`、`POST .../capacity/{id}/archive`）返回 503/维护模式；确保旧、新实例都无法写入。
-   b. **摘除旧实例**：下线全部旧版本实例；新版本（v2）可先启动但保持写接口关闭。
-   c. **确认旧事务结束（DB 证据）**：
+3. **P2 写入屏障（角色级 drain + DB 写冻结 + 摘要基线）**：
+   **前置条件（Stage C 必须先在隔离环境建立；不满足则本方案不可执行）：**
+   - **版本专属 DB 登录角色**：`nomi_runtime_v1`、`nomi_runtime_v2`（后续版本同理）。当前基线只有一个共享 `nomi_runtime`，`grant_runtime_role.sql` 硬编码该名称，Stage C 需参数化或新增角色脚本；表 owner 不得是应用角色。
+   - 各版本部署的 `DATABASE_URL` 使用自身角色与独立密码；连接池/代理必须透传凭据，不能把多个版本合并到同一服务角色；代理若无法区分，改为直连或 per-version 凭据，否则 fail-closed。
+   - v2+ 在 `app/db/session.py` 的 engine 中强制 `application_name`（如 `nomi-api-v2`）；该标识只作辅助证据，不能单独证明旧连接已结束。
+   a. **冻结全部写入主体**：
+      - HTTP 入口对产能写接口（`POST/PUT .../capacity`、`POST .../capacity/{id}/archive`）返回 503；
+      - 静态盘点所有可写 `factory_capacity_record` 的主体：当前仓库只有 API 路径写入（`workbench_factories.py:756-820`、`workbench_factory_maintenance.py:183-240`），无产能后台任务/脚本；运行时角色通过 `grant_runtime_role.sql` 获得全部业务表 DML；迁移/运维角色可直写。
+      - **DB 级冻结**（防止入口旁路/直连）：
+        ```sql
+        REVOKE INSERT, UPDATE, DELETE ON TABLE public.factory_capacity_record
+          FROM nomi_runtime_v1, nomi_runtime_v2;
+        -- 并对盘点出的其他非迁移写入角色逐一 REVOKE
+        ```
+        冻结后只有迁移/owner 角色可写；P3 只使用该角色的单一连接。无法列出并撤销全部非迁移写入角色 → 保持维护模式。
+   b. **旧角色 drain 与禁止重连**：
       ```sql
-      -- 只读证据：旧版本连接（示例按 application_name 约定为 nomi-api-v1）
-      SELECT pid, usename, application_name, state, xact_start, query_start
+      ALTER ROLE nomi_runtime_v1 NOLOGIN;
+      SELECT pg_terminate_backend(pid)
         FROM pg_stat_activity
-       WHERE application_name = 'nomi-api-v1';
+       WHERE usename = 'nomi_runtime_v1'
+         AND datname = current_database()
+         AND pid <> pg_backend_pid();
       ```
-      要求连续两次（间隔 ≥ 30s）查询结果为空；对仍在 `active` / `idle in transaction` 的旧后端执行 `pg_terminate_backend(pid)`，并记录被终止的 pid 与事务（其未提交写入随之回滚，不会产生行）。
-   d. **记录屏障与基线（DB 时钟）**：旧连接清零后，在同一连接执行：
+      重复终止直到 0；验证 `pg_roles.rolcanlogin = false`；轮换/作废旧密码，旧部署不再具备可登录凭据。
+   c. **全量会话与可写角色盘点（覆盖 application_name 缺失/代理改写）**：
+      ```sql
+      -- 目标库全部会话：逐行核对角色、application_name、client_addr、状态、事务开始时间
+      SELECT pid, usename, application_name, client_addr, state,
+             xact_start, query_start
+        FROM pg_stat_activity
+       WHERE datname = current_database();
+
+      -- 当前仍可写该表的角色清单
+      SELECT r.rolname
+        FROM pg_roles r
+       WHERE has_table_privilege(r.rolname, 'public.factory_capacity_record',
+                                 'INSERT,UPDATE,DELETE');
+      ```
+      允许的连接仅为：v2 角色（写冻结下空闲/只读）、迁移/owner 会话（P3 单连接）、只读监控角色。**未知写入角色、application_name 为空/不在约定集合且具备写权限的会话、经代理共享的服务角色 → fail-closed，停留维护模式，不得 P3。** 连续两次（间隔 ≥30s）快照一致。
+   d. **记录屏障、基线与确定性摘要（DB 时钟）**：
       ```sql
       SELECT clock_timestamp() AS barrier_at;
-      SELECT count(*) AS post_drain_baseline
+
+      SELECT count(*) AS post_drain_count,
+             md5(string_agg(
+                 id::text || '|' || factory_profile_id::text || '|' ||
+                 coalesce(product_id::text, '') || '|' ||
+                 coalesce(product_factory_relation_id::text, '') || '|' ||
+                 capacity_type || '|' || quantity::text || '|' ||
+                 quantity_unit || '|' || period_type || '|' ||
+                 coalesce(period_start::text, '') || '|' ||
+                 coalesce(period_end::text, '') || '|' ||
+                 statistic_date::text || '|' || record_status || '|' ||
+                 coalesce(archived_at::text, '') || '|' || updated_at::text,
+                 E'\n' ORDER BY id)) AS post_drain_digest
         FROM factory_capacity_record
        WHERE ownership_status = 'legacy_unverified';
       ```
-      `barrier_at` 与 `post_drain_baseline` 写入迁移记录；此后不存在可提交的旧版本事务。
-   e. **证据标准**：入口 503 日志、实例清单（全部 ≥ v2）、两次空的 `pg_stat_activity` 快照、被终止会话清单、`barrier_at` 与 `post_drain_baseline`。**无法给出这些证据则保持维护模式，禁止进入 P3。**
-4. **P3 隔离历史行（单事务：先取锁 → 锁内计数复核 → 再 UPDATE）**：
+      - 摘要覆盖全部稳定业务列 + `updated_at`，按 `id` 排序，NULL 以空串编码；大表按 `id` 分块计算再聚合，或使用 order-independent `bit_xor(hashtextextended(...))` 并注明碰撞概率。
+      - 20 行抽样仅作人工核验，**不能**替代全量摘要。
+   e. **证据标准**：入口 503 日志；角色 `NOLOGIN` 与密码轮换记录；DB 级 `REVOKE` 执行记录与可写角色清单；两次全量会话快照；被终止 pid 清单；`barrier_at`、`post_drain_count`、`post_drain_digest`；全部写入主体覆盖说明。任何一项缺失 → 维护模式，禁止 P3。
+4. **P3 隔离历史行（单事务：先取锁 → 锁内计数与摘要复核 → 再 UPDATE）**：
    ```sql
    BEGIN;
    -- (1) 先取得 EXCLUSIVE 表锁；锁持有期间不允许任何 INSERT/UPDATE/DELETE
    LOCK TABLE factory_capacity_record IN EXCLUSIVE MODE;
 
-   -- (2) 锁内复核：与屏障后基线计数比较，不依赖 created_at
-   SELECT count(*) AS legacy_now
+   -- (2) 锁内复核：计数 + 确定性摘要，均与屏障基线比较
+   SELECT count(*) AS legacy_now,
+          md5(string_agg(
+              id::text || '|' || factory_profile_id::text || '|' ||
+              coalesce(product_id::text, '') || '|' ||
+              coalesce(product_factory_relation_id::text, '') || '|' ||
+              capacity_type || '|' || quantity::text || '|' ||
+              quantity_unit || '|' || period_type || '|' ||
+              coalesce(period_start::text, '') || '|' ||
+              coalesce(period_end::text, '') || '|' ||
+              statistic_date::text || '|' || record_status || '|' ||
+              coalesce(archived_at::text, '') || '|' || updated_at::text,
+              E'\n' ORDER BY id)) AS legacy_digest
      FROM factory_capacity_record
     WHERE ownership_status = 'legacy_unverified';
 
    -- (3) 应用判定：
-   --     * legacy_now <> :post_drain_baseline → ROLLBACK：
-   --       说明屏障后仍有写入进入（漏网旧实例/旧事务/绕过入口），
-   --       不更新任何行；定位来源并重新执行 P2 屏障。
-   --     * legacy_now = :post_drain_baseline → 全部为屏障前历史行：
+   --     * legacy_now <> :post_drain_count 或 legacy_digest <> :post_drain_digest
+   --       → ROLLBACK：集合或内容已变化（新增/删除/替换/更新），
+   --         不更新任何行；排查未冻结写入主体并重做 P2 屏障。
+   --     * 两者都相等 → 屏障后无任何变化，全部为历史行：
    UPDATE factory_capacity_record
       SET quarantined_at = now()
     WHERE ownership_status = 'legacy_unverified'
@@ -217,11 +270,10 @@ CREATE INDEX ix_factory_capacity_tenant_active
 
    COMMIT;
    ```
-   - 分类依据是“屏障成立后 legacy 行计数不增”，**不是** `created_at`；`now()` 事务时间语义因此不再影响分类。
-   - **失败动作：** 计数不等时事务 `ROLLBACK`，不产生任何隔离写入；保持维护模式，排查入口旁路/旧事务后重做屏障。
-   - **锁覆盖：** EXCLUSIVE 锁必须在同一事务内覆盖“锁内计数”和“历史行 UPDATE”。
-   - 屏障期间写入冻结，P3 不需要也不允许把 `created_at` 作为分类条件。
-5. **P4 上线读路径（v3）**：所有列表/计数/更新/归档按 `declaring_enterprise_id` + `ownership_status='verified'` 过滤；隔离行对普通企业不可见；确认 v3 生效后再解除入口写冻结，并验证新写入均带 `verified` 归属。
+   - 分类依据是“屏障成立后 legacy 集合与内容完全不变”，**不是** `created_at`。
+   - **失败动作：** 计数或摘要任一不等 → `ROLLBACK`，不产生任何隔离写入；保持维护模式。
+   - **锁覆盖：** EXCLUSIVE 锁必须在同一事务内覆盖“锁内计数/摘要”和“历史行 UPDATE”。
+5. **P4 上线读路径（v3）**：所有列表/计数/更新/归档按 `declaring_enterprise_id` + `ownership_status='verified'` 过滤；隔离行对普通企业不可见；确认 v3 生效后再恢复 v2 角色 DML 授权并解除入口写冻结，验证新写入均带 `verified` 归属。
 6. **P5 复核**：见 §4.3；任何一项不满足时：P4 之前可回滚到 v2（写归属、旧读路径）；**P4 之后禁止回滚到无租户过滤的读代码**，只能回滚到保留过滤的兼容版本 v3r（见 §4.4）或停止产能读服务进入维护模式。
 
 ### 4.3 守恒校验（每阶段执行）
@@ -229,11 +281,11 @@ CREATE INDEX ix_factory_capacity_tenant_active
 - `count(*)` 前后相等；
 - `sum(quantity)` 前后相等；
 - `record_status` 分布一致；
-- P3 前：屏障后记录 `post_drain_baseline`（legacy 计数）；P3 锁内 `legacy_now` 必须等于该值；
-- P3 后：`legacy_unverified` 行数 = `post_drain_baseline`；屏障至 P4 前写入冻结，`verified` 行数保持 0；
+- P3 前：屏障后记录 `post_drain_count` 与 `post_drain_digest`（legacy 集合/内容摘要）；P3 锁内 `legacy_now` 与 `legacy_digest` 必须同时相等；
+- P3 后：`legacy_unverified` 行数 = `post_drain_count`；屏障至 P4 前写入冻结，`verified` 行数保持 0；
 - 分类不依赖 `created_at`；`barrier_at` 仅用于审计与日志；
 - `legacy_unverified` 且 `quarantined_at IS NULL` 的行数 = 0；
-- 非数量字段抽样 20 行（id/factory/type/period/statistic_date）迁移前后一致；
+- 20 行抽样（id/factory/type/period/statistic_date）仅作人工核验，不能替代全量摘要；
 - `verified` 行不存在 `declaring_*` 为空；不存在复合 FK 失配。
 
 ### 4.4 回滚（区分 P4 前 / P4 后）
@@ -319,8 +371,10 @@ Dry-run 输出建议（脚本化）：分类计数、隔离计数、守恒对照
 | T10 同厂多企业 legacy 对照 | 同一工厂下 A、B 各有多条 legacy 行（隔离态） | A/B 列表均不含 legacy 行；计数不含；双方无法通过 ID 看到对方行 |
 | T11 多候选/证据缺失强制隔离 | 构造 1 条产品关系可关联多家企业的历史行 | 迁移后仍为 `legacy_unverified`、不可见；不自动分配；核实端点可人工指定并写审计 |
 | T12 P4 后回滚安全 | 启用租户过滤后模拟 P5 失败与应用回滚 | B 始终无法读取 A 的产能明细、产品名称与计数；回滚版本保留过滤；无法保证隔离时产能读接口返回 503/维护而非全量共享 |
-| T13 屏障后计数复核 | 屏障后基线记录完成、P3 拿锁前，由入口旁路或漏网旧实例插入 1 条 legacy 行 | P3 锁内 `legacy_now` 与 `post_drain_baseline` 不等 → ROLLBACK 且该行未被隔离；排查入口旁路/旧实例后重建屏障 |
-| T14 屏障前长事务 | 旧实例在屏障前开启事务，屏障/写冻结后才 INSERT 并 COMMIT（默认 `created_at=now()` 早于屏障） | 屏障步骤必须发现并 `pg_terminate_backend` 该会话（未提交写入回滚）或等待其结束；P3 计数等于基线；不得把该行静默标为历史。若提交发生在屏障完成前，则计入 `post_drain_baseline` 并作为历史行隔离（有记录、非静默） |
+| T13 屏障后集合复核 | 屏障后基线记录完成、P3 拿锁前，由入口旁路/漏网写入新增或替换 1 条 legacy 行 | P3 锁内 `legacy_now`/`legacy_digest` 与基线不等 → ROLLBACK，且无任何隔离写入；排查未冻结写入主体后重建屏障 |
+| T14 旧连接标识缺失/长事务 | 旧角色会话 `application_name` 为空或经代理改写；另一个会话在屏障前开启事务、屏障后才 INSERT/COMMIT | 角色级 drain 必须发现并 `pg_terminate_backend` 旧角色会话（未提交回滚）；旧角色 `NOLOGIN` 阻止重连；未知写入会话使屏障 fail-closed，不得 P3；不得把长事务行静默标为历史 |
+| T15 DELETE+INSERT 计数不变 | 冻结基线后删除 1 条 legacy 行并插入另 1 条 legacy 行 | 计数相等但摘要不同 → P3 ROLLBACK；若 DB 级冻结生效，操作本身被拒绝 |
+| T16 UPDATE 内容计数不变 | 冻结基线后更新 1 条 legacy 行业务字段（如 quantity） | 计数不变但摘要不同 → P3 ROLLBACK；若 DB 级冻结生效，操作本身被拒绝 |
 
 测试数据：一次性 PG16，构造 A/B/C 三企业、共享工厂、owner/partner/operator/authorized_manager 关系、ended 关系、archived 行、无 product_id 行、legacy 行。
 
@@ -334,6 +388,9 @@ Dry-run 输出建议（脚本化）：分类计数、隔离计数、守恒对照
 4. **前端影响**：产能列表可能变为空，需 WorkBuddy 配合“历史记录核实中”的提示，不得显示为“无产能”。
 5. **设备权限（R-01）、F-28-1 能力声明披露、R-03 产品关系过滤**不在本方案范围，分别处理。
 6. **迁移可逆性**：一旦出现 `verified` 行，降级必须拒绝；需要明确运维窗口。
+7. **版本专属角色是 Stage C 前置改造**：需新增/参数化角色脚本（当前 `grant_runtime_role.sql` 硬编码 `nomi_runtime`）、为每个版本配置独立密码与 `DATABASE_URL`，并确认连接池/代理透传凭据；代理共享服务角色时无法按版本 drain，方案不可执行。
+8. **DB 级冻结的恢复**：P2 对非迁移角色 `REVOKE` 产能表 DML，P4 后需按最小权限恢复 v2+ 授权；恢复脚本必须在 Stage C 演练中测试，遗漏会导致产能写功能不可用。
+9. **摘要成本与碰撞**：全表 `md5(string_agg)` 在超大表上有排序/内存成本；分块或 `bit_xor` 方案需在 Stage C 用代表性数据量测并记录；摘要碰撞概率虽低但非零，需与 DB 级冻结证据配合使用。
 
 ## 8. NOT RUN
 
@@ -352,4 +409,6 @@ Dry-run 输出建议（脚本化）：分类计数、隔离计数、守恒对照
 | F-06 反例偏弱 | P3 | §6 增 T10 同厂多企业 legacy 对照、T11 多候选强制隔离 |
 | F-07 回滚安全（ChatGPT 预审） | P1 | §4.2/§4.4 区分 P4 前后：P4 后禁止回滚到无过滤读；提供保留过滤的 v3r，否则停读（503）；列与约束始终保留；增 T12 回滚反例 |
 | F-01 复审（锁内复核，ChatGPT 复核） | P1 | §4.2 P3 改为先取 `EXCLUSIVE` 锁、同一事务内复核 legacy 计数；非预期增量立即 `ROLLBACK`；增 T13 |
-| F-08 时间边界（ChatGPT 复核） | P1 | §4.1/§4.2 明确 `created_at DEFAULT now()` 为事务开始时间，不再用时间戳切分；改为 P2 写入冻结 + 旧实例/旧事务 drain + DB 证据 + `post_drain_baseline`，P3 锁内按计数相等分类；增 T14 |
+| F-08 时间边界（ChatGPT 复核） | P1 | §4.1/§4.2 明确 `created_at DEFAULT now()` 为事务开始时间，不再用时间戳切分；改为 P2 写入冻结 + 旧实例/旧事务 drain + DB 证据 + 基线，P3 锁内按计数相等分类；增 T14 |
+| F-09 旧连接识别（ChatGPT 预审） | P1 | §4.2 改为版本专属 DB 登录角色为主证据：旧角色 `NOLOGIN` + 轮换密码 + 终止全部会话；`application_name` 仅辅助；全量会话与可写角色盘点，未知写入主体 fail-closed；增 T14（标识缺失/代理改写/长事务） |
+| F-10 集合/内容守恒（ChatGPT 预审） | P2 | §4.2 P2 增加 DB 级 `REVOKE` 冻结全部非迁移写入角色；基线改记 `post_drain_count` + `post_drain_digest`（稳定业务列 + `updated_at`，按 id 排序）；P3 锁内计数与摘要同时比对；增 T15（删除+插入）、T16（更新内容） |
