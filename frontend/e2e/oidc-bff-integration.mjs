@@ -63,6 +63,7 @@ const publicJwk = {
   alg: "RS256",
 };
 const pendingCodes = new Map();
+const issuerEvents = [];
 
 function issueIdToken(nonce) {
   const now = Math.floor(Date.now() / 1000);
@@ -93,6 +94,7 @@ async function readBody(request) {
 const issuerServer = createServer(async (request, response) => {
   const url = new URL(request.url || "/", OIDC_ISSUER);
   if (request.method === "GET" && url.pathname === "/.well-known/jwks.json") {
+    issuerEvents.push("jwks");
     const body = JSON.stringify({ keys: [publicJwk] });
     response.writeHead(200, {
       "Content-Type": "application/json",
@@ -104,6 +106,7 @@ const issuerServer = createServer(async (request, response) => {
   }
 
   if (request.method === "GET" && url.pathname === "/authorize") {
+    issuerEvents.push("authorize");
     const clientId = url.searchParams.get("client_id");
     const redirectUri = url.searchParams.get("redirect_uri");
     const state = url.searchParams.get("state");
@@ -134,6 +137,7 @@ const issuerServer = createServer(async (request, response) => {
   }
 
   if (request.method === "POST" && url.pathname === "/token") {
+    issuerEvents.push("token");
     const form = new URLSearchParams(await readBody(request));
     const code = form.get("code") || "";
     const record = pendingCodes.get(code);
@@ -278,10 +282,16 @@ async function main() {
     })()`);
     assert(clickedControl, "Unable to activate OIDC login control");
     console.log("[browser] login control activated; waiting for callback");
-    await waitFor(async () => {
-      const current = await cdp.evaluate("window.location.href");
-      return current.startsWith(`${BASE}/workbench`);
-    }, "OIDC callback and redirect to workbench", 45000);
+    try {
+      await waitFor(async () => {
+        const current = await cdp.evaluate("window.location.href");
+        return current.startsWith(`${BASE}/workbench`);
+      }, "OIDC callback and redirect to workbench", 45000);
+    } catch (error) {
+      const currentUrl = await cdp.evaluate("window.location.href").catch((detail) => String(detail));
+      console.error("[browser] callback diagnostic", { currentUrl, issuerEvents });
+      throw error;
+    }
     console.log("[browser] OIDC callback redirected to workbench");
 
     const session = await waitFor(async () => {
