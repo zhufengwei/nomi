@@ -660,8 +660,10 @@ sequenceDiagram
   participant DB as PostgreSQL
   API->>DB: BEGIN
   API->>DB: lock supplier_application FOR UPDATE
-  API->>DB: load current revision + authorization(s) + documents + verifications
-  API->>DB: verify status/validity/scope/evidence/version-hash
+  API->>DB: load current revision + candidate authorization(s)
+  API->>DB: lock selected enterprise_authorization FOR SHARE
+  API->>DB: lock referenced natural_person_verification FOR SHARE
+  API->>DB: load documents + verify status/validity/scope/evidence/version-hash
   API->>DB: lock/resolve enterprise_registration_identity
   API->>DB: create/link enterprise, factory, relation
   API->>DB: grant membership(s) per scope (first/added owner rules)
@@ -680,6 +682,7 @@ sequenceDiagram
    - 企业级：`supplier_application.enterprise_authorization_id` 必须非空且指向该企业一条 `status='approved'`、有效期覆盖审批日的授权；不自动挑选。
    - 判定规则：`supplier_application.enterprise_authorization_id` 非空 → 只用该企业级授权；为空 → 只用申请级。两者都存在 approved 记录时，按该字段择一，另一条不参与本次授予并写审计说明。
    - 两者都必须：有效期覆盖审批日、材料 verified+clean 且版本/哈希匹配、acting account 被授权覆盖。
+   - **并发锁定（A-50）：** 授权择一后，必须在当前事务中对所选 `enterprise_authorization` 行执行 `SELECT ... FOR SHARE`；锁序严格为 application → authorization → verification。随后才对所引用的核验记录执行 `FOR SHARE`。该锁与撤销/过期事务的 UPDATE 锁互斥：若撤销先提交，审批重新读取状态并以 409 失败；若审批先取得共享锁，撤销等待审批提交后再执行。禁止仅用未加锁的先前读取结果授予 admission/membership。
 4. 校验 scope→role 映射；未覆盖 → 409，不降级。
 5. 锁定并校验自然人核验（`FOR SHARE`，先于企业锁）：`status='verified'`、`valid_until >= current_date` 且 `>= authorization.valid_until`、`superseded_by_id IS NULL`、未被撤销/过期；法人路径要求 `person_account_id = representative_account_id`；代理/签署人路径要求账号绑定或 verified 授权书 + 签署人核验；document 路径校验文件版本未 superseded、`scan_status='clean'` 且 sha256 匹配；official_registry 路径校验 `evidence_captured_at` 可回溯。任一失败 → 409/补充材料。
 6. 解析/创建企业身份（§5.2）；冲突/重复 → 409/disputed。解析后校验企业级授权的 `enterprise_id` 与解析企业一致，不一致 409 回滚（N-14）。
@@ -1050,6 +1053,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE nomi_readonly IN SCHEMA public
 | A-47 | P1 | 审批与核验撤销并发 | 按 §7.1 锁序无死锁；一方等待/失败，无部分写入 | PG16 并发 |
 | A-48 | P1 | 授权撤销与核验撤销并发 | 锁序一致；结果可解释，无死锁 | PG16 并发 |
 | A-49 | P1 | 任意建表角色的默认 ACL 授予 runtime/maintenance 写 | Gate 2 catalog 断言失败 | PG16/CI |
+| A-50 | P1 | 审批与所选 authorization 的 revoke/expire 并发 | 授权行 `FOR SHARE` 与撤销 UPDATE 互斥；撤销先提交则审批 409，审批先锁定则撤销等待；无失效授权新授予、无部分写入、无死锁 | PG16 并发 |
 
 现有测试可扩展：`test_workbench_members.py`、`test_enterprise_membership_application_access.py`、`test_platform_supplier_applications.py`、`test_membership_lifecycle_constraints.py`、`test_supplier_applications.py`、`test_private_local_storage.py`、`test_runtime_db_role.py`。全部使用一次性 PG16。
 
