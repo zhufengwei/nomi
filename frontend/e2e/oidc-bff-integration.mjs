@@ -182,10 +182,13 @@ class CDP {
 
   static async connect(url) {
     const socket = new WebSocket(url);
-    await new Promise((resolve, reject) => {
-      socket.addEventListener("open", resolve, { once: true });
-      socket.addEventListener("error", reject, { once: true });
-    });
+    await Promise.race([
+      new Promise((resolve, reject) => {
+        socket.addEventListener("open", resolve, { once: true });
+        socket.addEventListener("error", reject, { once: true });
+      }),
+      sleep(10000).then(() => { throw new Error("Timed out connecting to Chrome DevTools WebSocket"); }),
+    ]);
     return new CDP(socket);
   }
 
@@ -250,11 +253,13 @@ async function main() {
     const page = targets.find((target) => target.type === "page");
     assert(page?.webSocketDebuggerUrl, "Chrome page target missing");
     cdp = await CDP.connect(page.webSocketDebuggerUrl);
+    console.log("[browser] connected to Chromium DevTools");
     await cdp.send("Page.enable");
     await cdp.send("Network.enable");
 
     await cdp.send("Page.navigate", { url: `${BASE}/login` });
     await waitFor(async () => (await cdp.evaluate("document.readyState")) === "complete", "NOMI login page");
+    console.log("[browser] NOMI login page loaded");
     const loginControl = await waitFor(
       async () => cdp.evaluate(`(() => {
         const anchor = Array.from(document.querySelectorAll("a")).find((item) => item.getAttribute("href") === "/api/auth/login");
@@ -272,10 +277,12 @@ async function main() {
       return null;
     })()`);
     assert(clickedControl, "Unable to activate OIDC login control");
+    console.log("[browser] login control activated; waiting for callback");
     await waitFor(async () => {
       const current = await cdp.evaluate("window.location.href");
       return current.startsWith(`${BASE}/workbench`);
     }, "OIDC callback and redirect to workbench", 45000);
+    console.log("[browser] OIDC callback redirected to workbench");
 
     const session = await waitFor(async () => {
       const value = await cdp.evaluate(
@@ -285,12 +292,14 @@ async function main() {
     }, "authenticated BFF session");
     assert(session.status === 200, "BFF session did not return HTTP 200");
     assert(session.body.account?.email === "nomi-browser-e2e@example.test", "Unexpected account returned by BFF session");
+    console.log("[browser] BFF session authenticated via FastAPI");
 
     const organizations = await cdp.evaluate(
       "(async () => { const r = await fetch('/api/backend/workbench/organizations', {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()",
     );
     assert(organizations.status === 200, `BFF -> FastAPI organizations returned ${organizations.status}`);
     assert(Array.isArray(organizations.body.items), "Organizations response has no items array");
+    console.log("[browser] BFF proxy returned organizations from FastAPI");
 
     const cookies = await cdp.send("Network.getAllCookies");
     const tokenCookie = cookies.cookies.find((cookie) => cookie.name === "nomi_id_token");
