@@ -255,8 +255,9 @@ async function main() {
 
     await cdp.send("Page.navigate", { url: `${BASE}/login` });
     await waitFor(async () => (await cdp.evaluate("document.readyState")) === "complete", "NOMI login page");
-    const loginControl = await cdp.evaluate(
-      "Boolean(document.querySelector('a[href=\"/api/auth/login\"]'))",
+    const loginControl = await waitFor(
+      async () => cdp.evaluate("Boolean(document.querySelector('a[href=\\\"/api/auth/login\\\"]'))"),
+      "hydrated OIDC login link",
     );
     assert(loginControl, "Login page did not render the OIDC login link");
     await cdp.evaluate("document.querySelector('a[href=\"/api/auth/login\"]').click()");
