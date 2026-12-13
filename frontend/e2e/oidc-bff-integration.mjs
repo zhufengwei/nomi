@@ -8,7 +8,6 @@ import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import {
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
