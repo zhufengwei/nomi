@@ -62,8 +62,18 @@
 SELECT record_status, count(*) FROM factory_capacity_record GROUP BY record_status;
 
 -- 是否存在可信审计证据（预期 0）
+-- 注意：platform_audit_event.resource_id 在 0003 DDL 中为 UUID（`resource_id UUID`），
+-- 必须按 UUID 比较，不能写成 `c.id::text`。
 SELECT count(*) FROM platform_audit_event
 WHERE resource_type ILIKE '%capacity%' OR action ILIKE '%capacity%';
+
+-- 可信映射候选（若未来有写入方）：UUID 对 UUID
+SELECT count(DISTINCT c.id)
+FROM factory_capacity_record c
+JOIN platform_audit_event e
+  ON e.resource_type = 'factory_capacity_record'
+ AND e.resource_id = c.id
+WHERE e.actor_type = 'enterprise_user';
 
 -- 是否为多候选（即使存在也不得据此分配）
 SELECT c.id, count(DISTINCT pfr.enterprise_id) AS candidates
@@ -88,16 +98,23 @@ SELECT count(*) FROM factory_capacity_record
 WHERE NOT EXISTS (
   SELECT 1 FROM platform_audit_event e
   WHERE e.resource_type = 'factory_capacity_record'
-    AND e.resource_id = factory_capacity_record.id::text
+    AND e.resource_id = factory_capacity_record.id
 );
 ```
 
 ### 2.3 人工核实流程（迁移后）
 
 1. 隔离行保留原值，`ownership_status='legacy_unverified'`，对所有企业不可见。
-2. 平台运营导出隔离清单（不含跨企业可见性），要求申报企业提供凭据（原始录入时间、批次、产品关系历史）。
-3. 核实通过后由专用管理端点写入 `declaring_enterprise_id/declaring_relation_id` 并置 `verified`，写入平台审计事件。
+2. **核实端点（Stage C 契约）**：`POST /platform/factory-capacity/{id}/ownership`
+   - 权限：平台权限 `factory_capacity.reconcile_ownership`（沿用 `require_platform_permission`）；普通企业角色与运营会话均不可调用；不提供企业自助认领。
+   - 入参：`declaring_enterprise_id`、`declaring_relation_id`、`evidence_reference`、`expected_updated_at`。
+   - 校验：关系必须存在且属于 `(enterprise_id, factory_id)`；不允许把记录分配给当前 owner 以外的任意企业，除非凭据已人工核验（凭据引用必填）。
+   - 事务：`SELECT ... FOR UPDATE` 锁定该行；单事务内写归属、置 `verified`、清 `quarantined_at`。
+   - 审计：写 `platform_audit_event`，`resource_type='factory_capacity_record'`、`resource_id=<uuid>`、`action='factory_capacity.reconcile_ownership'`、`actor_type='platform_operator'`、`metadata={evidence_reference, previous_status}`。
+   - 幂等：同一行重复核实请求返回 409；已 `verified` 行不得改归属（需单独反向更正流程，另行设计）。
+3. 核实后企业立即可见该记录；普通企业任何接口都不能触发核实或写归属。
 4. 无凭据的记录保持隔离，不删除、不分配。
+5. **快照一致性**：核实批处理必须在单连接快照（REPEATABLE READ）内读取待核实清单并逐行锁更新；批处理期间新隔离行不进入本批。守恒抽样记录批前后 `verified/legacy` 计数。
 
 ---
 
@@ -118,9 +135,9 @@ ALTER TABLE factory_capacity_record
            = (declaring_enterprise_id IS NOT NULL
               AND declaring_relation_id IS NOT NULL));
 
--- 关系与申报企业/工厂的一致性（推荐）
-CREATE UNIQUE INDEX uq_efr_id_enterprise_factory
-  ON enterprise_factory_relation (id, enterprise_id, factory_profile_id);
+-- 关系与申报企业/工厂的一致性（复用 0015 既有唯一约束
+-- uq_enterprise_factory_relation_identity (id, enterprise_id, factory_profile_id)，
+-- 不重复创建唯一索引）
 ALTER TABLE factory_capacity_record
   ADD CONSTRAINT fk_factory_capacity_declaring_relation
   FOREIGN KEY (declaring_relation_id, declaring_enterprise_id, factory_profile_id)
@@ -143,21 +160,50 @@ CREATE INDEX ix_factory_capacity_tenant_active
 
 ---
 
-## 4. 迁移步骤与守恒（Stage C 演练用）
+## 4. 迁移步骤与守恒（Stage C 演练用，含并发窗口）
 
-1. **备份**：`pg_dump` 全库 + 记录 `factory_capacity_record` 行数/数量总和/状态分布。
-2. **加列**（可空、默认 legacy）：单事务 DDL，不重写全表（PG16 常量默认值）。
-3. **隔离标记**：`UPDATE factory_capacity_record SET quarantined_at = now() WHERE ownership_status = 'legacy_unverified'`（一次性、可重复执行前先计数）。
-4. **校验（迁移后，同一事务外复核）**：
-   - `count(*)` 前后相等；
-   - `sum(quantity)` 前后相等；
-   - `verified` 行数 = 0（历史阶段）；`legacy_unverified` = 迁移前行数；
-   - 无 `verified` 行缺 `declaring_*`；无 NULL factory/statistic_date。
-5. **代码切换**：读路径加 `declaring_enterprise_id = :enterprise_id AND ownership_status='verified'`；写路径写入归属；计数改为按企业过滤。
-6. **回滚**：
-   - 代码回滚到迁移前版本（隔离列不被读取）；
-   - DB 降级仅在 `verified` 行数为 0 时允许（否则拒绝），删除新增索引/约束/列；
-   - 数据回滚依赖步骤 1 备份；隔离标记不回滚数据行，只回滚列。
+### 4.1 并发风险（Stage B F-01）
+
+旧版本应用在“加列后、写归属上线前”继续 INSERT 时，新行会以默认 `legacy_unverified` 落库、`declaring_*` 为空，被永久隔离且无法回溯。因此**不能**采用“先加列 → 先隔离 → 后上线写路径”的顺序。采用“先上线写路径，再一次性隔离历史行”，并要求完整滚动升级或停写窗口。
+
+### 4.2 原子切换顺序
+
+1. **P0 备份与基线**：`pg_dump`；记录 `count(*)`、`sum(quantity)`、`record_status` 分布、`max(created_at)`，作为守恒基线。
+2. **P1 DDL（不改数据）**：加 `declaring_enterprise_id`、`declaring_relation_id`、`ownership_status`（默认 `legacy_unverified`）、`quarantined_at`、CHECK、复合 FK、租户索引。DDL 完成后旧版本应用仍可正常运行（新列不参与其 SQL）。
+3. **P2 上线写路径（v2）**：应用创建产能时写入 `declaring_enterprise_id/declaring_relation_id/ownership_status='verified'`；读路径暂不切换。**必须确认所有实例均为 v2 后才可进入 P3**（滚动升级完成或维护窗口内停写产能端点）。
+   - 监控查询：`SELECT count(*) FROM factory_capacity_record WHERE ownership_status='legacy_unverified' AND created_at >= :p2_start;` 必须为 0；非 0 表示仍有旧实例写入，停止 P3 并回退该实例。
+4. **P3 隔离历史行（单事务 + 表锁）**：
+   ```sql
+   BEGIN;
+   LOCK TABLE factory_capacity_record IN EXCLUSIVE MODE;
+   UPDATE factory_capacity_record
+      SET quarantined_at = now()
+    WHERE ownership_status = 'legacy_unverified'
+      AND quarantined_at IS NULL;
+   COMMIT;
+   ```
+   - v2 新写入的行是 `verified`，不会被该 UPDATE 命中；表锁保证 UPDATE 期间无并发 INSERT。
+   - 若运维选择停写窗口，同一事务内执行可进一步简化。
+5. **P4 上线读路径（v3）**：所有列表/计数/更新/归档按 `declaring_enterprise_id` + `ownership_status='verified'` 过滤；隔离行对普通企业不可见。
+6. **P5 复核**：见 §4.3；任何一项不满足即回滚代码到 v2（隔离列存在但读路径不切换）并暂停。
+
+### 4.3 守恒校验（每阶段执行）
+
+- `count(*)` 前后相等；
+- `sum(quantity)` 前后相等；
+- `record_status` 分布一致；
+- P3 后：`verified` 行数 = P2 期间新增行数（若有）；`legacy_unverified` 行数 = P0 基线总数；
+- `legacy_unverified` 且 `quarantined_at IS NULL` 的行数 = 0；
+- 非数量字段抽样 20 行（id/factory/type/period/statistic_date）迁移前后一致；
+- `verified` 行不存在 `declaring_*` 为空；不存在复合 FK 失配。
+
+### 4.4 回滚
+
+1. **代码回滚**：v3 → v2（读取忽略新列），产能恢复旧可见性；不删除任何数据。
+2. **P3 回滚**：仅清除 `quarantined_at`（`UPDATE ... SET quarantined_at=NULL`），`declaring_*` 不变。
+3. **P1 回滚**：仅当 `verified` 行数为 0 时允许降级删除列/索引/约束；否则拒绝并保留列。
+4. **数据回滚**：依赖 P0 备份；文档要求备份可恢复演练在 Stage C PG16 环境完成。
+5. **partial 失败**：P2 未完整升级前不得执行 P3；P3 失败则事务回滚，停留 P2 状态（新写入已带归属，旧行仍可见旧路径）。
 
 Dry-run 输出建议（脚本化）：分类计数、隔离计数、守恒对照表、抽样 20 行（仅 ID/工厂/状态，不含企业信息）。
 
@@ -174,11 +220,26 @@ Dry-run 输出建议（脚本化）：分类计数、隔离计数、守恒对照
 | 工厂列表计数 | 仅统计 A 自己的产能 | 同左 | 0 | 不存在工厂 | 仅统计其历史行 |
 | 隔离（legacy）行 | 不可见 | 不可见 | 不可见 | — | 不可见（仅平台运营核实流程可见） |
 
-\* 决策点：规则第 6 条允许原申报企业保留“读取/归档”，但当前端点统一要求 active 工厂关系。建议实现为：读/归档按 `declaring_enterprise_id` 判定，不再要求 active relation；创建/更新仍要求 active relation。**该语义需 Stage B 明确确认。**
+\* 决策点：规则第 6 条允许原申报企业保留“读取/归档”，但当前端点统一要求 active 工厂关系。**本方案按规则第 6 条落地为：读/归档按 `declaring_enterprise_id` 判定，不要求 active relation；创建/更新仍要求 active relation。** 该语义仍请 ChatGPT 在 Stage B 裁定中明确确认。
 
-实现要点：
+### 5.1 端点级 SQL 条件（目标状态）
 
-- 所有写路径的 `WHERE` 增加 `declaring_enterprise_id = :enterprise_id`（更新/归档用 `RETURNING` 判空 → 404，避免 409/404 差异暴露存在性）。
+| 操作 | 工厂校验 | 关系校验 | 记录校验 |
+|---|---|---|---|
+| 列表/读 | `factory_profile` 存在（允许 archived） | 无（仅 membership） | `declaring_enterprise_id = :eid AND ownership_status='verified'` |
+| 创建 | `profile_status <> 'archived'` | active relation 属于 `(eid, fid)` | 写入归属 |
+| 更新 | `profile_status <> 'archived'` | active relation 属于 `(eid, fid)` | `id + factory_profile_id + declaring_enterprise_id = :eid` |
+| 归档 | 允许 archived 工厂 | **不要求 active**（规则第 6 条；仅限本人记录） | `id + factory_profile_id + declaring_enterprise_id = :eid` |
+
+- 更新/归档一律 `RETURNING` 判空 → 404，不区分“不存在”和“非本企业”，避免存在性侧信道。
+- 关系终止（`relation_status='ended'`）：原企业可读、可归档自己的记录；创建/更新 404。`declaring_relation_id` 保留申报时关系，不随终止更新。
+- 归档工厂（`factory_profile.profile_status='archived'`）：原企业可读、可归档自己的记录；创建/更新 404（沿用 #29 archived 语义）。
+- 工厂被归档但关系仍 active 时，创建/更新已由 #29 拦截；归档记录仍允许，避免数据无法收口。
+- 平台运营核实端点不属于企业端点，按 §2.3 独立授权。
+
+### 5.2 实现要点
+
+- 所有写路径的 `WHERE` 增加 `declaring_enterprise_id = :enterprise_id`（更新/归档用 `RETURNING` 判空 → 404）。
 - 读取列表不返回隔离行；`include_archived` 只影响本人 archived 行。
 - `list_factories` 的 `capacity_record_count` 改为：
   ```sql
@@ -205,6 +266,8 @@ Dry-run 输出建议（脚本化）：分类计数、隔离计数、守恒对照
 | T7 混合角色 | B 为 operator/authorized_manager/partner/other writer | T1/T2 结果一致 404/空列表 |
 | T8 并发 | 两请求同时更新同一 A 行 | 一个成功，一个 409 `capacity_conflict`；无跨企业写 |
 | T9 守恒 | 迁移前后 | 行数、`sum(quantity)`、状态分布一致；legacy 数=迁移前总数 |
+| T10 同厂多企业 legacy 对照 | 同一工厂下 A、B 各有多条 legacy 行（隔离态） | A/B 列表均不含 legacy 行；计数不含；双方无法通过 ID 看到对方行 |
+| T11 多候选/证据缺失强制隔离 | 构造 1 条产品关系可关联多家企业的历史行 | 迁移后仍为 `legacy_unverified`、不可见；不自动分配；核实端点可人工指定并写审计 |
 
 测试数据：一次性 PG16，构造 A/B/C 三企业、共享工厂、owner/partner/operator/authorized_manager 关系、ended 关系、archived 行、无 product_id 行、legacy 行。
 
@@ -223,3 +286,14 @@ Dry-run 输出建议（脚本化）：分类计数、隔离计数、守恒对照
 
 - 未执行任何 SQL（含只读计数）、未运行 Alembic、未启动数据库或容器、未运行 pytest/ruff、未连接生产库、未修改代码或迁移。
 - 所有计数与分类结论来自静态 schema/代码证据；实际生产行数需由运维按 §2.2 执行后填入。
+
+## 9. 修订记录（Stage B findings）
+
+| Finding | 级别 | 处理 |
+|---|---|---|
+| F-01 并发窗口/原子切换 | P1 | §4 重写为“先上线写归属（v2）→ 全实例确认 → 单事务表锁隔离历史 → 上线读过滤（v3）”，含窗口内旧实例写入检测查询与分阶段回滚 |
+| F-02 审计 SQL 类型不匹配 | P2 | §2.2 全部改为 `platform_audit_event.resource_id = c.id`（UUID 对 UUID），注明 0003 DDL 类型 |
+| F-03 重复唯一约束 | P3 | §3 删除自建唯一索引，改为复用 0015 `uq_enterprise_factory_relation_identity` |
+| F-04 关系终止/归档工厂语义 | P2 | §5 增端点级 SQL 条件表：读/归档按归属企业、不要求 active relation；创建/更新要求 active + 非 archived；归档工厂下读/归档允许、写拒绝 |
+| F-05 人工核实缺口 | P3 | §2.3 增核实端点权限、审计契约、幂等与快照一致性 |
+| F-06 反例偏弱 | P3 | §6 增 T10 同厂多企业 legacy 对照、T11 多候选强制隔离 |
