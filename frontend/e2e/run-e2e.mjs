@@ -863,6 +863,12 @@ async function scenario4(cdp) {
     `Array.from(${MODAL}.querySelectorAll(".invite-field")).find((f) => f.innerText.includes("实际生产工厂"))`,
     "苏州一号工厂",
   );
+  // F-01：生产关系必须用户明确选择，不再由 UI 默认写 self_manufactured。
+  const relation = await selectOption(
+    cdp,
+    `Array.from(${MODAL}.querySelectorAll(".invite-field")).find((f) => f.innerText.includes("产品生产关系"))`,
+    "企业自行生产",
+  );
   const formState = await cdp.eval(`(() => {
     const modal = ${MODAL};
     const nameField = modal && Array.from(modal.querySelectorAll(".invite-field"))
@@ -895,8 +901,9 @@ async function scenario4(cdp) {
   record(
     "S4 能力声明（独立端点）与产品创建请求互不夹带字段",
     add === "ok" && !!capabilityRequest && capabilityPick === "ok"
-      && openCreate === "ok" && filled === "ok" && pick === "ok" && factory === "ok"
+      && openCreate === "ok" && filled === "ok" && pick === "ok" && factory === "ok" && relation === "ok"
       && keys.join(",") === "brand_name,category_name,description,enterprise_id,factory_relations,material,product_name"
+      && created.body.factory_relations?.[0]?.production_relation_type === "self_manufactured"
       && forbidden.length === 0
       && capabilityLeaks.length === 0
       && capabilityBody.category_id === "cat-N06-02-01",
@@ -1327,6 +1334,15 @@ async function scenario9(cdp, mode) {
     await sleep(400);
   }
 
+  // F-01：D-8 只豁免分类门禁，生产关系仍须用户明确选择才能建档案。
+  const relationPick = await selectOption(
+    cdp,
+    `(() => {
+      const modal = Array.from(document.querySelectorAll(".ant-modal")).find((m) => m.innerText.includes("新建产品档案"));
+      return modal && Array.from(modal.querySelectorAll(".invite-field")).find((f) => f.innerText.includes("产品生产关系"));
+    })()`,
+    "企业自行生产",
+  );
   const submitted = await clickText(cdp, "创建产品", `Array.from(document.querySelectorAll(".ant-modal")).find((m) => m.innerText.includes("新建产品档案"))`);
   await sleep(1600);
   const afterSubmit = await mockRequests();
@@ -1386,7 +1402,7 @@ async function scenario9(cdp, mode) {
       && gate.alertText.includes("NOMI 分类暂不可写入正式档案")
       && gate.alertText.includes(alertText)
       && gate.sourceNote.includes(sourceText)
-      && factoryPick === "ok" && suggestState.categoryDisabled === true
+      && factoryPick === "ok" && relationPick === "ok" && suggestState.categoryDisabled === true
       && submitted === "ok" && createCount === 1 && createdAtAll === true
       && classificationCount === 0
       // fixture 路径不得以任何形式进入 category_name
@@ -1892,6 +1908,87 @@ async function scenario13(cdp) {
   await sleep(400);
 }
 
+/**
+ * F-01 / F-02 契约修复回归（WORKBUDDY-NOMI-PRODUCT-CONTRACT-FIXES-001）。
+ *
+ * 1. 选合作工厂（fac-2 · 合作工厂）但不选生产关系时，不得发出 product-create，
+ *    也不得回退成 self_manufactured；
+ * 2. 用户明确选择 ODM 后，请求里必须是 odm + fac-2；
+ * 3. 产品详情页不得再出现「等待安全扫描 / 扫描完成后重试绑定」式假 pending 提示。
+ */
+async function scenario15(cdp) {
+  await fetch(`http://127.0.0.1:${MOCK_PORT}/__reset`, { method: "POST" });
+  await navigate(cdp, "/workbench/products");
+  await waitFor(async () => cdp.eval(`document.querySelectorAll("tbody tr.ant-table-row").length > 0`), 20000, "产品列表");
+  const MODAL = `Array.from(document.querySelectorAll(".ant-modal")).find((node) => node.innerText.includes("新建产品档案"))`;
+  const openCreate = await clickText(cdp, "新建产品", "document");
+  await waitFor(async () => cdp.eval(`!!document.querySelector('.ant-modal .category-writeback-notice')`), 12000, "新建产品弹窗");
+  const filled = await cdp.eval(`(() => {
+    const modal = ${MODAL};
+    const field = modal && Array.from(modal.querySelectorAll(".invite-field"))
+      .find((node) => node.innerText.includes("产品名称"));
+    const input = field && field.querySelector("input");
+    if (!input) return "no-input";
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+    setter.call(input, "F01 合作工厂回归产品");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    return "ok";
+  })()`);
+  const factoryField = `Array.from(${MODAL}.querySelectorAll(".invite-field")).find((f) => f.innerText.includes("实际生产工厂"))`;
+  const relationField = `Array.from(${MODAL}.querySelectorAll(".invite-field")).find((f) => f.innerText.includes("产品生产关系"))`;
+  const factory = await selectOption(cdp, factoryField, "越南协作工厂");
+  const factoryText = await cdp.eval(`(() => {
+    const field = ${factoryField};
+    const root = field && field.querySelector(".ant-select");
+    return root ? root.innerText.replace(/\\s+/g, " ").trim().slice(0, 80) : "";
+  })()`);
+
+  // 未选生产关系：必须被拦下，绝不落库成 self_manufactured。
+  const blockedClick = await clickText(cdp, "创建产品", MODAL);
+  await sleep(1800);
+  const blockedRequests = await mockRequests();
+  const blockedCreate = blockedRequests.filter((item) => item.kind === "product-create");
+  const blockedToast = await cdp.eval(`(() => {
+    const host = document.querySelector(".ant-message");
+    return host ? host.innerText.replace(/\\s+/g, " ").trim().slice(0, 200) : "";
+  })()`);
+
+  // 用户明确选择 ODM 后再提交。
+  const relation = await selectOption(cdp, relationField, "ODM");
+  const relationText = await cdp.eval(`(() => {
+    const field = ${relationField};
+    const root = field && field.querySelector(".ant-select");
+    return root ? root.innerText.replace(/\\s+/g, " ").trim().slice(0, 80) : "";
+  })()`);
+  const createClick = await clickText(cdp, "创建产品", MODAL);
+  await sleep(2800);
+  const requests = await mockRequests();
+  const created = requests.find((item) => item.kind === "product-create");
+  const relations = created && created.body ? created.body.factory_relations : [];
+  const drawerText = await cdp.eval(`(() => {
+    const drawer = document.querySelector(".ant-drawer");
+    return drawer ? drawer.innerText.replace(/\\s+/g, " ").trim().slice(0, 800) : "";
+  })()`);
+
+  record(
+    "S15 F-01 合作工厂须明确选择生产关系 + F-02 不假报等待安全扫描",
+    openCreate === "ok" && filled === "ok" && factory === "ok"
+      && factoryText.includes("合作工厂")
+      && blockedClick === "ok" && blockedCreate.length === 0
+      && blockedToast.includes("请明确选择本产品在该工厂的实际生产关系")
+      && relation === "ok" && relationText.includes("ODM")
+      && createClick === "ok" && !!created
+      && relations.length === 1 && relations[0].factory_id === "fac-2"
+      && relations[0].production_relation_type === "odm"
+      && !/等待安全扫描|扫描完成后重试绑定/.test(drawerText),
+    {
+      openCreate, filled, factory, factoryText, blockedClick, blockedCreate: blockedCreate.length,
+      blockedToast, relation, relationText, createClick,
+      relations, created: !!created, drawerText: drawerText.slice(0, 300),
+    },
+  );
+}
+
 /* ------------------------------------------------------------------ *
  * 主流程
  * ------------------------------------------------------------------ */
@@ -1964,6 +2061,7 @@ async function main() {
         }
       }],
       ["S13", () => scenario13(cdp)],
+      ["S15", () => scenario15(cdp)],
       // 分类数据源失败/未发布的 fail-closed 用例：同一脚本切两种 mock 形态各跑一遍。
       ["S9", async () => {
         await restartMockWithTaxonomy(tmp, "empty");

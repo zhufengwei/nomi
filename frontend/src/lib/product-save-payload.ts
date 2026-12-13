@@ -10,12 +10,23 @@
  * - 属性 / 材料 / 工艺路线各有独立端点（属性、材料）或尚未实现（工艺路线），
  *   同样不进本模块。
  *
- * 本模块刻意保持零依赖，便于 `node --experimental-strip-types` 直接单测。
+ * 本模块只依赖同目录纯 TS 模块，便于 `node --experimental-strip-types` 直接单测。
  */
 
+import {
+  buildFactoryProductRelation,
+  isProductionRelationType,
+} from "./product-production-relation.ts";
+
+/**
+ * F-04：后端 `create_product` / `update_product` 的 `_get_or_create_category` 会按
+ * `category_name` **新增或复用** `enterprise_product_category` 字典项，并写入
+ * `product_enterprise_category`；旧文案「不会改动企业分类字典」与契约不符。
+ * 平台主分类是另一条通道，不能与企业自定义分类字典混为一谈。
+ */
 export const CATEGORY_WRITEBACK_NOTICE =
-  "平台主分类由 PUT /workbench/products/{id}/classification 写入（primary_category_id）；" +
-  "本表单只提交企业自定义分类文本，不会写 NOMI 分类代码/版本，也不会改动企业分类字典。";
+  "平台主分类由 PUT /workbench/products/{id}/classification 写入（primary_category_id），不会写 NOMI 分类代码/版本；" +
+  "本表单提交的企业自定义分类文本会按后端契约新增或复用企业分类字典项并关联到本产品。";
 
 /** 选择器内联徽标，避免只读详情处的说明被忽略。 */
 export const CATEGORY_WRITEBACK_BADGE = "保存后写入平台主分类";
@@ -46,6 +57,12 @@ export interface ProductSaveDraft {
   description?: string | null;
   /** 新建时必填的实际生产工厂。 */
   factoryId?: string | null;
+  /**
+   * 新建时**必须由用户明确选择**的生产关系（后端真实枚举，见
+   * `product-production-relation.ts`）。不得由企业-工厂 relation_type 推导，
+   * 也不得回退到后端默认值 `self_manufactured`（F-01）。
+   */
+  productionRelationType?: unknown;
   /** 以下均为本地草稿，构造时会显式丢弃。 */
   attributes?: Record<string, unknown>;
   processSteps?: unknown[];
@@ -86,12 +103,20 @@ function envelope(body: Record<string, unknown>): ProductSavePayload {
   };
 }
 
-/** 新建产品档案：保留既有 `factory_relations` 契约。 */
+/**
+ * 新建产品档案：保留既有 `factory_relations` 契约。
+ *
+ * F-01：只要指定了工厂，就必须同时给出用户**明确选择**的真实生产关系；
+ * 缺失/非法时直接抛错，绝不写死 `self_manufactured`，
+ * 也不把 partner/other 合作工厂推导成自有生产。
+ */
 export function buildProductCreatePayload(draft: ProductSaveDraft): ProductSavePayload {
   const body = baseBody(draft);
-  body.factory_relations = draft.factoryId
-    ? [{ factory_id: draft.factoryId, production_relation_type: "self_manufactured" }]
-    : [];
+  if (draft.factoryId && !isProductionRelationType(draft.productionRelationType)) {
+    throw new Error("必须明确选择产品与工厂的生产关系后才能创建产品档案");
+  }
+  const relation = buildFactoryProductRelation(draft.factoryId, draft.productionRelationType);
+  body.factory_relations = relation ? [relation] : [];
   return envelope(body);
 }
 

@@ -24,6 +24,8 @@ test("新建产品：payload 只含既有契约字段，不含 category_code / c
     brandName: "NOMI Demo",
     description: "演示用",
     factoryId: "fac-1",
+    // F-01：生产关系由用户明确选择，构造层不再回退到后端默认值。
+    productionRelationType: "self_manufactured",
   });
 
   assert.equal(payload.body.category_name, NOMI_SNAPSHOT);
@@ -102,7 +104,9 @@ test("提示文案说明「平台分类走 /classification」且「本表单只�
   assert.match(CATEGORY_WRITEBACK_NOTICE, /classification/);
   assert.match(CATEGORY_WRITEBACK_NOTICE, /primary_category_id/);
   assert.match(CATEGORY_WRITEBACK_NOTICE, /企业自定义分类文本/);
-  assert.match(CATEGORY_WRITEBACK_NOTICE, /不会改动企业分类字典/);
+  // F-04：后端 _get_or_create_category 会新增/复用 enterprise_product_category。
+  assert.match(CATEGORY_WRITEBACK_NOTICE, /新增或复用企业分类字典项/);
+  assert.doesNotMatch(CATEGORY_WRITEBACK_NOTICE, /不会改动企业分类字典/);
   assert.match(CATEGORY_WRITEBACK_BADGE, /平台主分类/);
   // 文案不得出现"已保存正式分类"这类误导表述。
   assert.doesNotMatch(CATEGORY_WRITEBACK_NOTICE, /已保存正式/);
@@ -130,6 +134,30 @@ test("空值与空白归一为 null，不发送空字符串占位", () => {
 test("新建缺工厂时 factory_relations 为空数组，不伪造工厂关联", () => {
   const payload = buildProductCreatePayload({ enterpriseId: "ent-1", productName: "A", factoryId: null });
   assert.deepEqual(payload.body.factory_relations, []);
+});
+
+test("F-01：指定工厂但未明确选择生产关系，拒绝构造 payload，不回退 self_manufactured", () => {
+  assert.throws(
+    () => buildProductCreatePayload({ enterpriseId: "ent-1", productName: "A", factoryId: "fac-1" }),
+    /明确选择产品与工厂的生产关系/,
+  );
+  assert.throws(
+    () => buildProductCreatePayload({ enterpriseId: "ent-1", productName: "A", factoryId: "fac-1", productionRelationType: "contract_manufacturing" }),
+    /明确选择产品与工厂的生产关系/,
+  );
+});
+
+test("F-01：合作工厂 + 用户明确选择 oem，按选择写入且不推导自有生产", () => {
+  const payload = buildProductCreatePayload({
+    enterpriseId: "ent-1",
+    productName: "A",
+    factoryId: "fac-partner",
+    productionRelationType: "oem",
+  });
+  assert.deepEqual(payload.body.factory_relations, [
+    { factory_id: "fac-partner", production_relation_type: "oem" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(payload.body), /self_manufactured/);
 });
 
 

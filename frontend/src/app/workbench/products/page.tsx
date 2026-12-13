@@ -5,7 +5,7 @@ import {
 } from "antd";
 import type { ColumnsType } from "antd/es/table";
 import { useEffect, useState } from "react";
-import { ApiError, apiErrorServerDetail, apiErrorMessage, apiFetch, uploadToIntent } from "@/lib/api";
+import { apiErrorServerDetail, apiErrorMessage, apiFetch, uploadToIntent } from "@/lib/api";
 import { productVersionConflict } from "@/lib/product-conflict";
 import { useAuth } from "@/components/auth-provider";
 import { EnterpriseProductCapability } from "@/components/enterprise-product-capability";
@@ -14,6 +14,18 @@ import { ProductCategorySelect } from "@/components/product-category-select";
 import { ProductMaterialEditor, type MaterialDraft } from "@/components/product-material-editor";
 import { ProductProcessRoute } from "@/components/product-process-route";
 import { buildProductCreatePayload, buildProductUpdatePayload } from "@/lib/product-save-payload";
+import {
+  PRODUCTION_RELATION_OPTIONS,
+  RELATION_TYPE_NOTICE,
+  enterpriseFactoryRelationLabel,
+  isProductionRelationType,
+  productionRelationLabel,
+} from "@/lib/product-production-relation";
+import {
+  classifyMediaBindFailure,
+  mediaBindErrorMessage,
+  mediaUploadErrorMessage,
+} from "@/lib/product-media-bind-error";
 import {
   NOMI_TAXONOMY_FIXTURE,
   TAXONOMY_SOURCE_LABEL,
@@ -44,7 +56,13 @@ interface ProductRow {
   price_tier_count: number;
   updated_at: string;
 }
-interface FactoryOption { factory_id: string; profile_name: string; }
+/** `GET /workbench/factories` 返回 efr.relation_type（企业-工厂关系），不是产品生产关系。 */
+interface FactoryOption {
+  factory_id: string;
+  profile_name: string;
+  relation_type?: string | null;
+  profile_status?: string | null;
+}
 interface ApplicationOption { id: string; enterprise_id?: string | null; status: string; application_kind: string; }
 interface UploadedAsset { file_asset_id: string; file_asset_version_id: string; }
 interface PendingImage {
@@ -146,18 +164,11 @@ function attributeValueToText(value: unknown): string {
 }
 
 /**
- * 产品-工厂关系类型：只展示**企业申报的关系类型与来源**。
- * 不因产品关联推导所有权：`partner` 不能显示成「自有工厂」。
+ * F-03：详情处的 `production_relation_type` 属**产品生产关系**契约
+ * （`workbench_products.py` 的 Literal），旧标签表把企业-工厂 `relation_type`
+ * 枚举（owner/operator/…）与 `contract_manufacturing`（后端无此值）混在一起。
+ * 现统一由 `product-production-relation.ts` 按后端真实枚举映射；未知值原样显示。
  */
-const RELATION_TYPE_LABELS: Record<string, string> = {
-  self_manufactured: "自行生产",
-  owner: "自有工厂",
-  operator: "运营管理",
-  authorized_manager: "授权管理",
-  partner: "合作工厂",
-  contract_manufacturing: "受托生产",
-  other: "其他（企业申报）",
-};
 
 const CLASSIFICATION_STATUS_LABELS: Record<string, string> = {
   platform_classified: "已关联平台主分类",
@@ -183,6 +194,8 @@ export default function ProductsPage() {
   const [createBrand, setCreateBrand] = useState("");
   const [createDescription, setCreateDescription] = useState("");
   const [createFactoryId, setCreateFactoryId] = useState<string>();
+  /** F-01：不设默认值，必须用户明确选择；绝不按企业-工厂关系推导。 */
+  const [createProductionRelationType, setCreateProductionRelationType] = useState<string>();
   const [editOpen, setEditOpen] = useState(false);
   const [editLoading, setEditLoading] = useState(false);
   const [editName, setEditName] = useState("");
@@ -202,7 +215,6 @@ export default function ProductsPage() {
   const [imageVariantId, setImageVariantId] = useState<string>();
   const [imagePrimary, setImagePrimary] = useState(false);
   const [imageBusy, setImageBusy] = useState(false);
-  const [pendingImage, setPendingImage] = useState<PendingImage | null>(null);
   const [structureOpen, setStructureOpen] = useState(false);
   const [structureContextEnterpriseId, setStructureContextEnterpriseId] = useState<string | null>(null);
   const [structureContextProductId, setStructureContextProductId] = useState<string | null>(null);
@@ -377,6 +389,8 @@ export default function ProductsPage() {
     setFactoriesState({ enterpriseId, items: [] });
     setCreateCategoryCode(null);
     setCreateAttributes({});
+    setCreateFactoryId(undefined);
+    setCreateProductionRelationType(undefined);
     setCreateOpen(true);
     try {
       const result = await apiFetch<{ items: FactoryOption[] }>(
@@ -391,6 +405,12 @@ export default function ProductsPage() {
   async function createProduct() {
     if (!selectedEnterpriseId || createContextEnterpriseId !== selectedEnterpriseId || !createName.trim() || !createFactoryId) {
       message.warning("请填写产品名称并选择实际生产工厂");
+      return;
+    }
+    // F-01：生产关系必须来自用户的明确选择，缺失或不在后端真实枚举内时不得提交，
+    // 避免落库时回退成 self_manufactured（后端默认值）而把合作工厂写成自行生产。
+    if (!isProductionRelationType(createProductionRelationType)) {
+      message.warning("请明确选择本产品在该工厂的实际生产关系");
       return;
     }
     // 硬门禁（UI-RV-03）：契约样例/未发布分类不得写入正式档案，即便界面被绕过。
@@ -411,6 +431,7 @@ export default function ProductsPage() {
         brandName: createBrand,
         description: createDescription,
         factoryId: createFactoryId,
+        productionRelationType: createProductionRelationType,
       });
       const result = await apiFetch<{ product_id: string }>("workbench/products", {
         method: "POST",
@@ -459,6 +480,7 @@ export default function ProductsPage() {
       setCreateBrand("");
       setCreateDescription("");
       setCreateFactoryId(undefined);
+      setCreateProductionRelationType(undefined);
       await loadProducts(selectedEnterpriseId);
       await openProduct(result.product_id);
       message.success(createSuccessMessage({ classificationSaved, attributesSaved, hasEnterpriseText: Boolean(createCategory.trim()) }));
@@ -1049,34 +1071,18 @@ export default function ProductsPage() {
         await openProduct(detail.product_id);
         message.success("产品图片已添加");
       } catch (reason) {
-        if (reason instanceof ApiError && reason.status === 409
-          && typeof reason.detail === "string"
-          && reason.detail.includes("clean scan")) {
-          setPendingImage(pending);
-          setImageModalOpen(false);
-          setImageContextEnterpriseId(null);
-          message.info("图片已上传，但尚未满足安全扫描绑定条件。请检查企业文件中心的扫描状态，满足条件后可重试绑定。");
-        } else {
-          message.error(apiErrorMessage(reason));
-        }
+        // F-02：后端 `_get_clean_image_asset` 对所有非 clean 资产返回同一个 409
+        // （"Only an image asset ... with a clean scan can be attached"），
+        // 当前契约无法区分 pending / rejected / quarantine。不得假报「等待安全扫描」，
+        // 也不提供无意义的「扫描完成后重试绑定」入口；如实显示状态无法确认，
+        // 并复用安全的服务端原因（F-07）。
+        const kind = classifyMediaBindFailure(reason);
+        const text = mediaBindErrorMessage(kind, apiErrorServerDetail(reason));
+        if (kind === "clean_scan_unknown") message.warning(text);
+        else message.error(text);
       }
     } catch (reason) {
-      message.error(apiErrorMessage(reason));
-    } finally {
-      setImageBusy(false);
-    }
-  }
-
-  async function retryBindPendingImage() {
-    if (!pendingImage || pendingImage.enterpriseId !== selectedEnterpriseId) return;
-    setImageBusy(true);
-    try {
-      await bindImageAsset(pendingImage);
-      setPendingImage(null);
-      await openProduct(pendingImage.productId);
-      message.success("图片已绑定到产品");
-    } catch (reason) {
-      message.error(apiErrorMessage(reason));
+      message.error(mediaUploadErrorMessage(apiErrorServerDetail(reason)));
     } finally {
       setImageBusy(false);
     }
@@ -1277,7 +1283,7 @@ export default function ProductsPage() {
                 <List size="small" dataSource={detail.factories} renderItem={(item) => (
                   <List.Item>
                     {item.factory_name}
-                    <Tag>{RELATION_TYPE_LABELS[item.production_relation_type] || item.production_relation_type}</Tag>
+                    <Tag>{productionRelationLabel(item.production_relation_type)}</Tag>
                     <Typography.Text className="table-subtext">关系状态：{item.relation_status}</Typography.Text>
                   </List.Item>
                 )} />
@@ -1292,10 +1298,6 @@ export default function ProductsPage() {
                 <Typography.Title level={5}>产品图片</Typography.Title>
                 {canWrite && <Button onClick={() => void openImageUpload()}>上传图片</Button>}
               </Space>
-              {pendingImage && pendingImage.enterpriseId === selectedEnterpriseId && pendingImage.productId === detail.product_id && (
-                <Alert type="warning" showIcon message="有一张图片等待安全扫描"
-                  description={<Button type="link" loading={imageBusy} onClick={() => void retryBindPendingImage()}>扫描完成后重试绑定</Button>} />
-              )}
               <div className="product-image-grid">
                 {detail.images.map((item) => (
                   <div key={item.image_id} className="product-image-item">
@@ -1545,10 +1547,23 @@ export default function ProductsPage() {
         <div className="form-grid-two">
           <div className="invite-field"><Typography.Text strong>材质</Typography.Text><Input value={createMaterial} onChange={(event) => setCreateMaterial(event.target.value)} maxLength={240} /></div>
           <div className="invite-field"><Typography.Text strong>品牌</Typography.Text><Input value={createBrand} onChange={(event) => setCreateBrand(event.target.value)} maxLength={240} /></div>
-          <div className="invite-field"><Typography.Text strong>实际生产工厂</Typography.Text><Select style={{ width: "100%" }} value={createFactoryId} onChange={setCreateFactoryId} options={factories.map((item) => ({ value: item.factory_id, label: item.profile_name }))} /></div>
+          <div className="invite-field">
+            <Typography.Text strong>实际生产工厂</Typography.Text>
+            <Select style={{ width: "100%" }} value={createFactoryId} onChange={setCreateFactoryId}
+              options={factories.map((item) => ({
+                value: item.factory_id,
+                label: `${item.profile_name} · ${enterpriseFactoryRelationLabel(item.relation_type)}`,
+              }))} />
+          </div>
+          <div className="invite-field">
+            <Typography.Text strong>产品生产关系</Typography.Text>
+            <Select style={{ width: "100%" }} value={createProductionRelationType} onChange={setCreateProductionRelationType}
+              options={PRODUCTION_RELATION_OPTIONS} placeholder="请按实际申报选择，系统不会自动推导" />
+          </div>
         </div>
         <div className="invite-field"><Typography.Text strong>产品描述</Typography.Text><Input.TextArea rows={3} value={createDescription} onChange={(event) => setCreateDescription(event.target.value)} /></div>
-        <Typography.Paragraph className="page-note">新产品必须关联当前企业已登记的实际生产工厂。型号、规格、MOQ 和价格阶梯可在后续配置阶段补充。</Typography.Paragraph>
+        <Typography.Paragraph className="page-note">{RELATION_TYPE_NOTICE}</Typography.Paragraph>
+        <Typography.Paragraph className="page-note">新产品必须关联当前企业已登记的实际生产工厂并明确选择生产关系。型号、规格、MOQ 和价格阶梯可在后续配置阶段补充。</Typography.Paragraph>
       </Modal>
       <Modal title="编辑产品基本资料" open={editOpen && editContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setEditOpen(false); setEditContextEnterpriseId(null); }} onOk={() => void saveProductBasics()} confirmLoading={editLoading} okText="保存">
         <div className="invite-field"><Typography.Text strong>产品名称</Typography.Text><Input value={editName} onChange={(event) => setEditName(event.target.value)} maxLength={300} /></div>

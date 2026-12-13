@@ -38,9 +38,11 @@ const ORGS = {
     },
   ],
 };
+// relation_type 对齐后端 GET /workbench/factories 返回的 efr.relation_type：
+// fac-1 为自有工厂，fac-2 为合作工厂（用于 F-01 不推导生产关系的回归）。
 const FACTORIES = { items: [
-  { factory_id: "fac-1", profile_name: "苏州一号工厂" },
-  { factory_id: "fac-2", profile_name: "越南协作工厂" },
+  { factory_id: "fac-1", profile_name: "苏州一号工厂", relation_type: "owner", profile_status: "active" },
+  { factory_id: "fac-2", profile_name: "越南协作工厂", relation_type: "partner", profile_status: "active" },
 ]};
 const PRODUCTS = { items: [{
   product_id: "prod-1",
