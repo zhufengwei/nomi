@@ -21,7 +21,7 @@ class FactoryProductRelation(BaseModel):
     production_relation_type: Literal[
         "self_manufactured", "oem", "odm", "contract_manufactured",
         "authorized_production", "other"
-    ] = "self_manufactured"
+    ]
 
 
 class VariantSpecificationInput(BaseModel):
@@ -292,7 +292,8 @@ async def create_product(
             """
             SELECT DISTINCT ON (efr.factory_profile_id)
                    efr.factory_profile_id,
-                   efr.id AS enterprise_factory_relation_id
+                   efr.id AS enterprise_factory_relation_id,
+                   efr.relation_type
             FROM enterprise_factory_relation efr
             WHERE efr.enterprise_id = :enterprise_id
               AND efr.factory_profile_id = ANY(:factory_ids)
@@ -303,11 +304,26 @@ async def create_product(
         {"enterprise_id": payload.enterprise_id, "factory_ids": factory_ids},
     )
     factory_relations = {
-        row["factory_profile_id"]: row["enterprise_factory_relation_id"]
+        row["factory_profile_id"]: (
+            row["relation_type"],
+            row["enterprise_factory_relation_id"],
+        )
         for row in valid_factories.mappings().all()
     }
     if len(factory_relations) != len(factory_ids):
         raise HTTPException(status_code=422, detail="Every producing factory must belong to this enterprise")
+    for relation in payload.factory_relations:
+        if (
+            relation.production_relation_type == "self_manufactured"
+            and factory_relations[relation.factory_id][0] in {"partner", "other"}
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "A partner or other factory relation cannot be declared as "
+                    "self_manufactured; choose the actual production relation"
+                ),
+            )
 
     await session.commit()
     async with session.begin():
@@ -367,7 +383,7 @@ async def create_product(
                     "factory_id": relation.factory_id,
                     "relation_type": relation.production_relation_type,
                     "enterprise_id": payload.enterprise_id,
-                    "enterprise_factory_relation_id": factory_relations[relation.factory_id],
+                    "enterprise_factory_relation_id": factory_relations[relation.factory_id][1],
                 },
             )
 

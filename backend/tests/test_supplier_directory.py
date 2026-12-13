@@ -263,6 +263,16 @@ def test_supplier_directory_is_opt_in_read_only(monkeypatch) -> None:
                     ),
                     {"product_id": listed_product_id},
                 )
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO product_moq
+                            (product_id, minimum_quantity, unit_code)
+                        VALUES (:product_id, 50, 'pieces')
+                        """
+                    ),
+                    {"product_id": listed_product_id},
+                )
 
                 silent_product_id = connection.execute(
                     text(
@@ -472,6 +482,11 @@ def test_supplier_directory_is_opt_in_read_only(monkeypatch) -> None:
             payload = product_detail.json()
             assert payload["models"][0]["model_code"] == "DM-100"
             assert payload["enterprise"]["legal_name"] == "Directory Listed Manufacturer"
+            assert len(payload["moqs"]) == 1
+            assert float(payload["moqs"][0]["minimum_quantity"]) == 50.0
+            assert payload["moqs"][0]["unit_code"] == "pieces"
+            assert payload["moqs"][0]["model_id"] is None
+            assert payload["moqs"][0]["variant_id"] is None
             serialized = product_detail.text.lower()
             for forbidden in ("price", "tier", "contract", "customer_list"):
                 assert forbidden not in serialized
@@ -561,6 +576,10 @@ def test_supplier_directory_is_opt_in_read_only(monkeypatch) -> None:
                     {"id": factory_id},
                 )
             if listed_product_id is not None:
+                connection.execute(
+                    text("DELETE FROM product_moq WHERE product_id = :id"),
+                    {"id": listed_product_id},
+                )
                 connection.execute(
                     text("DELETE FROM product_model WHERE product_id = :id"),
                     {"id": listed_product_id},

@@ -229,13 +229,14 @@ async def _assert_factory_relations(
     session: AsyncSession,
     enterprise_id: UUID,
     factory_ids: list[UUID],
-) -> dict[UUID, UUID]:
+) -> dict[UUID, tuple[str, UUID]]:
     result = await session.execute(
         text(
             """
             SELECT DISTINCT ON (efr.factory_profile_id)
                    efr.factory_profile_id,
-                   efr.id AS enterprise_factory_relation_id
+                   efr.id AS enterprise_factory_relation_id,
+                   efr.relation_type
             FROM enterprise_factory_relation efr
             WHERE efr.enterprise_id = :enterprise_id
               AND efr.factory_profile_id = ANY(:factory_ids)
@@ -246,7 +247,10 @@ async def _assert_factory_relations(
         {"enterprise_id": enterprise_id, "factory_ids": factory_ids},
     )
     relations = {
-        row["factory_profile_id"]: row["enterprise_factory_relation_id"]
+        row["factory_profile_id"]: (
+            row["relation_type"],
+            row["enterprise_factory_relation_id"],
+        )
         for row in result.mappings().all()
     }
     if len(relations) != len(factory_ids):
@@ -360,6 +364,18 @@ async def update_product_structure(
         factory_relations = await _assert_factory_relations(
             session, payload.enterprise_id, factory_ids
         )
+        for relation in payload.factory_relations:
+            if (
+                relation.production_relation_type == "self_manufactured"
+                and factory_relations[relation.factory_id][0] in {"partner", "other"}
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "A partner or other factory relation cannot be declared as "
+                        "self_manufactured; choose the actual production relation"
+                    ),
+                )
 
         existing_models_result = await session.execute(
             text("SELECT id FROM product_model WHERE product_id = :product_id"),
@@ -545,7 +561,7 @@ async def update_product_structure(
                     "factory_id": relation.factory_id,
                     "relation_type": relation.production_relation_type,
                     "enterprise_id": payload.enterprise_id,
-                    "enterprise_factory_relation_id": factory_relations[relation.factory_id],
+                    "enterprise_factory_relation_id": factory_relations[relation.factory_id][1],
                 },
             )
         return {

@@ -660,7 +660,19 @@ async def get_directory_product(
                     )
                     FROM product_model pm
                     WHERE pm.product_id = p.id
-                ), '[]'::jsonb) AS models
+                ), '[]'::jsonb) AS models,
+                COALESCE((
+                    SELECT jsonb_agg(
+                        jsonb_build_object(
+                            'model_id', moq.model_id::text,
+                            'variant_id', moq.variant_id::text,
+                            'minimum_quantity', moq.minimum_quantity,
+                            'unit_code', moq.unit_code
+                        ) ORDER BY moq.minimum_quantity, moq.id
+                    )
+                    FROM product_moq moq
+                    WHERE moq.product_id = p.id
+                ), '[]'::jsonb) AS moqs
             FROM listed e
             JOIN product p ON p.enterprise_id = e.id
             WHERE p.id = :product_id
