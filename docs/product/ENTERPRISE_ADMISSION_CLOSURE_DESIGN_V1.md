@@ -101,10 +101,10 @@ CREATE TABLE enterprise_registration_identity (
   CHECK (identifier_type <> 'cn_uscc' OR length(normalized_value) = 18)
 );
 
--- 同一规范化官方标识只能属于一个企业（verified 状态）
+-- 同一规范化官方标识只能属于一个企业（verified/disputed 均占用，防止争议期间被重新认领）
 CREATE UNIQUE INDEX uq_enterprise_registration_identity_verified
   ON enterprise_registration_identity (identifier_type, country_code, normalized_value)
-  WHERE status = 'verified';
+  WHERE status IN ('verified','disputed');
 
 -- 每企业最多一个主标识
 CREATE UNIQUE INDEX uq_enterprise_registration_identity_primary
@@ -246,7 +246,24 @@ CREATE TABLE application_conflict (
   note text,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- 同一身份同时只允许一个未结冲突组
+CREATE UNIQUE INDEX uq_application_conflict_open
+  ON application_conflict (identity_normalized)
+  WHERE status IN ('open','frozen');
 ```
+
+- `supplier_application.conflict_group_id` 建议加 FK `REFERENCES application_conflict(id)`；迁移时先创建 `application_conflict` 再加列/FK。
+- `enterprise_authorization` 补充唯一性：同一申请 revision 最多一个 `approved` 授权：
+
+```sql
+CREATE UNIQUE INDEX uq_authorization_approved_revision
+  ON enterprise_authorization (application_id, source_revision_id)
+  WHERE status = 'approved';
+```
+
+- `representative_id` 在新企业尚未创建时为空；审批时创建/关联 `enterprise_representative` 后回填。审批前使用 `representative_name/type` 字段承载申报信息。
+- `authorization_document` 的 `(file_asset_id, file_asset_version_id)` 必须指向同一资产；迁移时需为 `file_asset_version` 增加 `UNIQUE (id, file_asset_id)` 并用复合 FK 校验，或以触发器等价校验。
 
 **冲突规则（建议）：**
 
@@ -398,9 +415,10 @@ stateDiagram-v2
 
 ### 5.2 唯一性与并发
 
-- **审批时**按规范化身份键 `SELECT ... FOR UPDATE` 查 `enterprise_registration_identity`（verified）。
+- **审批时**按规范化身份键 `SELECT ... FOR UPDATE` 查 `enterprise_registration_identity`（`verified` 或 `disputed` 均视为占用）：
   - 0 条：创建 enterprise + identity（E3+，同一事务）。
-  - 1 条且 enterprise active：关联该企业；若申请声明的主体信息与档案不一致 → 409/人工争议，不静默覆盖。
+  - 1 条且 `status='verified'`、enterprise active：关联该企业；若申请声明的主体信息与档案不一致 → 409/人工争议，不静默覆盖。
+  - 1 条且 `status='disputed'`：进入争议冻结，不关联、不审批。
   - >1 条：理论上唯一索引阻止；出现即 fail-closed 并告警。
 - 并发审批由 `enterprise_registration_identity` 唯一索引 + 申请行锁 + admission active 唯一索引共同兜底；捕获 `23505` 映射 409，返回已有 enterprise/admission id。
 - 重复申请：提交时检测同规范化身份的非终结申请；存在则 409 或进入 `disputed`（产品确认）。
@@ -467,7 +485,10 @@ sequenceDiagram
 
 1. `SELECT ... FROM supplier_application WHERE id=:id FOR UPDATE`；要求 `status='under_review'`、`current_revision_no >= 1`。
 2. 读取 `current_revision_no` 对应 revision；要求存在且 `source_revision_id` 将写入 admission。
-3. 读取该 revision 的 `enterprise_authorization`；要求 `status='approved'`、`valid_from <= current_date`、`valid_until IS NULL OR >= current_date`、至少一份必需材料 `verified + clean`；申请人必须是 `applicant_account_id` 或经授权的 `representative_account_id`。
+3. 读取并校验授权：
+   - `new_supplier`（含 `enterprise_id` 为空或非空）：必须有绑定该申请 revision 的 `enterprise_authorization`，且 `status='approved'`、`valid_from <= current_date`、`valid_until IS NULL OR valid_until >= current_date`、必需材料 `verified + clean`；`source_revision_id` 必须等于当前 revision。
+   - `existing_factory`（`enterprise_id` 非空）：除申请级授权外，**不能仅凭 active membership**；还必须存在覆盖该 enterprise 的有效授权（企业级或申请级），明确允许该 acting account 执行 `supplier.apply`。仅有邀请成员关系不足以证明企业开户授权。
+   - acting account 必须是授权中的 `applicant_account_id` 或 `representative_account_id`，或经该授权 scope 覆盖的 active owner/admin；editor 仅在 scope 明确覆盖时可提交/审批，否则 409。
 4. 校验授权 scope 覆盖本次要授予的角色；未覆盖 → 409，不降级授予。
 5. 解析/创建企业身份：按 §5.2；若冲突/重复 → 409 或 disputed，不写入正式表。
 6. 按既有准入事务设计 D5 创建/关联 factory/facility/relation（若适用）；`existing_factory` 必须满足 D3 的 approved claim 条件（当前 claim 无 API，需产品确认）。
@@ -487,7 +508,7 @@ sequenceDiagram
 ### 7.4 DB 层兜底
 
 - `approve` 只能通过受控函数 `nomi_approve_supplier_admission(...)`（SECURITY DEFINER，owner 为迁移角色，`search_path` 固定）执行；runtime 仅 `EXECUTE`。
-- deferred constraint trigger：迁移后新行 `status='approved'` 必须存在 `supplier_admission(source_revision_id = current revision)`；历史行通过迁移标记/白名单排除，不得放宽到全部历史。
+- deferred constraint trigger：仅在申请**从非 `approved` 转为 `approved`**（INSERT 或 UPDATE）时触发，要求存在 `supplier_admission(source_revision_id = current revision)`。已存在的历史 approved 行不会被迁移自动触发，避免强制历史回填；触发器不得依赖 runtime 可修改的开关绕过。历史行回填仍按 §8.2 人工确认。
 - 触发器只做兜底，不替代应用层校验。
 
 ---
@@ -576,7 +597,7 @@ GRANT EXECUTE ON FUNCTION nomi_grant_membership_from_authorization(...) TO nomi_
 ### 10.1 任务设计
 
 - 调度：`nomi_maintenance` 角色执行的幂等任务（建议每分钟/每小时，按 SLA 确认）。
-- 扫描 `enterprise_authorization`：`status='approved' AND valid_until < current_date` → `expired`；显式撤销 → `revoked`。
+- 扫描 `enterprise_authorization`：`status='approved' AND valid_until < current_date` → `expired`（`valid_until` 当日仍有效，次日起过期）；显式撤销 → `revoked`。
 - 对每个授权：锁 authorization → 锁 enterprise → 查询 `enterprise_membership.authorization_id = :id AND status='active'` → 按 scope 暂停/收回。
 - 若操作会移除最后 active owner：不执行；设置 `enterprise.recovery_required`（建议新增字段/表），写高优先级审计与告警，等待人工重新核验后转移/恢复。
 - 幂等：以 `(authorization_id, event_type)` 唯一键或状态条件更新；重试安全；失败告警与死信记录。
