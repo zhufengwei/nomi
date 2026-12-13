@@ -10,12 +10,18 @@ from app.main import create_app
 
 def test_product_center_creates_models_specs_moq_and_private_price_tiers(monkeypatch) -> None:
     subject = f"product-owner-{uuid4()}"
+    other_subject = f"product-viewer-{uuid4()}"
+    subjects = {
+        "product-token": subject,
+        "other-enterprise-token": other_subject,
+    }
 
-    def fake_verify(_token, _settings):
+    def fake_verify(token, _settings):
+        resolved_subject = subjects[token]
         return VerifiedIdentity(
             issuer="https://identity.example.test/",
-            subject=subject,
-            email=f"{subject}@example.test",
+            subject=resolved_subject,
+            email=f"{resolved_subject}@example.test",
             email_verified=True,
             display_name="Product Center Tester",
         )
@@ -23,6 +29,7 @@ def test_product_center_creates_models_specs_moq_and_private_price_tiers(monkeyp
     monkeypatch.setattr("app.core.auth.verify_identity_token", fake_verify)
     engine = create_engine(get_settings().database_url.replace("+asyncpg", "+psycopg"))
     enterprise_id = None
+    other_enterprise_id = None
     factory_id = None
     facility_id = None
     product_id = None
@@ -35,6 +42,12 @@ def test_product_center_creates_models_specs_moq_and_private_price_tiers(monkeyp
             )
             assert identity.status_code == 200
             account_id = identity.json()["id"]
+            other_identity = client.get(
+                "/api/v1/auth/me",
+                headers={"Authorization": "Bearer other-enterprise-token"},
+            )
+            assert other_identity.status_code == 200
+            other_account_id = other_identity.json()["id"]
 
             with engine.begin() as connection:
                 enterprise_id = connection.execute(
@@ -46,17 +59,33 @@ def test_product_center_creates_models_specs_moq_and_private_price_tiers(monkeyp
                         """
                     )
                 ).scalar_one()
+                other_enterprise_id = connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise (legal_name, country_code)
+                        VALUES (:legal_name, 'CN')
+                        RETURNING id
+                        """
+                    ),
+                    {"legal_name": f"Other Product Enterprise {uuid4()}"},
+                ).scalar_one()
                 connection.execute(
                     text(
                         """
                         INSERT INTO enterprise_membership
                             (user_account_id, enterprise_id, membership_role,
                              membership_status, joined_at)
-                        VALUES (CAST(:account_id AS uuid), :enterprise_id,
-                                'owner', 'active', now())
+                        VALUES
+                            (CAST(:account_id AS uuid), :enterprise_id, 'owner', 'active', now()),
+                            (CAST(:other_account_id AS uuid), :other_enterprise_id, 'owner', 'active', now())
                         """
                     ),
-                    {"account_id": account_id, "enterprise_id": enterprise_id},
+                    {
+                        "account_id": account_id,
+                        "enterprise_id": enterprise_id,
+                        "other_account_id": other_account_id,
+                        "other_enterprise_id": other_enterprise_id,
+                    },
                 )
                 factory_id = connection.execute(
                     text("INSERT INTO factory_profile (profile_name) VALUES ('Product Factory') RETURNING id")
@@ -201,6 +230,35 @@ def test_product_center_creates_models_specs_moq_and_private_price_tiers(monkeyp
             assert updated.status_code == 200, updated.text
             assert updated.json()["product_name"] == "Industrial Sealing Ring V2"
 
+            # A member of another enterprise must not enumerate or address this product.
+            other_headers = {"Authorization": "Bearer other-enterprise-token"}
+            other_listed = client.get(
+                "/api/v1/workbench/products",
+                params={"enterprise_id": str(other_enterprise_id)},
+                headers=other_headers,
+            )
+            assert other_listed.status_code == 200
+            assert other_listed.json()["items"] == []
+            cross_tenant_detail = client.get(
+                f"/api/v1/workbench/products/{product_id}",
+                params={"enterprise_id": str(other_enterprise_id)},
+                headers=other_headers,
+            )
+            assert cross_tenant_detail.status_code == 404, cross_tenant_detail.text
+            cross_tenant_update = client.put(
+                f"/api/v1/workbench/products/{product_id}",
+                headers=other_headers,
+                json={
+                    "enterprise_id": str(other_enterprise_id),
+                    "product_name": "Unauthorized overwrite",
+                    "category_name": None,
+                    "description": None,
+                    "material": None,
+                    "brand_name": None,
+                },
+            )
+            assert cross_tenant_update.status_code == 404, cross_tenant_update.text
+
             invalid_factory = client.post(
                 "/api/v1/workbench/products",
                 headers=headers,
@@ -290,5 +348,14 @@ def test_product_center_creates_models_specs_moq_and_private_price_tiers(monkeyp
                 connection.execute(
                     text("DELETE FROM enterprise WHERE id = :id"),
                     {"id": enterprise_id},
+                )
+            if other_enterprise_id:
+                connection.execute(
+                    text("DELETE FROM enterprise_membership WHERE enterprise_id = :id"),
+                    {"id": other_enterprise_id},
+                )
+                connection.execute(
+                    text("DELETE FROM enterprise WHERE id = :id"),
+                    {"id": other_enterprise_id},
                 )
         engine.dispose()
