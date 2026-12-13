@@ -1,7 +1,7 @@
 # 企业注册与准入闭环设计 V1（DESIGN ONLY）
 
 - **任务：** `CLAUDE-NOMI-AUTH-ADMISSION-DESIGN-001`
-- **修订：** Rev 4（2026-12-13），关闭 Rev 3 复审残留 N-6（自然人核验受控写入口）与 N-7（核验有效期/撤销状态），并处置 N-8/N-9/N-10/N-12/N-13/N-14；Rev 2 已纳入 Gate 0 十一条必修主题、豆包 D-01~D-26 与 N-1~N-5、ChatGPT PR #39 审查。
+- **修订：** Rev 5（2026-12-13），关闭 Rev 4 复审残留 N-9（`authorization_scope_role_map` 可执行 ACL）；Rev 4 已关闭 N-6/N-7；Rev 2 已纳入 Gate 0 十一条必修主题、豆包 D-01~D-26 与 N-1~N-5、ChatGPT PR #39 审查。
 - **基线：** PR #2 HEAD `4610327fa8f9c47b57696e0370f18be96603bfa2`；branch `design/page-inventory-v1`；base `main` `57ae9a9ef90917c6cb01f4427f6b19d9c8eea946`；PR #2 Open/Draft。
 - **状态：** 仅设计交付。未修改业务代码、SQL/DDL、Alembic、测试、配置或 secrets；未执行 SQL/PG16/Alembic/API/E2E；未连接数据库或生产；不合并、不部署。
 - **输入：** Claude AUDIT-001；豆包 X-01/X-02/X-03、D-01~D-26、N-1~N-5；ChatGPT 协调裁定 `#7670018582` 与 PR #39 审查 `#7670252120`；既有 `docs/product/SUPPLIER_ADMISSION_TRANSACTION_DESIGN_V1.md`（D1–D10）。
@@ -292,7 +292,7 @@ CREATE UNIQUE INDEX uq_authorization_scope_identity
   NULLS NOT DISTINCT;
 ```
 
-- 映射表 `authorization_scope_role_map` 只由 `nomi_migration` 在迁移中写入；runtime/maintenance 无 INSERT/UPDATE/DELETE（N-9）。
+- 映射表 `authorization_scope_role_map` 只由 `nomi_migration` 在迁移中写入；runtime/maintenance 无 INSERT/UPDATE/DELETE，且 PUBLIC 无权限（§9.1 可执行 ACL 与断言）；runtime 仅 SELECT 用于审批校验（N-9）。
 - 建议种子：`enterprise.profile.manage→admin/editor`、`enterprise.membership.manage→admin`、`enterprise.membership.owner→owner`、`factory.register→admin/editor`、`supplier.apply→admin/editor`、`documents.manage→admin/editor`。
 - 未知 scope_code 或非法组合无法插入（复合 FK）；`requires_owner_evidence=true` 的组合要求自然人核验/授权证据。
 - `constraints` 首期只允许白名单键（如 `{"factory_ids":[...]}`），详细结构见 §17 D-20 处置。
@@ -761,9 +761,38 @@ REVOKE INSERT, UPDATE, DELETE ON
   application_admission_reuse, application_conflict,
   enterprise_membership, admission_closure_exception, admission_outbox
 FROM nomi_runtime;
+
+-- authorization_scope_role_map：ACL 是授权语义的一部分，写权限只属 migration
+REVOKE ALL ON authorization_scope_role_map FROM PUBLIC;
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON authorization_scope_role_map
+  FROM nomi_runtime, nomi_maintenance;
+GRANT SELECT ON authorization_scope_role_map
+  TO nomi_runtime, nomi_maintenance, nomi_readonly;
+GRANT SELECT, INSERT, UPDATE, DELETE ON authorization_scope_role_map
+  TO nomi_migration;
+
+-- 未来由 migration 新建的表默认不授予写权限；需要时逐表显式 GRANT
+ALTER DEFAULT PRIVILEGES FOR ROLE nomi_migration IN SCHEMA public
+  REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLES
+  FROM PUBLIC, nomi_runtime, nomi_maintenance;
 ```
 
-- `grant_runtime_role.sql:10-12` 的 `ALL TABLES` 改为显式清单；新表默认不授权。
+| 表 | `nomi_migration` | `nomi_runtime` | `nomi_maintenance` | `nomi_readonly` | `PUBLIC` |
+|---|---|---|---|---|---|
+| `authorization_scope_role_map` | SELECT/INSERT/UPDATE/DELETE（仅迁移窗口） | SELECT | SELECT | SELECT | 无 |
+
+- 映射表是授权语义的一部分：runtime 只读用于审批校验 scope→role，maintenance 只读用于审计/联动；**任何运行期角色都不能写**，也没有对应受控写函数，唯一写入口是迁移。
+- 撤销必须显式覆盖既有 schema-wide/default grants；`grant_runtime_role.sql:10-12` 的 `ALL TABLES` 改为逐表清单，新表默认不授权。
+- 迁移顺序：先完成所有 GRANT，再对敏感表逐表 REVOKE；或在移除 `ALL TABLES` 后只做逐表 GRANT。任何后续 `GRANT ... ON ALL TABLES` 都必须重新执行本节的 REVOKE，否则视为迁移失败。
+- Gate 2 必须执行 catalog 断言（非生产）：
+  ```sql
+  SELECT count(*) FROM information_schema.role_table_grants
+   WHERE table_name = 'authorization_scope_role_map'
+     AND grantee IN ('PUBLIC','nomi_runtime','nomi_maintenance')
+     AND privilege_type IN ('INSERT','UPDATE','DELETE','TRUNCATE');  -- 期望 0
+  SELECT has_table_privilege('nomi_runtime', 'authorization_scope_role_map', 'INSERT'); -- 期望 false
+  ```
+  并在 CI 中对 `pg_default_acl` 与新表 ACL 做断言，出现意外写授权即失败。
 - 敏感列（normalized 列、status 等）列级 REVOKE，防止绕过受控函数。
 - RLS/列 ACL 作为强制第二道防线（D-26）：企业域表 `ENABLE` + `FORCE ROW LEVEL SECURITY`，策略以 `enterprise_id` 为租户键；受控 SECURITY DEFINER 函数在完成成员/角色校验后设置 `nomi.actor_id`/`nomi.enterprise_id` GUC 再读写，或使用 owner 绕过并配合列级 ACL。策略与函数必须成对评审，避免“函数绕过 RLS”变成新缺口。
 
@@ -793,6 +822,7 @@ FROM nomi_runtime;
 | `nomi_expire_authorizations` | authorization, membership, admission | 幂等、锁序、last-owner | maintenance | ✓ |
 
 - 未列入清单的写路径默认禁止；runtime 不拥有表级 DML。
+- `authorization_scope_role_map` 没有受控写函数：它是迁移种子/授权语义表，仅 `nomi_migration` 在迁移窗口写入；runtime/maintenance 只有 SELECT（§9.1 ACL）。
 - SECURITY DEFINER 要求：owner 为迁移角色、固定 `search_path`、无动态 SQL、入参白名单、错误不泄漏内部信息。
 - 核验命令白名单：`create`/`submit`/`verify`/`reject`/`revoke`/`expire`/`supersede`；`supersede` 由“新建记录 + 旧记录 revoke(reason=superseded)”组合完成；未知动作或非法状态跳转一律拒绝。幂等键 `(verification_id, action, request_id)`；重复调用返回当前状态或 409，不得重复写事件。
 - 核验职责分离：提交人不得裁决自己的记录；`verify` 需 `identity.verify`，`revoke` 需 `identity.revoke` 且与核验人分离；紧急单人操作需第二人复核并单独审计。
@@ -936,6 +966,11 @@ FROM nomi_runtime;
 | A-35 | P1 | 同一证件哈希建第二条 verified 绑定 | 唯一索引拒绝（23505） | PG16 |
 | A-36 | P2 | 同一 request_id 重放 verify/revoke | 幂等返回，事件仅 1 条 | API/DB |
 | A-37 | P2 | official_registry 无文件但 evidence_captured_at 为空 | verified 写入被 CHECK 拒绝 | PG16 |
+| A-38 | P1 | runtime INSERT/UPDATE/DELETE `authorization_scope_role_map` | 42501；catalog 无写授权 | PG16 |
+| A-39 | P1 | maintenance INSERT/UPDATE/DELETE `authorization_scope_role_map` | 42501；catalog 无写授权 | PG16 |
+| A-40 | P2 | migration 在迁移窗口写入新 scope 映射 | 成功；runtime 可 SELECT；审批按新映射授角色 | PG16 |
+| A-41 | P2 | 新建表或默认权限意外授予 runtime/maintenance 写 | CI catalog/default ACL 断言失败 | CI/PG16 |
+| A-42 | P2 | PUBLIC 对 `authorization_scope_role_map` 的任何权限 | 全部撤销；PUBLIC 查询/写入失败 | PG16 |
 
 现有测试可扩展：`test_workbench_members.py`、`test_enterprise_membership_application_access.py`、`test_platform_supplier_applications.py`、`test_membership_lifecycle_constraints.py`、`test_supplier_applications.py`、`test_private_local_storage.py`、`test_runtime_db_role.py`。全部使用一次性 PG16。
 
@@ -1029,7 +1064,7 @@ FROM nomi_runtime;
 | N-6 核验记录无受控写入口 | P2 | 采纳 | §3.3.1 事件表 + §9.2 五个受控函数（创建/提交/核验决定/撤销/过期）+ 命令白名单/角色分离/幂等；A-36 |
 | N-7 审批未复核核验时效/撤销 | P2 | 采纳 | §3.3.1 `valid_until NOT NULL`、`revoked/superseded`；§7.3 step5 同事务锁内校验；§10.4；A-30~A-34 |
 | N-8 证件跨账号唯一绑定 | P3 | 采纳 | §3.3.1 `identity_document_number_hash` + 唯一索引（pending/submitted/verified）；A-35 |
-| N-9 authority 规范化/映射写权限 | P3 | 采纳 | §3.2 统一规范化函数；§3.3.3 映射表仅 migration 写 |
+| N-9 authority 规范化/映射写权限 | P3 | 采纳 | §3.2 统一规范化函数；§3.3.3/§9.1 映射表仅 migration 写，显式撤销 PUBLIC/runtime/maintenance 的 INSERT/UPDATE/DELETE/TRUNCATE，保留 SELECT；默认权限治理 + catalog 断言；A-38~A-42 |
 | N-10 申请级回填企业 id 复用 | P3 | 采纳 | §3.3.2/§7.3：回填仅溯源，不改变级别、不得被其他申请复用 |
 | N-11 索引/并发/权限 [NV] | 观察 | 记录 | §16/§18：Gate 2 PG16 隔离演练，设计闭合不等于运行验证 |
 | N-12 核验变更无独立审计 | P2 | 采纳 | §3.3.1 `natural_person_verification_event` append-only；§9.4 |
@@ -1054,4 +1089,4 @@ FROM nomi_runtime;
 | 10 | 准入域受控写入口清单 | §9.2 20 个函数 + 默认禁止 + 撤权清单 |
 | 11 | 最后 Owner 并发锁保护 | §10.2 enterprise 行锁内复核；recovery_required；A-20 |
 
-**自检声明：** 以上为设计层面的关闭点，不等于运行时验证；PG16 索引/并发/触发器/权限行为均 [NV]，需 Gate 2 隔离演练。D-09/D-20/D-24/N-13 为部分采纳，理由见 §17；N-6/N-7 已在 Rev 4 关闭；Q1–Q10 仍需产品确认。
+**自检声明：** 以上为设计层面的关闭点，不等于运行时验证；PG16 索引/并发/触发器/权限行为均 [NV]，需 Gate 2 隔离演练。D-09/D-20/D-24/N-13 为部分采纳，理由见 §17；N-6/N-7 已在 Rev 4 关闭，N-9 已在 Rev 5 关闭；Q1–Q10 仍需产品确认。
