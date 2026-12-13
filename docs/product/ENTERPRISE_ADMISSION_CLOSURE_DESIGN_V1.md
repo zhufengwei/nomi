@@ -664,8 +664,8 @@ sequenceDiagram
   API->>DB: verify status/validity/scope/evidence/version-hash
   API->>DB: lock/resolve enterprise_registration_identity
   API->>DB: create/link enterprise, factory, relation
-  API->>DB: insert supplier_admission(source_revision_id, authorization_id) or reuse
   API->>DB: grant membership(s) per scope (first/added owner rules)
+  API->>DB: insert supplier_admission(source_revision_id, authorization_id) or reuse
   API->>DB: update application approved + decided_at
   API->>DB: insert audit + outbox
   API->>DB: COMMIT
@@ -684,11 +684,11 @@ sequenceDiagram
 5. 锁定并校验自然人核验（`FOR SHARE`，先于企业锁）：`status='verified'`、`valid_until >= current_date` 且 `>= authorization.valid_until`、`superseded_by_id IS NULL`、未被撤销/过期；法人路径要求 `person_account_id = representative_account_id`；代理/签署人路径要求账号绑定或 verified 授权书 + 签署人核验；document 路径校验文件版本未 superseded、`scan_status='clean'` 且 sha256 匹配；official_registry 路径校验 `evidence_captured_at` 可回溯。任一失败 → 409/补充材料。
 6. 解析/创建企业身份（§5.2）；冲突/重复 → 409/disputed。解析后校验企业级授权的 `enterprise_id` 与解析企业一致，不一致 409 回滚（N-14）。
 7. 按 D5 创建/关联 factory/facility/relation；`existing_factory` 必须满足 D3 approved claim（当前 claim 无 API，Q 未决，不得默认闭环）。
-8. Admission：
+8. 首授/追加 Owner 规则（§6.2）；写 membership + events；申请级授权回填 `enterprise_id` 仅作溯源（不得被其他申请复用）。Owner 授予函数必须重复步骤 5 的核验检查，不得只依赖审批快照。
+9. Admission：
    - 新企业/新工厂：插入 admission（`source_revision_id` + `authorization_id`）；`23505` → 409 返回已有 id。
    - `existing_factory` 且 `(enterprise, factory)` 已有 active admission：**复用**，不重复插入；复用前校验其 `authorization_id` 仍 approved+有效；若已失效但本次审批授权有效，则在同一事务内把 `authorization_id` 重绑到本次授权并写 event/audit；两者都无效 → 409。写 `application_admission_reuse` 与审计，并仍完整校验 scope/证据。
    - `existing_factory` 且无 active admission：按 D5/claim 规则插入或 409，不得静默跳过。
-9. 首授/追加 Owner 规则（§6.2）；写 membership + events；申请级授权回填 `enterprise_id` 仅作溯源（不得被其他申请复用）。Owner 授予函数必须重复步骤 5 的核验检查，不得只依赖审批快照。
 10. 更新 approved + review event + audit + outbox；任一失败全回滚。
 
 ### 7.4 幂等、兜底与历史例外
@@ -779,7 +779,7 @@ ORDER BY a.decided_at, a.id;
 | `nomi_readonly` | 监控/报表 | 脱敏视图 SELECT |
 
 ```sql
-REVOKE INSERT, UPDATE, DELETE ON
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON
   enterprise, enterprise_registration_identity,
   enterprise_authorization, authorization_scope, authorization_document,
   authorization_event, natural_person_verification, natural_person_verification_event,
@@ -787,7 +787,7 @@ REVOKE INSERT, UPDATE, DELETE ON
   supplier_application, supplier_application_revision, supplier_application_event,
   application_admission_reuse, application_conflict,
   enterprise_membership, admission_closure_exception, admission_outbox
-FROM nomi_runtime;
+FROM nomi_runtime, nomi_maintenance;
 
 -- authorization_scope_role_map：ACL 是授权语义的一部分，写权限只属 migration
 REVOKE ALL ON authorization_scope_role_map FROM PUBLIC;
@@ -930,7 +930,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE nomi_readonly IN SCHEMA public
 ### 10.1 任务与顺序
 
 - `nomi_maintenance` 调用 `nomi_expire_authorizations`；UTC 日期边界：`valid_until` 当日有效，次日起过期（D-21）。
-- 每个授权事务按 §7.1 规范锁序：锁 authorization →（如有关联且需复核）锁 verification → 锁 enterprise → 复核 last-owner → 更新 authorization 状态与 event → 按 `supplier_admission.authorization_id` 更新依赖 admission 状态（suspended/expired/revoked）与 event → 暂停/收回引用同一授权的 membership 与 event → 目录读取基于 effective admission 立即生效。
+- 每个授权事务按 §7.1 规范锁序：锁 authorization →（如有关联且需复核）锁 verification → 锁 enterprise → 按 membership id 升序锁定受影响的 `enterprise_membership`（并在 enterprise 行锁内复核 last-owner）→ 按 admission id 升序锁定受影响的 `supplier_admission`。锁齐后再更新 authorization/event、membership/event、admission/event；不得先锁或更新 admission 再锁 membership。目录读取基于 effective admission 立即生效。
 - 历史 admission（`authorization_id IS NULL`）不参与自动联动，列入回填清单；回填前按 legacy 处理并在运营报告标注。
 - 同步联动优先于最终一致；若拆 outbox，读取路径必须实时校验授权有效性，禁止只依赖异步状态。
 - 幂等键 `(authorization_id, target_id, event_type)`；状态条件更新；重试安全（D-22）。
@@ -1124,7 +1124,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE nomi_readonly IN SCHEMA public
 | D-13 SECURITY DEFINER | P2 | 采纳 | §9.2：owner/search_path/无动态 SQL/入参白名单 |
 | D-14 maintenance 边界 | P2 | 采纳 | §9.2/§10：仅受控函数，强制审计 |
 | D-15 材料读取权限 | P2 | 采纳 | §6.3/§9.3：专用权限 + 成员/平台双校验；A-14 |
-| D-16 审计 append-only | P2 | 采纳 | §9.4：四类事件表拒改 + REVOKE；A-17 |
+| D-16 审计 append-only | P2 | 采纳 | §9.4：六类事件表拒改 + REVOKE；A-17 |
 | D-17 索引切换窗口 | P2 | 采纳 | §11：先建新索引→校验→删/改旧索引；窗口禁写；演练 |
 | D-18 历史例外治理 | P2 | 采纳 | §7.4/§11：例外表 + maintenance 受控函数；禁止全局放宽 |
 | D-19 回滚可见性 | P2 | 采纳 | §11：回滚时审批 503；effective admission 读取；不产生新 approved 无 admission |
