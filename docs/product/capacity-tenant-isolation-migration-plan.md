@@ -184,7 +184,7 @@ CREATE INDEX ix_factory_capacity_tenant_active
       - **静态盘点**：当前仓库仅 `workbench_factories.py:756-820`、`workbench_factory_maintenance.py:183-240` 写产能，无后台任务/脚本；运行时角色经 `grant_runtime_role.sql` 获得业务表 DML；`nomi_migration`、`nomi_maintenance`（`compose-ci.yml:411`、`database-schema.yml:297-299`）具备高权限；表 owner 与 superuser/BYPASSRLS 角色拥有固有能力。
       - **有效权限盘点（catalog/ACL，不靠角色名单）**：
         ```sql
-        -- 角色级有效权限（含继承、组角色、PUBLIC 影响后的结果）
+        -- 1) 角色级有效权限（含继承、组角色、PUBLIC 的最终结果）
         SELECT r.rolname, r.rolcanlogin, r.rolsuper, r.rolbypassrls,
                has_table_privilege(r.oid, 'public.factory_capacity_record'::regclass, 'INSERT') AS ins,
                has_table_privilege(r.oid, 'public.factory_capacity_record'::regclass, 'UPDATE') AS upd,
@@ -198,29 +198,163 @@ CREATE INDEX ix_factory_capacity_tenant_active
             OR has_any_column_privilege(r.oid, 'public.factory_capacity_record'::regclass, 'INSERT')
             OR has_any_column_privilege(r.oid, 'public.factory_capacity_record'::regclass, 'UPDATE');
 
-        -- PUBLIC 与显式 ACL（relacl 为 NULL 时表示仅 owner 默认权限）
-        SELECT c.relowner::regrole AS owner,
-               c.relacl,
-               a.grantee::regrole AS grantee, a.privilege_type, a.is_grantable
+        -- 2) 表级 ACL 明细（含 PUBLIC：aclexplode 的 grantee = 0）
+        SELECT c.relowner::regrole AS owner, c.relacl,
+               a.grantee,
+               CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END AS grantee_name,
+               a.privilege_type, a.is_grantable
           FROM pg_class c
           LEFT JOIN LATERAL aclexplode(c.relacl) a ON TRUE
          WHERE c.oid = 'public.factory_capacity_record'::regclass;
 
-        -- 默认权限是否会向未来角色授予该表（default ACL 只影响新对象，需确认无遗留）
+        -- 3) 列级 ACL 明细（PG16：列级授权存放于 pg_attribute.attacl，含 PUBLIC grantee=0）
+        SELECT att.attnum, att.attname, att.attacl,
+               a.grantee,
+               CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE a.grantee::regrole::text END AS grantee_name,
+               a.privilege_type, a.is_grantable
+          FROM pg_attribute att
+          LEFT JOIN LATERAL aclexplode(att.attacl) a ON TRUE
+         WHERE att.attrelid = 'public.factory_capacity_record'::regclass
+           AND att.attnum > 0
+           AND NOT att.attisdropped
+         ORDER BY att.attnum, a.grantee, a.privilege_type;
+
+        -- 4) 交叉核对：attacl 中每个 INSERT/UPDATE grantee（含 0=PUBLIC）及其递归成员，
+        --    必须能在 has_any_column_privilege 结果中体现；反之，任何 col_ins/col_upd = true
+        --    必须有表级或列级授权来源。无法逐项解释 → fail-closed。
+        WITH RECURSIVE members AS (
+          SELECT roleid AS granted_role, member AS subject, 1 AS depth
+            FROM pg_auth_members
+          UNION ALL
+          SELECT m.granted_role, am.member, m.depth + 1
+            FROM members m
+            JOIN pg_auth_members am ON am.roleid = m.subject
+           WHERE m.depth < 32
+        ),
+        col_grants AS (
+          SELECT x.grantee AS granted_role, x.privilege_type
+            FROM pg_attribute att
+            CROSS JOIN LATERAL aclexplode(att.attacl) x
+           WHERE att.attrelid = 'public.factory_capacity_record'::regclass
+             AND att.attnum > 0 AND NOT att.attisdropped
+             AND x.privilege_type IN ('INSERT','UPDATE')
+        )
+        SELECT g.granted_role::regrole AS granted_role, g.privilege_type,
+               s.subject::regrole AS subject,
+               has_any_column_privilege(s.subject,
+                 'public.factory_capacity_record'::regclass, g.privilege_type) AS subject_any_col
+          FROM col_grants g
+          LEFT JOIN members s ON s.granted_role = g.granted_role
+         ORDER BY 1, 2, 3;
+
+        -- 5) 默认权限是否会向未来角色授予该表（default ACL 只影响新对象，需确认无遗留）
         SELECT * FROM pg_default_acl;
         ```
-      - **冻结动作**：对所有**非迁移**有效写入角色（含 `nomi_runtime`、未来版本角色、运维/扫描角色、代理服务角色）逐表/逐列撤销：
+        说明：`attacl IS NULL` 表示该列没有列级授权；`aclexplode(NULL)` 不产出行，`LEFT JOIN LATERAL` 仍保留该列。`grantee = 0` 即 PUBLIC。查询 4 中 grantee 自身的谓词由查询 1 覆盖；PUBLIC 授权无法映射到具体角色，须由撤权后 `public_column_writer` 为空证明。列级谓词与 attacl 明细必须互相可解释，任何遗漏或无法解释的写权限 → fail-closed。
+      - **冻结动作（表级 + 逐列；主体取自上面的 ACL 明细，含 PUBLIC）**：
         ```sql
+        -- 对每个实际授权主体 <role>（含现有运行角色、未来版本角色、运维/扫描/代理角色）：
         REVOKE ALL PRIVILEGES ON TABLE public.factory_capacity_record FROM <role>;
-        -- 列级 ACL 会绕过表级 REVOKE，需按列撤销（参考 grant_runtime_role.sql:140-283 的逐列循环）
-        REVOKE INSERT (col), UPDATE (col) ON TABLE public.factory_capacity_record FROM <role>;  -- 对每个存在列级授权的列
+        REVOKE INSERT (<col>), UPDATE (<col>) ON TABLE public.factory_capacity_record FROM <role>;
+        -- ↑ 对该 role 在 attacl 中实际持有 INSERT/UPDATE 的每一列逐列撤销
+
+        -- PUBLIC 必须同样表级 + 逐列撤销（表级 REVOKE 不清除列级 ACL）：
         REVOKE ALL PRIVILEGES ON TABLE public.factory_capacity_record FROM PUBLIC;
+        REVOKE INSERT (<col>), UPDATE (<col>) ON TABLE public.factory_capacity_record FROM PUBLIC;
+        -- ↑ 对 attacl 中 grantee = 0 且 privilege_type ∈ {INSERT, UPDATE} 的每一列
+
+        -- 撤权后完整复核：表级 + 列级 + PUBLIC 任一残留都必须被解释，否则 fail-closed
+        WITH writers AS (
+          SELECT r.oid AS role_oid, r.rolname, r.rolcanlogin, r.rolsuper, r.rolbypassrls
+            FROM pg_roles r
+           WHERE has_table_privilege(r.oid, 'public.factory_capacity_record'::regclass, 'INSERT')
+              OR has_table_privilege(r.oid, 'public.factory_capacity_record'::regclass, 'UPDATE')
+              OR has_table_privilege(r.oid, 'public.factory_capacity_record'::regclass, 'DELETE')
+              OR has_any_column_privilege(r.oid, 'public.factory_capacity_record'::regclass, 'INSERT')
+              OR has_any_column_privilege(r.oid, 'public.factory_capacity_record'::regclass, 'UPDATE')
+        ),
+        public_column_writers AS (
+          SELECT att.attname, x.privilege_type
+            FROM pg_attribute att
+            CROSS JOIN LATERAL aclexplode(att.attacl) x
+           WHERE att.attrelid = 'public.factory_capacity_record'::regclass
+             AND att.attnum > 0 AND NOT att.attisdropped
+             AND x.grantee = 0
+             AND x.privilege_type IN ('INSERT','UPDATE')
+        )
+        SELECT 'role_writer' AS kind, r.rolname AS subject, NULL::text AS detail,
+               r.rolcanlogin, r.rolsuper, r.rolbypassrls
+          FROM writers r
+        UNION ALL
+        SELECT 'public_column_writer', p.attname, p.privilege_type,
+               false, false, false
+          FROM public_column_writers p
+        ORDER BY 1, 2, 3;
+        -- role_writer 必须精确等于声明的允许清单（P3 单连接 nomi_migration、表 owner、
+        -- 明确声明且不连接的非登录角色）；public_column_writer 必须为空。
         ```
-        撤销后用上面的有效权限查询复核，结果只允许出现：`nomi_migration`（P3 单连接）、表 owner（仅 P3 会话）、以及明确声明且不连接的非登录角色。任何仍具写权限且可登录的角色必须停用或终止，否则 fail-closed。
-      - **组角色与继承**：`has_table_privilege` 返回的是包含角色继承后的**有效**权限；组角色（无论 LOGIN/NOLOGIN）保留授权时，继承它的登录角色仍可写。撤销必须落到实际被授予的组角色本身，并核对 `pg_auth_members` 中所有成员的有效写权限查询结果为 false；只撤销登录角色不够。
-      - **owner / superuser / BYPASSRLS**：`REVOKE` 不能剥夺其固有能力，因此必须：确认表 owner 不是应用角色；P2→P3 期间不存在除 P3 连接外的 owner/superuser/BYPASSRLS 会话（`pg_stat_activity` 按 `usesuper`/`rolbypassrls` 核对）；迁移/维护账号凭据只在 P3 操作期间使用。无法证明 → 维护模式。
+        任何未列入允许清单的有效写主体（含纯列级 INSERT/UPDATE）→ 不得 P3。Stage C 必须以 DO 块或参数化脚本遍历上述查询结果执行“表级 + 逐列”撤权，不得只硬编码角色名或只做表级 REVOKE。
+      - **组角色、NOINHERIT 与 SET ROLE（PG16 可执行枚举）**：`has_table_privilege` 返回包含成员继承后的**有效**权限；但 NOINHERIT 成员即使自身没有自动继承写权限，仍可能 `SET ROLE` 到被授权角色。必须同时枚举成员链与可切换目标：
+        ```sql
+        -- (a) 递归成员链：PG16 pg_auth_members 提供 inherit_option / set_option
+        WITH RECURSIVE chain AS (
+          SELECT m.member, m.roleid, m.grantor, m.admin_option,
+                 m.inherit_option, m.set_option, 1 AS depth
+            FROM pg_auth_members m
+          UNION ALL
+          SELECT c.member, m.roleid, m.grantor, m.admin_option,
+                 m.inherit_option, m.set_option, c.depth + 1
+            FROM chain c
+            JOIN pg_auth_members m ON m.member = c.roleid
+           WHERE c.depth < 32
+        )
+        SELECT c.member::regrole AS member_role,
+               c.roleid::regrole AS granted_role,
+               c.inherit_option, c.set_option, c.depth
+          FROM chain c
+         ORDER BY 1, 2, 5;
+
+        -- (b) 每个可登录主体可 SET ROLE 到的、具备表级或列级写权限的角色
+        --     pg_has_role(..., 'SET') 覆盖直接/间接成员、NOINHERIT 与 superuser 语义
+        SELECT login.rolname AS login_role,
+               writer.rolname AS settable_writer,
+               writer.rolsuper, writer.rolbypassrls
+          FROM pg_roles login
+          JOIN pg_roles writer ON writer.oid <> login.oid
+         WHERE login.rolcanlogin
+           AND pg_has_role(login.oid, writer.oid, 'SET')
+           AND (has_table_privilege(writer.oid, 'public.factory_capacity_record'::regclass, 'INSERT')
+             OR has_table_privilege(writer.oid, 'public.factory_capacity_record'::regclass, 'UPDATE')
+             OR has_table_privilege(writer.oid, 'public.factory_capacity_record'::regclass, 'DELETE')
+             OR has_any_column_privilege(writer.oid, 'public.factory_capacity_record'::regclass, 'INSERT')
+             OR has_any_column_privilege(writer.oid, 'public.factory_capacity_record'::regclass, 'UPDATE'))
+         ORDER BY 1, 2;
+        ```
+        门禁：结果 (b) 必须为空（superuser 登录除外，见下）。对每个 `login_role → settable_writer` 路径，执行 `REVOKE settable_writer FROM login_role`（移除成员路径）或停用/终止该登录主体，然后重新执行 (b) 直到为空；**间接路径**须逐条移除链上的成员关系（只 REVOKE 直接目标不能消除经由组角色的 SET 路径），并以 `pg_has_role(...,'SET')` 重跑结果为准。superuser 登录会与每个写入角色成对出现且无法通过 REVOKE 消除，必须按下方 owner/superuser 会话查询逐个终止或证明无会话。无法枚举、结果不一致或存在无法移除的路径 → fail-closed。
+      - **owner / superuser / BYPASSRLS**：`REVOKE` 不能剥夺其固有能力，因此必须：确认表 owner 不是应用角色；用下列可执行查询核对 P2→P3 期间不存在除 P3 连接外的 owner/superuser/BYPASSRLS 会话：
+        ```sql
+        -- 目标库内全部 superuser / BYPASSRLS 会话
+        -- pg_stat_activity 本身没有 rolsuper/rolbypassrls，必须按 usesysid JOIN pg_roles
+        SELECT a.pid, a.usename, r.rolsuper, r.rolbypassrls,
+               a.application_name, a.client_addr, a.state, a.xact_start, a.query_start
+          FROM pg_stat_activity a
+          JOIN pg_roles r ON r.oid = a.usesysid
+         WHERE a.datname = current_database()
+           AND (r.rolsuper OR r.rolbypassrls)
+         ORDER BY a.pid;
+
+        -- 表 owner 身份及其当前会话
+        SELECT c.relowner::regrole AS owner,
+               a.pid, a.usename, a.application_name, a.state
+          FROM pg_class c
+          LEFT JOIN pg_stat_activity a
+            ON a.usesysid = c.relowner
+           AND a.datname = current_database()
+         WHERE c.oid = 'public.factory_capacity_record'::regclass;
+        ```
+        只允许 P3 单连接；其余会话必须终止或证明无写路径。迁移/维护账号凭据只在 P3 操作期间使用；无法证明 → 维护模式。superuser 会出现在上面 `writers` 结果中且无法撤权，因此必须按本查询逐个排除其会话，不能以“已 REVOKE”为由放行。
       - **代理/连接池**：若代理使用统一服务角色，或会话通过 `SET ROLE` 切换到具有写权限的角色，该主体必须同样撤销写权限；若无法撤销、无法识别后端会话或无法确认 `SET ROLE` 目标 → fail-closed，不得 P3。
-      - **证据**：冻结前后两份有效权限查询结果、`pg_default_acl` 结果、撤销语句与影响行、owner 身份、P2→P3 期间 owner/superuser 会话清单及理由。冻结必须先于基线摘要执行。
+      - **证据**：冻结前后两份有效权限查询结果（表级 + `has_any_column_privilege`）、`pg_class.relacl` 与 `pg_attribute.attacl` 明细（含 PUBLIC grantee=0）、撤权后复核结果、`pg_auth_members` 递归链与 `pg_has_role(...,'SET')` 结果、`pg_default_acl` 结果、撤销语句与影响行、owner 身份、P2→P3 期间 owner/superuser/BYPASSRLS 会话清单及理由。冻结必须先于基线摘要执行。
    b. **旧角色 drain 与禁止重连**：
       ```sql
       ALTER ROLE nomi_runtime_v1 NOLOGIN;
@@ -239,13 +373,17 @@ CREATE INDEX ix_factory_capacity_tenant_active
         FROM pg_stat_activity
        WHERE datname = current_database();
 
-      -- 当前仍可写该表的角色清单
-      SELECT r.rolname
+      -- 当前仍可写该表的角色清单（最终门禁：表级 + 列级，不能只用表级谓词）
+      SELECT r.rolname, r.rolcanlogin, r.rolsuper, r.rolbypassrls
         FROM pg_roles r
-       WHERE has_table_privilege(r.rolname, 'public.factory_capacity_record',
-                                 'INSERT,UPDATE,DELETE');
+       WHERE has_table_privilege(r.oid, 'public.factory_capacity_record'::regclass, 'INSERT')
+          OR has_table_privilege(r.oid, 'public.factory_capacity_record'::regclass, 'UPDATE')
+          OR has_table_privilege(r.oid, 'public.factory_capacity_record'::regclass, 'DELETE')
+          OR has_any_column_privilege(r.oid, 'public.factory_capacity_record'::regclass, 'INSERT')
+          OR has_any_column_privilege(r.oid, 'public.factory_capacity_record'::regclass, 'UPDATE')
+       ORDER BY 1;
       ```
-      允许的连接仅为：v2 角色（写冻结下空闲/只读）、迁移/owner 会话（P3 单连接）、只读监控角色。**未知写入角色、application_name 为空/不在约定集合且具备写权限的会话、经代理共享的服务角色 → fail-closed，停留维护模式，不得 P3。** 连续两次（间隔 ≥30s）快照一致。
+      允许的连接仅为：v2 角色（写冻结下空闲/只读）、迁移/owner 会话（P3 单连接）、只读监控角色。**未知写入角色（含纯列级 INSERT/UPDATE）、application_name 为空/不在约定集合且具备写权限的会话、经代理共享的服务角色、`SET ROLE` 可达写入角色的登录主体 → fail-closed，停留维护模式，不得 P3。** 同时 P2a 的 PUBLIC 列级复核结果必须为空。连续两次（间隔 ≥30s）快照一致。
    d. **记录屏障、基线与确定性内容摘要（DB 时钟；全列、无歧义编码）**：
 
       **覆盖列（无排除列）：** 摘要覆盖 `factory_capacity_record` 在 P1 之后的**全部 22 列**：
@@ -283,7 +421,8 @@ CREATE INDEX ix_factory_capacity_tenant_active
       - **无分隔符歧义**：不使用 `'|'`/换行拼接，改用 `jsonb`。JSON 字符串转义保证字段内容（含 `|`、换行、引号、反斜杠、Unicode）不会改变结构；`jsonb` 文本输出对相等值规范一致。
       - **NULL 与空串不同**：SQL NULL 编码为 JSON `null`，空串编码为 `""`；`to_char(NULL)` 亦为 JSON `null`，与任何日期/时间文本不同。
       - **日期/时间**：`date` 用 `to_char(...,'YYYY-MM-DD')`；`timestamptz` 一律 `AT TIME ZONE 'UTC'` + 微秒精度 `US`，不依赖会话时区；摘要事务内固定 `SET LOCAL TimeZone='UTC'; SET LOCAL DateStyle='ISO, YMD';`。
-      - **UUID/数值/枚举**：UUID `::text` 为小写规范形式；`quantity::text` 保留列定义 `NUMERIC(20,4)` 的固定小数位；枚举均为 `VARCHAR + CHECK`，按原文本编码，不做大小写/空白归一。
+      - **UUID/数值/枚举**：UUID `::text` 为小写规范形式；`quantity::text` 的确定性依据是列定义 `NUMERIC(20,4)` 固定 dscale=4，且 PostgreSQL `numeric` 输出（`numeric_out`）不受 `lc_numeric`/`DateStyle` 影响，恒为固定 4 位小数；**不使用** `to_char(numeric)`（其格式受 locale 影响）。Stage C 需在固定样本上复核 `quantity::text` 输出。
+      - **JSONB 键序与键唯一性**：`jsonb_build_object` 的键集为上述固定 22 个且互不重复；`jsonb` 文本输出按键的规范化顺序（长度优先、再按字节序）排列，对相等对象输出稳定；不得传入重复键。
       - **字段与行序**：字段名与顺序固定；行按 `id`（UUID 全序）排序：`jsonb_agg(... ORDER BY id)`；P2/P3 使用同一 PG 主版本（`jsonb` 文本输出可能随大版本变化）。
 
       **空集合**：`jsonb_agg` 在空集合返回 SQL NULL；显式 `coalesce(jsonb_agg(...)::text, '[]')`，空集合摘要因此固定为 `sha256('[]')`（非 NULL），并在 P2 证据中记录该常量对应值。
@@ -293,7 +432,7 @@ CREATE INDEX ix_factory_capacity_tenant_active
       - 无法安装 pgcrypto 时只能退回内置 `md5()`，并记录风险接受：MD5 已不具备抗碰撞性，仅作为“非蓄意写入/意外变更”的完整性信号，必须与 DB 级写冻结和计数同时使用，不得声称抗碰撞。
       - **禁止** `bit_xor(hashtextextended(...))` 作为守恒证明：64 位哈希非抗碰撞，且异或丢失多重性语义。
 
-      **基线（P2，冻结完成后取 DB 时钟）：**
+      **基线（P2，冻结完成后取 DB 时钟；以下为可执行完整片段 `capacity_digest_v1.sql`）：**
       ```sql
       SELECT clock_timestamp() AS barrier_at;
 
@@ -302,7 +441,30 @@ CREATE INDEX ix_factory_capacity_tenant_active
       SET LOCAL DateStyle = 'ISO, YMD';
 
       WITH rows AS (
-        SELECT id, jsonb_build_object(/* 上述行对象，逐列原样 */) AS j
+        SELECT id, jsonb_build_object(
+          'id',                          id::text,
+          'factory_profile_id',          factory_profile_id::text,
+          'production_line_id',          production_line_id::text,
+          'product_id',                  product_id::text,
+          'category_id',                 category_id::text,
+          'product_factory_relation_id', product_factory_relation_id::text,
+          'capacity_type',               capacity_type,
+          'quantity',                    quantity::text,
+          'quantity_unit',               quantity_unit,
+          'period_type',                 period_type,
+          'period_start',                to_char(period_start, 'YYYY-MM-DD'),
+          'period_end',                  to_char(period_end, 'YYYY-MM-DD'),
+          'statistic_date',              to_char(statistic_date, 'YYYY-MM-DD'),
+          'source_record_id',            source_record_id::text,
+          'created_at',                  to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+          'record_status',               record_status,
+          'archived_at',                 to_char(archived_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+          'updated_at',                  to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+          'declaring_enterprise_id',     declaring_enterprise_id::text,
+          'declaring_relation_id',       declaring_relation_id::text,
+          'ownership_status',            ownership_status,
+          'quarantined_at',              to_char(quarantined_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+        ) AS j
           FROM factory_capacity_record
          WHERE ownership_status = 'legacy_unverified'
       )
@@ -312,7 +474,7 @@ CREATE INDEX ix_factory_capacity_tenant_active
         FROM rows;
       COMMIT;
       ```
-      摘要表达式（行对象 + `jsonb_agg` + `digest`）必须作为**版本化片段**保存，P2 基线与 P3 锁内复核引用同一片段，事务外壳由调用方提供；禁止在 P3 现场手写改写。P2 与 P3 必须在**同一 PG 主版本、同一服务器**上执行（`jsonb` 文本输出格式可能随大版本变化）。
+      上述片段（行对象 + `jsonb_agg` + `digest`）是**版本化片段 `capacity_digest_v1.sql` 的完整内容**；P2 基线与 P3 锁内复核必须逐字引用同一片段，事务外壳由调用方提供，禁止在 P3 现场手写改写。P2 与 P3 必须在**同一 PG 主版本、同一服务器**上执行（`jsonb` 文本输出格式可能随大版本变化）。
 
       **大表分块（确定性边界，不得重新推导）：**
       - 基线时按 `id` 排序取固定边界 `b_1 < ... < b_{k-1}`（例如每 N 行一条，N 由 Stage C 量测），边界值写入证据；
@@ -331,9 +493,32 @@ CREATE INDEX ix_factory_capacity_tenant_active
    -- (1) 先取得 EXCLUSIVE 表锁；锁持有期间不允许任何 INSERT/UPDATE/DELETE
    LOCK TABLE factory_capacity_record IN EXCLUSIVE MODE;
 
-   -- (2) 锁内复核：计数 + 与 P2 同一版本化文件的确定性摘要（同一 22 列、同一 JSONB 编码、同一 hash）
+   -- (2) 锁内复核：执行与 P2 逐字相同的 capacity_digest_v1.sql（同一 22 列、同一 JSONB 编码、同一 hash）
    WITH rows AS (
-     SELECT id, jsonb_build_object(/* 与 P2 完全相同的行对象 */) AS j
+     SELECT id, jsonb_build_object(
+       'id',                          id::text,
+       'factory_profile_id',          factory_profile_id::text,
+       'production_line_id',          production_line_id::text,
+       'product_id',                  product_id::text,
+       'category_id',                 category_id::text,
+       'product_factory_relation_id', product_factory_relation_id::text,
+       'capacity_type',               capacity_type,
+       'quantity',                    quantity::text,
+       'quantity_unit',               quantity_unit,
+       'period_type',                 period_type,
+       'period_start',                to_char(period_start, 'YYYY-MM-DD'),
+       'period_end',                  to_char(period_end, 'YYYY-MM-DD'),
+       'statistic_date',              to_char(statistic_date, 'YYYY-MM-DD'),
+       'source_record_id',            source_record_id::text,
+       'created_at',                  to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+       'record_status',               record_status,
+       'archived_at',                 to_char(archived_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+       'updated_at',                  to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+       'declaring_enterprise_id',     declaring_enterprise_id::text,
+       'declaring_relation_id',       declaring_relation_id::text,
+       'ownership_status',            ownership_status,
+       'quarantined_at',              to_char(quarantined_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+     ) AS j
        FROM factory_capacity_record
       WHERE ownership_status = 'legacy_unverified'
    )
@@ -463,8 +648,35 @@ Dry-run 输出建议（脚本化）：分类计数、隔离计数、守恒对照
 | T13 屏障后集合复核 | 屏障后基线记录完成、P3 拿锁前，由入口旁路/漏网写入新增或替换 1 条 legacy 行 | P3 锁内 `legacy_now`/`legacy_digest` 与基线不等 → ROLLBACK，且无任何隔离写入；排查未冻结写入主体后重建屏障 |
 | T14 有效权限冻结与旧连接 | (a) 旧角色会话 `application_name` 为空或经代理改写；(b) 另一会话在屏障前开启事务、屏障后才 INSERT/COMMIT；(c) 代理/连接池使用统一服务角色后 `SET ROLE`；(d) 存在 owner/superuser/BYPASSRLS 会话；(e) 存在未盘点的可登录写角色 | (a) 角色级 drain 必须发现并 `pg_terminate_backend` 旧角色会话（未提交回滚），旧角色 `NOLOGIN` 阻止重连；(b) 长事务行不得静默标为历史；(c)(d)(e) 有效权限查询必须暴露这些主体，无法撤销/排除/终止时屏障 fail-closed，不得 P3；冻结后复核查询只允许声明的迁移/owner 主体 |
 | T15 DELETE+INSERT 计数不变 | 冻结基线后删除 1 条 legacy 行并插入另 1 条 legacy 行（不同 id，或同 id 但任一列不同；含分块场景：新 id 落在首块之前/末块之后） | 计数相等但摘要不同 → P3 ROLLBACK；分块时新 id 必须落入既有边界区间并被某块捕获；若 DB 级冻结生效，操作本身被拒绝。注：删除后原样重插完全相同行（同 id、全列同值）属内容等价，摘要相同且无归属变化 |
-| T16 逐字段更新可检测 | 对 1 条 legacy 行分别单独更新每个稳定字段：`production_line_id`、`category_id`、`source_record_id`、`product_id`、`product_factory_relation_id`、`capacity_type`、`quantity`、`quantity_unit`、`period_type`、`period_start/end`、`statistic_date`、`record_status`、`archived_at`、`created_at`、`updated_at`、`declaring_*`、`quarantined_at` | 每一列单独变更都使摘要不同 → P3 ROLLBACK；若 DB 级冻结生效，UPDATE 本身被拒绝。逐列矩阵不得只测 `quantity` 或只测新增三列 |
+| T16 逐字段更新可检测 | 见下方「T16 22 列逐列矩阵」 | 每个可行的单列变更均使摘要不同 → P3 ROLLBACK；受约束拒绝的单列路径断言拒绝/无变化；若 DB 级冻结生效，UPDATE 本身被拒绝 |
 | T17 编码无歧义/空集合/NULL 安全 | (a) 一行文本字段值含 `\|`、换行、引号、反斜杠、Unicode；(b) 可空列取 NULL vs 非 NULL；(c) legacy 集合为空；(d) 比较一侧为 NULL | (a) JSONB 编码后结构不变、摘要只随真实值变化，不同字段切分不得产生相同字节串；(b) NULL 与空串/任意值编码不同，摘要不同；(c) 空集合摘要为固定 `sha256('[]')` 常量，P2/P3 相等通过，且不为 NULL；(d) `IS DISTINCT FROM` 将 NULL 视为可比较值，不得把 NULL 当作“相等”放行 |
+
+**T16 22 列逐列矩阵：** 每个可行单列变更后，P3 锁内 `legacy_digest` 必须不同；受约束拒绝的路径断言拒绝且摘要不变。该矩阵需在“DB 写冻结未生效”的测试分支执行才能观察摘要变化；冻结生效分支只断言 UPDATE 被拒绝。
+
+| # | 列 | 约束/前置条件 | 变更与期望 |
+|---|---|---|---|
+| 1 | `id` | PK；原地 UPDATE 改变行身份并可能破坏 FK 引用，不具代表性 | 不做原地 UPDATE；由 T15 `DELETE+INSERT`（不同 id）覆盖，行集合与摘要必须变化 |
+| 2 | `factory_profile_id` | FK `factory_profile`；若 `production_line_id` 或 `product_factory_relation_id` 非空，受复合 FK 约束，须选同厂一致值 | 在两者均 NULL 的 legacy 行上改为另一已存在工厂 → 摘要变化 |
+| 3 | `production_line_id` | 复合 FK `(production_line_id, factory_profile_id)`；MATCH SIMPLE，可置 NULL | 改为同厂另一产线或 NULL → 摘要变化 |
+| 4 | `product_id` | 与 `product_factory_relation_id` 成对 CHECK/FK；`num_nonnulls(product_id, category_id) <= 1` | 单列 NULL→值违反成对 CHECK；单列换值违反复合 FK。在 `category_id IS NULL` 且关系列成对调整的可行路径下变更 → 摘要变化；纯单列路径断言约束拒绝且摘要不变 |
+| 5 | `category_id` | 与 `product_id` 互斥（`num_nonnulls <= 1`） | 在 `product_id IS NULL` 时 NULL↔合法分类 → 摘要变化；`product_id` 非空时单列设置应被 CHECK 拒绝 |
+| 6 | `product_factory_relation_id` | 与 `product_id` 成对 CHECK/FK | 单列变更基本不可行；以成对路径变更并在该列断言摘要覆盖；非法单列路径断言拒绝 |
+| 7 | `capacity_type` | CHECK `designed\|normal\|actual_output` | 改为另一合法值 → 摘要变化 |
+| 8 | `quantity` | `NUMERIC(20,4)`；CHECK `>= 0` | 改为另一非负值（含 0）→ 摘要变化 |
+| 9 | `quantity_unit` | NOT NULL 文本 | 改为另一非空文本（含 `\|`/换行等特殊字符）→ 摘要变化 |
+| 10 | `period_type` | CHECK `day\|month\|year\|period` | 改为另一合法值 → 摘要变化 |
+| 11 | `period_start` | 可空 DATE；保持 `period_end IS NULL OR period_end >= period_start` | NULL↔合法日期（保持顺序约束）→ 摘要变化 |
+| 12 | `period_end` | 可空 DATE；同上 | NULL↔合法日期（保持顺序约束）→ 摘要变化 |
+| 13 | `statistic_date` | NOT NULL DATE | 改为另一日期 → 摘要变化 |
+| 14 | `source_record_id` | 可空 UUID；FK `data_source_record` | NULL↔已存在记录 → 摘要变化 |
+| 15 | `created_at` | NOT NULL TIMESTAMPTZ | 显式改为另一时间（不依赖默认值）→ 摘要变化 |
+| 16 | `record_status` | CHECK `active\|archived`；`archived_at` 为独立列，无联动约束 | `active`↔`archived` → 摘要变化 |
+| 17 | `archived_at` | 可空 TIMESTAMPTZ | NULL↔时间 → 摘要变化 |
+| 18 | `updated_at` | NOT NULL TIMESTAMPTZ | 显式改为另一时间 → 摘要变化 |
+| 19 | `declaring_enterprise_id` | 可空 UUID；单列 FK `enterprise`；复合 FK 在另一列为 NULL 时按 MATCH SIMPLE 不启用；legacy 行 CHECK 允许仅一列非空 | 在 `declaring_relation_id IS NULL` 时置为已存在企业 → 摘要变化；两列成对非空会触发 ownership CHECK，须同步 `ownership_status='verified'`，该行离开 legacy 集合 → 计数+摘要不等 |
+| 20 | `declaring_relation_id` | 可空 UUID；单列 FK `enterprise_factory_relation`；同上 MATCH SIMPLE | 在 `declaring_enterprise_id IS NULL` 时置为已存在关系 → 摘要变化；成对非空路径同 #19，由核实流程（T11）覆盖 |
+| 21 | `ownership_status` | CHECK 仅 `verified\|legacy_unverified`；`ck_factory_capacity_ownership_pair` 要求 verified 与 `declaring_*` 成对非空 | 单独改为 `verified` 应被 CHECK 拒绝（摘要不变）；合法路径须同时置 `declaring_*`，行离开 legacy 过滤集合 → `legacy_now` 减少且摘要不等 → ROLLBACK |
+| 22 | `quarantined_at` | 可空 TIMESTAMPTZ；不影响 CHECK | 单独置为时间（模拟提前隔离）→ 仍在 legacy 集合内，摘要变化 → ROLLBACK；P3 自身 UPDATE 在摘要复核之后执行 |
 
 测试数据：一次性 PG16，构造 A/B/C 三企业、共享工厂、owner/partner/operator/authorized_manager 关系、ended 关系、archived 行、无 product_id 行、legacy 行。
 
@@ -501,9 +713,10 @@ Dry-run 输出建议（脚本化）：分类计数、隔离计数、守恒对照
 | F-01 复审（锁内复核，ChatGPT 复核） | P1 | §4.2 P3 改为先取 `EXCLUSIVE` 锁、同一事务内复核 legacy 计数；非预期增量立即 `ROLLBACK`；增 T13 |
 | F-08 时间边界（ChatGPT 复核） | P1 | §4.1/§4.2 明确 `created_at DEFAULT now()` 为事务开始时间，不再用时间戳切分；改为 P2 写入冻结 + 旧实例/旧事务 drain + DB 证据 + 基线，P3 锁内按计数相等分类；增 T14 |
 | F-09 旧连接识别（ChatGPT 预审） | P1 | §4.2 改为版本专属 DB 登录角色为主证据：旧角色 `NOLOGIN` + 轮换密码 + 终止全部会话；`application_name` 仅辅助；全量会话与可写角色盘点，未知写入主体 fail-closed；增 T14（标识缺失/代理改写/长事务） |
-| F-10 集合/内容守恒（ChatGPT 预审） | P2 | §4.2 P2 增加 DB 级 `REVOKE` 冻结全部非迁移写入角色；基线改记 `post_drain_count` + `post_drain_digest`（稳定业务列 + `updated_at`，按 id 排序）；P3 锁内计数与摘要同时比对；增 T15（删除+插入）、T16（更新内容） |
+| F-10 集合/内容守恒（ChatGPT 预审） | P2 | §4.2 P2 增加 DB 级 `REVOKE` 冻结全部非迁移写入角色；基线改记 `post_drain_count` + `post_drain_digest`；P3 锁内计数与摘要同时比对；增 T15（删除+插入）、T16（更新内容）。**该行早期表述（稳定业务列 + `updated_at`、拼接摘要）已由下方 F-10a–d 行取代；现行口径为 22 列全量 JSONB + SHA-256（MD5 回退需记录风险）。** |
 | F-09a 有效写权限冻结未闭环（Stage B-005） | P1 | §4.2 P2a 改为基于 catalog/ACL 的有效权限盘点：`pg_roles` + `has_table_privilege`/`has_any_column_privilege`、`aclexplode(relacl)` 覆盖 PUBLIC、`pg_default_acl`；逐表/逐列 `REVOKE`；owner/superuser/BYPASSRLS 的固有能力无法 REVOKE，须确认表 owner 非应用角色并在 P2→P3 排除/终止其会话；代理共享服务角色、`SET ROLE` 无法识别即 fail-closed；冻结必须先于基线摘要 |
 | F-10a 摘要覆盖列不全（Stage B-005） | P1 | §4.2 P2d 摘要覆盖 P1 后**全部 22 列**，补入 `production_line_id`、`category_id`、`source_record_id`、`created_at` 及 P1 新增列，不设排除列 |
 | F-10b/c 编码歧义/NULL/空集合（Stage B-005） | P1 | 弃用 `\|`/换行拼接，改 `jsonb_build_object` 规范编码；SQL NULL → JSON `null`、空串 → `""`；`date`/`timestamptz` 用 `to_char`（UTC、微秒）；行按 `id` 排序；空集合 `coalesce(...,'[]')`，摘要恒为 `sha256('[]')`；比较用 `IS DISTINCT FROM`；增 T17 |
 | F-10d 哈希与分块确定性（Stage B-005） | P2 | 主用 pgcrypto `digest(...,'sha256')` 并如实声明扩展依赖；不可用才退回内置 `md5()` 且记录非抗碰撞风险；禁止 `bit_xor(hashtextextended())`；分块用固定字面边界、块内 JSONB 编码、按序聚合，Stage C 量测内存/耗时 |
 | 测试覆盖（Stage B-005） | P1 | T14 扩展为代理共享角色/`SET ROLE`/owner/superuser/未知写角色 fail-closed；T15 补分块边界与等价重插说明；T16 改为逐列更新矩阵；新增 T17 编码/NULL/空集合 |
+| F-09a/T16 复审（Stage B-006 / FIX-007） | P1/P2 | §4.2 P2a 补 `pg_attribute.attacl` 列级枚举（含 PUBLIC grantee=0）与 `has_any_column_privilege` 交叉核对；PUBLIC 表级 + 逐列撤权；撤权后含列级谓词的完整复核与最终门禁；增 `pg_auth_members` 递归链 + `pg_has_role(...,'SET')` 的 NOINHERIT/SET ROLE 枚举；superuser/BYPASSRLS 改为 `usesysid = pg_roles.oid` JOIN；§6 增 T16 22 列逐列矩阵；§4.2 补 `quantity::text` 确定性、jsonb 键序/无重复键说明，P2/P3 摘要片段去占位并逐字同构；§9 旧 F-10 行标注被取代 |
