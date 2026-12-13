@@ -1,7 +1,7 @@
 # 企业注册与准入闭环设计 V1（DESIGN ONLY）
 
 - **任务：** `CLAUDE-NOMI-AUTH-ADMISSION-DESIGN-001`
-- **修订：** Rev 2（2026-12-13），纳入 Gate 0 十一条必修主题、豆包 D-01~D-26 与 N-1~N-5、ChatGPT PR #39 审查。
+- **修订：** Rev 3（2026-12-13），在 Rev 2 基础上自检补强 admission↔authorization 直连、续期重叠、existing_factory 复用与 outbox/RLS 细节；Rev 2 已纳入 Gate 0 十一条必修主题、豆包 D-01~D-26 与 N-1~N-5、ChatGPT PR #39 审查。
 - **基线：** PR #2 HEAD `4610327fa8f9c47b57696e0370f18be96603bfa2`；branch `design/page-inventory-v1`；base `main` `57ae9a9ef90917c6cb01f4427f6b19d9c8eea946`；PR #2 Open/Draft。
 - **状态：** 仅设计交付。未修改业务代码、SQL/DDL、Alembic、测试、配置或 secrets；未执行 SQL/PG16/Alembic/API/E2E；未连接数据库或生产；不合并、不部署。
 - **输入：** Claude AUDIT-001；豆包 X-01/X-02/X-03、D-01~D-26、N-1~N-5；ChatGPT 协调裁定 `#7670018582` 与 PR #39 审查 `#7670252120`；既有 `docs/product/SUPPLIER_ADMISSION_TRANSACTION_DESIGN_V1.md`（D1–D10）。
@@ -159,6 +159,7 @@ CREATE TABLE natural_person_verification (
   updated_at timestamptz NOT NULL DEFAULT now(),
   CHECK (subject_role <> 'legal_representative' OR person_account_id IS NOT NULL),
   CHECK (verification_method = 'official_registry'
+         OR status <> 'verified'
          OR (identity_document_version_id IS NOT NULL AND identity_document_sha256 IS NOT NULL))
 );
 ```
@@ -203,7 +204,7 @@ CREATE TABLE enterprise_authorization (
          OR (application_id IS NOT NULL AND source_revision_id IS NOT NULL)),
   CHECK (authorization_level <> 'enterprise' OR enterprise_id IS NOT NULL),
   CHECK (authorization_type <> 'legal_representative'
-         OR representative_verification_id IS NOT NULL),
+         OR status = 'draft' OR representative_verification_id IS NOT NULL),
   FOREIGN KEY (source_revision_id, application_id)
     REFERENCES supplier_application_revision (id, application_id) ON DELETE RESTRICT
 );
@@ -213,17 +214,18 @@ CREATE UNIQUE INDEX uq_authorization_application_revision_approved
   ON enterprise_authorization (application_id, source_revision_id)
   WHERE authorization_level = 'application' AND status = 'approved';
 
--- 企业级：同一企业同时最多一个 approved 授权；续期需先撤销/过期旧授权
-CREATE UNIQUE INDEX uq_authorization_enterprise_approved
-  ON enterprise_authorization (enterprise_id)
+-- 企业级：允许多条 approved 并存（续期/多代理）；不自动挑选，申请必须显式引用
+CREATE INDEX ix_authorization_enterprise_active
+  ON enterprise_authorization (enterprise_id, valid_until)
   WHERE authorization_level = 'enterprise' AND status = 'approved';
 ```
 
 **统一模型说明：**
 
 - **申请级**：`application_id` 非空，`source_revision_id` 必填；只对当前申请 revision 有效；重新提交新 revision 后旧授权不得复用（N-1）。
-- **企业级**：`enterprise_id` 非空，`application_id`/`source_revision_id` 为空；可在有效期内被多个申请复用；撤销/过期影响所有依赖它的申请与成员关系。
-- `existing_factory` 申请可选择引用企业级授权（通过 `supplier_application.enterprise_authorization_id` 建议新增列）或提供申请级授权；审批时二选一，不得同时生效。
+- **企业级**：`enterprise_id` 非空，`application_id`/`source_revision_id` 为空；可在有效期内被多个申请复用。允许多条 approved 并存（续期/多代理），因此**必须由申请显式引用其中一条**（`supplier_application.enterprise_authorization_id`），审批不自动挑选；某条授权撤销/过期只影响引用它的 admission 与 membership。
+- `existing_factory` 申请可选择引用企业级授权或提供申请级授权；审批时二选一，不得同时生效。
+- 续期：新授权可在旧授权到期前获批，二者并存；旧授权到期只暂停引用它的 admission，新授权下新审批的 admission 不受影响。
 - `representative_verification_id`/`signer_verification_id` 必须由平台核验人创建；法人本人路径还要求 `person_account_id` 与 `representative_account_id` 一致（审批函数校验）。
 
 #### 3.3.3 scope、映射与约束
@@ -353,6 +355,7 @@ CREATE UNIQUE INDEX uq_application_conflict_open
 ```sql
 ALTER TABLE supplier_admission
   ADD COLUMN source_revision_id uuid,
+  ADD COLUMN authorization_id uuid REFERENCES enterprise_authorization(id) ON DELETE RESTRICT,
   ADD COLUMN revoked_at timestamptz,
   ADD COLUMN revoked_by_account_id uuid REFERENCES user_account(id),
   ADD COLUMN revoke_reason text,
@@ -364,9 +367,9 @@ ALTER TABLE supplier_admission
   FOREIGN KEY (source_revision_id, application_id)
   REFERENCES supplier_application_revision (id, application_id) ON DELETE RESTRICT;
 
--- 新行必须带 source_revision_id；历史行保持 NULL 直至人工回填
+-- 新行必须带 source_revision_id + authorization_id；历史行保持 NULL 直至人工回填
 CREATE FUNCTION nomi_require_admission_revision() RETURNS trigger ...
--- BEFORE INSERT: NEW.source_revision_id IS NULL → RAISE
+-- BEFORE INSERT: NEW.source_revision_id IS NULL OR NEW.authorization_id IS NULL → RAISE
 -- BEFORE UPDATE: 若 OLD.source_revision_id IS NULL 且未变更，允许历史行其它字段更新
 
 CREATE UNIQUE INDEX uq_supplier_admission_application_revision
@@ -384,17 +387,31 @@ CREATE UNIQUE INDEX uq_supplier_admission_active_enterprise
 CREATE TABLE supplier_admission_event (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   admission_id uuid NOT NULL REFERENCES supplier_admission(id) ON DELETE RESTRICT,
+  authorization_id uuid REFERENCES enterprise_authorization(id),
   actor_account_id uuid REFERENCES user_account(id),
   action varchar(48) NOT NULL,
   old_status varchar(20), new_status varchar(20),
   reason text, request_id varchar(120),
   occurred_at timestamptz NOT NULL DEFAULT now()
 );
+
+-- existing_factory 复用既有 active admission 时的审批关联（deferred trigger 认可）
+CREATE TABLE application_admission_reuse (
+  application_id uuid PRIMARY KEY REFERENCES supplier_application(id),
+  admission_id uuid NOT NULL REFERENCES supplier_admission(id) ON DELETE RESTRICT,
+  source_revision_id uuid NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  FOREIGN KEY (source_revision_id, application_id)
+    REFERENCES supplier_application_revision (id, application_id) ON DELETE RESTRICT
+);
 ```
 
 - `source_revision_id` 必须属于同一 application，且其 `revision_no = application.current_revision_no`（触发器/受控函数校验）。
+- `authorization_id` 记录本次准入实际依据的授权；新行必须非空；历史行 NULL 在回填前按 legacy 处理并列入风险清单。
+- `source_revision_id`/`authorization_id` 的组合必须与审批函数当次选择一致（函数内校验），不得事后拼接到其它授权。
 - 旧唯一索引 `uq_supplier_admission_enterprise_factory` / `uq_supplier_admission_enterprise_only` 在新 active 索引生效后删除或改非唯一，避免 revoked/expired 阻塞重新准入（D-17）。
 - 历史 approved 无 admission 的例外通过 `admission_closure_exception`（见 §7.4）治理，不得无条件放宽。
+- `application_admission_reuse` 只允许 `existing_factory` 且目标 `(enterprise, factory)` 已有 active admission；写入经受控函数并审计。复用前须校验或重绑该 admission 的有效授权（§7.3）。
 
 ### 3.6 Membership 授予溯源（建议）
 
@@ -492,7 +509,8 @@ stateDiagram-v2
 ```
 
 - 审批要求：法人身份核验记录 verified（法人路径）或授权书/签署人核验 verified（代理路径）；材料 `review_status='verified'` 且 `scan_status='clean'`；当前 revision 快照引用的版本与 sha256 一致。
-- 企业级授权与申请级授权分别适用唯一性约束（§3.3.2）；企业级续期需先撤销/过期旧授权。
+- 提交要求：法人/代理人核验记录已创建（pending 或 verified）；`approved` 前必须 verified，未通过则停在 `supplement_required`。
+- 申请级按 `(application_id, source_revision_id)` 唯一；企业级允许多条 approved 并存，续期不要求先撤销旧授权（见 §3.3.2）。
 
 ### 4.3 `enterprise_membership`
 
@@ -581,7 +599,7 @@ sequenceDiagram
   API->>DB: verify status/validity/scope/evidence/version-hash
   API->>DB: lock/resolve enterprise_registration_identity
   API->>DB: create/link enterprise, factory, relation
-  API->>DB: insert supplier_admission(source_revision_id)
+  API->>DB: insert supplier_admission(source_revision_id, authorization_id) or reuse
   API->>DB: grant membership(s) per scope (first/added owner rules)
   API->>DB: update application approved + decided_at
   API->>DB: insert audit + outbox
@@ -594,14 +612,17 @@ sequenceDiagram
 2. 读当前 revision；`source_revision_id` 将写入 admission；校验 revision 属于该 application 且为 current。
 3. 选择授权（二选一，不得同时生效）：
    - 申请级：`application_id + source_revision_id` 匹配、`status='approved'`。
-   - 企业级：`enterprise_id` 匹配、`status='approved'`、有效期内；申请通过 `enterprise_authorization_id` 引用。
-   - 判定规则：`supplier_application.enterprise_authorization_id` 非空 → 只用企业级；为空 → 只用申请级。两者都存在 approved 记录时，函数按该字段择一，另一条不参与本次授予并写审计说明。
+   - 企业级：`supplier_application.enterprise_authorization_id` 必须非空且指向该企业一条 `status='approved'`、有效期覆盖审批日的授权；不自动挑选。
+   - 判定规则：`supplier_application.enterprise_authorization_id` 非空 → 只用该企业级授权；为空 → 只用申请级。两者都存在 approved 记录时，按该字段择一，另一条不参与本次授予并写审计说明。
    - 两者都必须：有效期覆盖审批日、材料 verified+clean 且版本/哈希匹配、acting account 被授权覆盖。
 4. 校验 scope→role 映射；未覆盖 → 409，不降级。
 5. 校验自然人核验：法人路径要求 `representative_verification_id` verified 且 `person_account_id = representative_account_id`；代理路径要求授权书/签署人核验 verified。
 6. 解析/创建企业身份（§5.2）；冲突/重复 → 409/disputed。
 7. 按 D5 创建/关联 factory/facility/relation；`existing_factory` 必须满足 D3 approved claim（当前 claim 无 API，Q 未决，不得默认闭环）。
-8. 插入 admission；`23505` → 409 返回已有 id。
+8. Admission：
+   - 新企业/新工厂：插入 admission（`source_revision_id` + `authorization_id`）；`23505` → 409 返回已有 id。
+   - `existing_factory` 且 `(enterprise, factory)` 已有 active admission：**复用**，不重复插入；复用前校验其 `authorization_id` 仍 approved+有效；若已失效但本次审批授权有效，则在同一事务内把 `authorization_id` 重绑到本次授权并写 event/audit；两者都无效 → 409。写 `application_admission_reuse` 与审计，并仍完整校验 scope/证据。
+   - `existing_factory` 且无 active admission：按 D5/claim 规则插入或 409，不得静默跳过。
 9. 首授/追加 Owner 规则（§6.2）；写 membership + events；申请级授权回填 `enterprise_id` 作为溯源。
 10. 更新 approved + review event + audit + outbox；任一失败全回滚。
 
@@ -610,7 +631,7 @@ sequenceDiagram
 - 幂等键 `(application_id, current_revision_no)`；admission 唯一 `(application_id, source_revision_id)`；重复 approve 409。
 - 禁止 `ON CONFLICT DO NOTHING` 伪装成功。
 - 受控函数 `nomi_approve_supplier_admission(...)`（SECURITY DEFINER，owner=迁移角色，固定 `search_path`，无动态 SQL，输入白名单）。
-- deferred trigger：仅在申请从非 approved 转为 approved 时触发，要求存在匹配 admission；否则 `admission_closure_exception` 中有人工确认记录。例外表：
+- deferred trigger：仅在申请从非 approved 转为 approved 时触发，要求存在匹配 admission（`admission.application_id = application.id`）**或** `application_admission_reuse` 记录；否则 `admission_closure_exception` 中有人工确认记录。例外表：
 
 ```sql
 CREATE TABLE admission_closure_exception (
@@ -627,9 +648,28 @@ CREATE TABLE admission_closure_exception (
 
 ### 7.5 Outbox（D-12）
 
-- 审批事务内写 `admission_outbox(event_id, payload, status='pending')`；提交后由后台投递（通知/索引）。
-- 投递至少一次 + 消费幂等；失败重试上限、指数退避、死信表与告警；崩溃后可扫描 pending 重投。
+- 审批事务内写 `admission_outbox`；提交后由后台投递（通知/索引）。
+- 投递至少一次 + 消费幂等；失败重试上限、指数退避、死信状态与告警；崩溃后可扫描 pending 重投。
 - 不得在事务内做外部调用。
+
+```sql
+CREATE TABLE admission_outbox (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  event_type varchar(64) NOT NULL,
+  aggregate_id uuid NOT NULL,
+  payload jsonb NOT NULL,
+  status varchar(16) NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending','delivered','dead')),
+  attempts integer NOT NULL DEFAULT 0,
+  next_attempt_at timestamptz NOT NULL DEFAULT now(),
+  last_error text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  delivered_at timestamptz
+);
+
+CREATE INDEX ix_admission_outbox_pending
+  ON admission_outbox (next_attempt_at) WHERE status = 'pending';
+```
 
 ---
 
@@ -640,6 +680,7 @@ CREATE TABLE admission_closure_exception (
 见 §3.5。补充：
 
 - `source_revision_id` 新行强制非空；历史行 NULL 允许更新其他字段，但不得把 NULL 当新写入。
+- `authorization_id` 新行强制非空并与审批选择一致；历史 NULL 行在回填前按 legacy 处理，不得参与自动撤销联动。
 - 状态 active/suspended/expired/revoked；变更写 `supplier_admission_event`。
 - active 唯一索引允许 revoked/expired 后重新准入；旧索引按 D-17 顺序切换。
 
@@ -651,11 +692,12 @@ SELECT a.id, a.application_kind, a.enterprise_id, a.target_factory_profile_id,
 FROM supplier_application a
 WHERE a.status='approved'
   AND NOT EXISTS (SELECT 1 FROM supplier_admission d WHERE d.application_id=a.id)
+  AND NOT EXISTS (SELECT 1 FROM application_admission_reuse r WHERE r.application_id=a.id)
 ORDER BY a.decided_at, a.id;
 ```
 
 - 输出清单逐条人工确认；不自动创建 Owner、不猜测主体。
-- 回填走同一受控函数；幂等键 `(application_id, source_revision_id, factory_profile_id)`。
+- 回填走同一受控函数；幂等键 `(application_id, source_revision_id, factory_profile_id)`；历史行必须补 `authorization_id`，无法定位合法授权时不得回填，转人工裁决。
 - 回填前备份/只读快照；报告归档。
 
 ---
@@ -667,7 +709,7 @@ ORDER BY a.decided_at, a.id;
 | 角色 | 能力 | 准入关键表 |
 |---|---|---|
 | `nomi_migration` | DDL/迁移/函数 owner | 全部；仅迁移窗口 |
-| `nomi_runtime` | API | 无直接 DML：enterprise、enterprise_registration_identity、enterprise_authorization*、authorization_*、natural_person_verification、supplier_admission、supplier_admission_event、enterprise_membership、admission_closure_exception；仅 EXECUTE 受控函数 + 必要 SELECT |
+| `nomi_runtime` | API | 无直接 DML：enterprise、enterprise_registration_identity、enterprise_authorization*、authorization_*、natural_person_verification、supplier_admission、supplier_admission_event、application_admission_reuse、application_conflict、enterprise_membership、admission_closure_exception、admission_outbox；仅 EXECUTE 受控函数 + 必要 SELECT |
 | `nomi_maintenance` | 到期/撤销/历史回填 | 仅经受控函数；强制审计 |
 | `nomi_readonly` | 监控/报表 | 脱敏视图 SELECT |
 
@@ -677,13 +719,14 @@ REVOKE INSERT, UPDATE, DELETE ON
   enterprise_authorization, authorization_scope, authorization_document,
   authorization_event, natural_person_verification,
   supplier_admission, supplier_admission_event,
-  enterprise_membership, admission_closure_exception
+  application_admission_reuse, application_conflict,
+  enterprise_membership, admission_closure_exception, admission_outbox
 FROM nomi_runtime;
 ```
 
 - `grant_runtime_role.sql:10-12` 的 `ALL TABLES` 改为显式清单；新表默认不授权。
 - 敏感列（normalized 列、status 等）列级 REVOKE，防止绕过受控函数。
-- RLS/列 ACL 作为强制第二道防线（D-26）。
+- RLS/列 ACL 作为强制第二道防线（D-26）：企业域表 `ENABLE` + `FORCE ROW LEVEL SECURITY`，策略以 `enterprise_id` 为租户键；受控 SECURITY DEFINER 函数在完成成员/角色校验后设置 `nomi.actor_id`/`nomi.enterprise_id` GUC 再读写，或使用 owner 绕过并配合列级 ACL。策略与函数必须成对评审，避免“函数绕过 RLS”变成新缺口。
 
 ### 9.2 受控写入口完整清单（D-04）
 
@@ -697,6 +740,7 @@ FROM nomi_runtime;
 | `nomi_decide_authorization` | authorization, event | reviewer/decider 分离、证据 | runtime | ✓ |
 | `nomi_revoke_authorization` | authorization, event | 撤销权限、原因 | runtime | ✓ |
 | `nomi_approve_supplier_admission` | 全部正式准入表 | §7 全流程 | runtime | ✓ |
+| `nomi_link_application_admission_reuse` | application_admission_reuse, supplier_application | existing_factory、active admission、授权/scope 校验 | runtime（经审批函数） | ✓ |
 | `nomi_grant_membership_from_authorization` | membership, event | scope→role、首授/追加 owner、step-up 标记 | runtime | ✓ |
 | `nomi_suspend_membership_from_authorization` | membership, event | 授权关联、last-owner 锁内复核 | maintenance | ✓ |
 | `nomi_transfer_owner` | membership, event | 现有 owner、授权、step-up | runtime | ✓ |
@@ -734,7 +778,8 @@ FROM nomi_runtime;
 ### 10.1 任务与顺序
 
 - `nomi_maintenance` 调用 `nomi_expire_authorizations`；UTC 日期边界：`valid_until` 当日有效，次日起过期（D-21）。
-- 每个授权事务：锁 authorization → 锁 enterprise → 复核 last-owner → 更新 authorization 状态与 event → 更新依赖 admission 状态（suspended/expired/revoked）与 event → 暂停/收回依赖 membership 与 event → 目录读取基于 effective admission 立即生效。
+- 每个授权事务：锁 authorization → 锁 enterprise → 复核 last-owner → 更新 authorization 状态与 event → 按 `supplier_admission.authorization_id` 更新依赖 admission 状态（suspended/expired/revoked）与 event → 暂停/收回引用同一授权的 membership 与 event → 目录读取基于 effective admission 立即生效。
+- 历史 admission（`authorization_id IS NULL`）不参与自动联动，列入回填清单；回填前按 legacy 处理并在运营报告标注。
 - 同步联动优先于最终一致；若拆 outbox，读取路径必须实时校验授权有效性，禁止只依赖异步状态。
 - 幂等键 `(authorization_id, target_id, event_type)`；状态条件更新；重试安全（D-22）。
 - 失败：整事务回滚、告警、死信；不得部分撤销。
@@ -749,7 +794,7 @@ FROM nomi_runtime;
 
 - 到期前 30/7/1 天提醒 owner 与平台运营。
 - 恢复必须重新提交授权材料并审核；禁止仅凭邮箱/手机号找回。
-- admission 状态与目录可见性由 effective admission 读取决定：`admission_status='active' AND authorization valid`。
+- admission 状态与目录可见性由 effective admission 读取决定：存在 `admission_status='active'` 且其 `authorization_id` 对应授权 `status='approved'`、`current_date BETWEEN valid_from AND valid_until`。历史 `authorization_id IS NULL` 的 admission 在回填前按 legacy 放行并列入风险清单，不得视为已闭环。
 
 ---
 
@@ -817,10 +862,15 @@ FROM nomi_runtime;
 | A-18 | P2 | 跨企业资源 id 猜测 | 404/403 | API |
 | A-19 | P0 | membership 用授权 A + scope B 拼接 | DB 复合 FK 拒绝 | PG16 |
 | A-20 | P1 | 并发撤销两个 owner | 至少保留一个 owner；失败方 recovery_required | PG16 并发 |
-| A-21 | P1 | 企业级/申请级授权同时生效 | 审批 409，不重复授予 | API |
+| A-21 | P1 | 申请引用企业级授权且同时存在申请级 approved | 只用企业级；不重复授予；审计记录被忽略的申请级 | API |
 | A-22 | P1 | 材料换版后旧版本审批 | 拒绝旧版本/旧哈希 | API |
 | A-23 | P2 | DB 规范化全角/空格变体 | 命中同一唯一键 | PG16 |
 | A-24 | P2 | outbox 投递前崩溃 | 重投幂等，死信告警 | 任务 |
+| A-25 | P1 | 企业级授权续期重叠 | 新旧并存；旧授权到期只暂停引用它的 admission，新授权下 admission 保持 active | 任务/PG16 |
+| A-26 | P1 | existing_factory 复用 active admission | 不重复插入；写 reuse 关联与审计；仍校验授权/scope | API |
+| A-27 | P1 | 撤销授权 A，同时存在引用 B 的 admission | 仅 A 关联的 admission 暂停；B 关联不受影响 | 任务/PG16 |
+| A-28 | P2 | draft 授权未附法人核验 | draft 允许；submit/approve 拒绝 | API |
+| A-29 | P2 | 新 admission 缺 authorization_id | DB 触发器拒绝 | PG16 |
 
 现有测试可扩展：`test_workbench_members.py`、`test_enterprise_membership_application_access.py`、`test_platform_supplier_applications.py`、`test_membership_lifecycle_constraints.py`、`test_supplier_applications.py`、`test_private_local_storage.py`、`test_runtime_db_role.py`。全部使用一次性 PG16。
 
@@ -881,7 +931,7 @@ FROM nomi_runtime;
 | ID | 级别 | 处置 | 设计位置/理由与残留风险 |
 |---|---|---|---|
 | D-01 首授 Owner 矛盾 | P1 | 采纳 | §6.2：区分 initial_owner 与追加 Owner；首授不要求现有 owner，改为证据+无冲突+step-up+独立复核 |
-| D-02 失效未联动 admission | P1 | 采纳 | §10.1：authorization→admission→membership 同事务联动；effective admission 读取；A-10/A-13 |
+| D-02 失效未联动 admission | P1 | 采纳 | §3.5 `admission.authorization_id` 直连；§10.1 authorization→admission→membership 同事务联动；effective admission 读取；A-10/A-27 |
 | D-03 身份初始状态/并发 | P1 | 采纳 | §3.2/§5.2：初始 verified；唯一索引含 pending/verified/disputed；23505→409；A-02 |
 | D-04 受控写入口不全 | P1 | 采纳 | §9.2 全清单；未列路径默认禁止 |
 | D-05 最后 Owner 并发 | P1 | 采纳 | §10.2：enterprise 行锁内复核；A-20 |
@@ -920,14 +970,14 @@ FROM nomi_runtime;
 |---|---|---|
 | 1 | 授权/scope 复合绑定 | §3.3.3 `(id, authorization_id)` 唯一键；§3.6 membership 复合 FK + CHECK；A-19 |
 | 2 | 法人/被授权人身份与文件版本绑定 | §3.3.1 自然人核验记录（account、文件版本、sha256、核验人/依据/时间）；§3.3.2 引用；§7.3 校验 |
-| 3 | 企业级/申请级授权统一 | §3.3.2 `authorization_level` + CHECK + 两个唯一索引；§7.3 二选一 |
-| 4 | admission/revision/application 复合 FK | §3.5 `(source_revision_id, application_id)` FK + current revision 校验；§7.4 触发器 |
+| 3 | 企业级/申请级授权统一 | §3.3.2 `authorization_level` + CHECK + 申请级唯一；企业级允许多条 approved 但申请必须显式引用；§7.3 二选一 |
+| 4 | admission/revision/application 复合 FK | §3.5 `(source_revision_id, application_id)` FK + `authorization_id` 直连 + current revision 校验；§7.4 触发器 |
 | 5 | 统一复合企业身份键 | §3.2 `(type,country,authority_normalized,value)`；§3.4 冲突键同构；DB 规范化 |
 | 6 | scope→role 强制映射 | §3.3.3 映射表复合 FK；§6.1 字典；首授规则 §6.2 |
 | 7 | 新企业首次 Owner 安全授予 | §6.2(1)：initial_owner 不要求现有 owner，要求证据+无冲突+step-up+独立复核；§7.3 |
-| 8 | 授权撤销/过期与 admission 联动 | §10.1 同事务 admission+membership；effective admission；A-10 |
+| 8 | 授权撤销/过期与 admission 联动 | §3.5 `supplier_admission.authorization_id` 直连；§10.1 同事务 admission+membership；effective admission；A-10/A-25/A-27 |
 | 9 | pending 身份并发唯一 | §3.2 唯一索引含 pending/verified/disputed；§5.2 初始 verified、23505→409；A-02 |
-| 10 | 准入域受控写入口清单 | §9.2 14 个函数 + 默认禁止 + 撤权清单 |
+| 10 | 准入域受控写入口清单 | §9.2 15 个函数 + 默认禁止 + 撤权清单 |
 | 11 | 最后 Owner 并发锁保护 | §10.2 enterprise 行锁内复核；recovery_required；A-20 |
 
 **自检声明：** 以上为设计层面的关闭点，不等于运行时验证；PG16 索引/并发/触发器/权限行为均 [NV]，需 Gate 2 隔离演练。D-09/D-20/D-24 为部分采纳，理由见 §17；Q1–Q10 仍需产品确认。
