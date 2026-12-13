@@ -15,15 +15,17 @@ import { ProductMaterialEditor, type MaterialDraft } from "@/components/product-
 import { ProductProcessRoute } from "@/components/product-process-route";
 import { buildProductCreatePayload, buildProductUpdatePayload } from "@/lib/product-save-payload";
 import {
-  PRODUCTION_RELATION_OPTIONS,
+  PARTNER_RELATION_NOTICE,
   RELATION_TYPE_NOTICE,
   enterpriseFactoryRelationLabel,
   isProductionRelationType,
   productionRelationLabel,
+  productionRelationOptionsFor,
 } from "@/lib/product-production-relation";
 import {
   classifyMediaBindFailure,
   mediaBindErrorMessage,
+  mediaBindMessageLevel,
   mediaUploadErrorMessage,
 } from "@/lib/product-media-bind-error";
 import {
@@ -196,6 +198,9 @@ export default function ProductsPage() {
   const [createFactoryId, setCreateFactoryId] = useState<string>();
   /** F-01：不设默认值，必须用户明确选择；绝不按企业-工厂关系推导。 */
   const [createProductionRelationType, setCreateProductionRelationType] = useState<string>();
+  /** PR #35 语义校验下，合作/其他工厂不允许申报 self_manufactured。 */
+  const createFactoryRelationType = factories.find((item) => item.factory_id === createFactoryId)?.relation_type ?? null;
+  const createRelationOptions = productionRelationOptionsFor(createFactoryRelationType);
   const [editOpen, setEditOpen] = useState(false);
   const [editLoading, setEditLoading] = useState(false);
   const [editName, setEditName] = useState("");
@@ -1071,14 +1076,14 @@ export default function ProductsPage() {
         await openProduct(detail.product_id);
         message.success("产品图片已添加");
       } catch (reason) {
-        // F-02：后端 `_get_clean_image_asset` 对所有非 clean 资产返回同一个 409
-        // （"Only an image asset ... with a clean scan can be attached"），
-        // 当前契约无法区分 pending / rejected / quarantine。不得假报「等待安全扫描」，
-        // 也不提供无意义的「扫描完成后重试绑定」入口；如实显示状态无法确认，
-        // 并复用安全的服务端原因（F-07）。
+        // F-02：按 PR #35 区分化的 409 detail 判定 awaiting/quarantined/rejected/unknown；
+        // 只有 pending 才提示等待扫描，拒绝态显示服务端原因且不提供无意义重试，
+        // 旧通用 409 按「状态无法确认」保守处理（F-07）。
         const kind = classifyMediaBindFailure(reason);
         const text = mediaBindErrorMessage(kind, apiErrorServerDetail(reason));
-        if (kind === "clean_scan_unknown") message.warning(text);
+        const level = mediaBindMessageLevel(kind);
+        if (level === "info") message.info(text);
+        else if (level === "warning") message.warning(text);
         else message.error(text);
       }
     } catch (reason) {
@@ -1549,7 +1554,14 @@ export default function ProductsPage() {
           <div className="invite-field"><Typography.Text strong>品牌</Typography.Text><Input value={createBrand} onChange={(event) => setCreateBrand(event.target.value)} maxLength={240} /></div>
           <div className="invite-field">
             <Typography.Text strong>实际生产工厂</Typography.Text>
-            <Select style={{ width: "100%" }} value={createFactoryId} onChange={setCreateFactoryId}
+            <Select style={{ width: "100%" }} value={createFactoryId}
+              onChange={(value) => {
+                setCreateFactoryId(value);
+                const relationType = factories.find((item) => item.factory_id === value)?.relation_type;
+                if ((relationType === "partner" || relationType === "other") && createProductionRelationType === "self_manufactured") {
+                  setCreateProductionRelationType(undefined);
+                }
+              }}
               options={factories.map((item) => ({
                 value: item.factory_id,
                 label: `${item.profile_name} · ${enterpriseFactoryRelationLabel(item.relation_type)}`,
@@ -1558,11 +1570,14 @@ export default function ProductsPage() {
           <div className="invite-field">
             <Typography.Text strong>产品生产关系</Typography.Text>
             <Select style={{ width: "100%" }} value={createProductionRelationType} onChange={setCreateProductionRelationType}
-              options={PRODUCTION_RELATION_OPTIONS} placeholder="请按实际申报选择，系统不会自动推导" />
+              options={createRelationOptions} placeholder="请按实际申报选择，系统不会自动推导" />
           </div>
         </div>
         <div className="invite-field"><Typography.Text strong>产品描述</Typography.Text><Input.TextArea rows={3} value={createDescription} onChange={(event) => setCreateDescription(event.target.value)} /></div>
         <Typography.Paragraph className="page-note">{RELATION_TYPE_NOTICE}</Typography.Paragraph>
+        {(createFactoryRelationType === "partner" || createFactoryRelationType === "other") && (
+          <Typography.Paragraph className="page-note">{PARTNER_RELATION_NOTICE}</Typography.Paragraph>
+        )}
         <Typography.Paragraph className="page-note">新产品必须关联当前企业已登记的实际生产工厂并明确选择生产关系。型号、规格、MOQ 和价格阶梯可在后续配置阶段补充。</Typography.Paragraph>
       </Modal>
       <Modal title="编辑产品基本资料" open={editOpen && editContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setEditOpen(false); setEditContextEnterpriseId(null); }} onOk={() => void saveProductBasics()} confirmLoading={editLoading} okText="保存">

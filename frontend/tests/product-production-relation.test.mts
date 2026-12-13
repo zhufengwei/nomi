@@ -6,11 +6,13 @@ import {
   PRODUCTION_RELATION_LABELS,
   PRODUCTION_RELATION_OPTIONS,
   PRODUCTION_RELATION_TYPES,
+  PARTNER_RELATION_NOTICE,
   RELATION_TYPE_NOTICE,
   buildFactoryProductRelation,
   enterpriseFactoryRelationLabel,
   isProductionRelationType,
   productionRelationLabel,
+  productionRelationOptionsFor,
 } from "../src/lib/product-production-relation.ts";
 
 /** 后端 backend/app/api/workbench_products.py FactoryProductRelation 的 Literal（PR #21 HEAD 216b739e）。 */
@@ -56,6 +58,19 @@ test("F-01：未选择或非法生产关系不构造 factory_relations 行", () 
   assert.equal(buildFactoryProductRelation("fac-1", "partner"), null);
   assert.equal(buildFactoryProductRelation("fac-1", "contract_manufacturing"), null);
   assert.equal(buildFactoryProductRelation(null, "oem"), null);
+});
+
+test("F-01 / PR #35：partner/other 工厂不提供 self_manufactured 选项", () => {
+  for (const relationType of ["partner", "other"]) {
+    const options = productionRelationOptionsFor(relationType);
+    assert.equal(options.some((item) => item.value === "self_manufactured"), false);
+    assert.equal(options.length, BACKEND_LITERAL.length - 1);
+    assert.equal(options.some((item) => item.value === "oem"), true);
+  }
+  for (const relationType of ["owner", "operator", "authorized_manager", null, undefined]) {
+    assert.deepEqual(productionRelationOptionsFor(relationType).map((item) => item.value), BACKEND_LITERAL);
+  }
+  assert.match(PARTNER_RELATION_NOTICE, /self_manufactured/);
 });
 
 test("F-01：不提供任何由 relation_type 推导生产关系的能力", () => {

@@ -73,6 +73,24 @@ export function enterpriseFactoryRelationLabel(value: unknown): string {
 }
 
 /**
+ * PR #35 `create_product` / `workbench_product_configuration.py` 的语义校验：
+ * `partner` / `other` 关系下申报 `self_manufactured` 会被 422 拒绝。
+ * 前端据此过滤可选项，避免用户选到必然失败的值，而不是把 422 藏起来。
+ */
+export const NON_SELF_RELATION_TYPES = ["partner", "other"] as const;
+
+export function productionRelationOptionsFor(enterpriseFactoryRelationType: unknown) {
+  if (typeof enterpriseFactoryRelationType === "string"
+    && (NON_SELF_RELATION_TYPES as readonly string[]).includes(enterpriseFactoryRelationType)) {
+    return PRODUCTION_RELATION_OPTIONS.filter((option) => option.value !== "self_manufactured");
+  }
+  return PRODUCTION_RELATION_OPTIONS;
+}
+
+export const PARTNER_RELATION_NOTICE =
+  "合作工厂 / 其他关系不能申报为「企业自行生产」：请选择真实生产关系，后端会拒绝 partner/other + self_manufactured 的组合。";
+
+/**
  * 构造 `factory_relations` 中的一行。
  *
  * 必须显式传入用户选定的生产关系；缺失或非法时返回 null，
