@@ -1,0 +1,175 @@
+from __future__ import annotations
+
+import json
+import threading
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from uuid import uuid4
+
+import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
+
+from app.core.config import Settings, get_settings
+from app.main import create_app
+
+
+@contextmanager
+def local_jwks_server(public_key, kid: str):
+    jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(public_key))
+    jwk.update({"kid": kid, "use": "sig", "alg": "RS256"})
+    payload = json.dumps({"keys": [jwk]}).encode()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/.well-known/jwks.json":
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, _format, *_args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/.well-known/jwks.json"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
+def make_signed_token(
+    private_key,
+    *,
+    kid: str,
+    issuer: str,
+    audience: str,
+    subject: str,
+) -> str:
+    now = datetime.now(UTC)
+    return jwt.encode(
+        {
+            "iss": issuer,
+            "aud": audience,
+            "sub": subject,
+            "iat": now,
+            "exp": now + timedelta(minutes=5),
+            "email": f"{subject}@example.test",
+            "email_verified": True,
+            "name": "Live JWKS CI User",
+        },
+        private_key,
+        algorithm="RS256",
+        headers={"kid": kid},
+    )
+
+
+def test_auth_me_uses_real_ephemeral_jwks_signature_issuer_and_audience() -> None:
+    # The private signing key and issuer exist only inside this test process.
+    signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    attacker_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    kid = f"nomi-ci-{uuid4().hex}"
+    issuer = f"http://127.0.0.1/nomi-test-issuer/{uuid4().hex}"
+    audience = f"nomi-api-{uuid4().hex}"
+    provider_id = f"nomi_jwks_ci_{uuid4().hex}"
+    subject = f"jwks-ci-{uuid4().hex}"
+
+    with local_jwks_server(signing_key.public_key(), kid) as jwks_url:
+        settings = Settings(
+            _env_file=None,
+            database_url=get_settings().database_url,
+            oidc_provider_id=provider_id,
+            oidc_issuer=issuer,
+            oidc_audience=audience,
+            oidc_jwks_url=jwks_url,
+        )
+        app = create_app()
+        app.dependency_overrides[get_settings] = lambda: settings
+
+        valid_token = make_signed_token(
+            signing_key,
+            kid=kid,
+            issuer=issuer,
+            audience=audience,
+            subject=subject,
+        )
+        bad_signature = make_signed_token(
+            attacker_key,
+            kid=kid,
+            issuer=issuer,
+            audience=audience,
+            subject=subject,
+        )
+        wrong_issuer = make_signed_token(
+            signing_key,
+            kid=kid,
+            issuer=f"{issuer}/attacker",
+            audience=audience,
+            subject=subject,
+        )
+        wrong_audience = make_signed_token(
+            signing_key,
+            kid=kid,
+            issuer=issuer,
+            audience=f"{audience}-wrong",
+            subject=subject,
+        )
+
+        try:
+            with TestClient(app) as client:
+                missing = client.get("/api/v1/auth/me")
+                forged = client.get(
+                    "/api/v1/auth/me",
+                    headers={"Authorization": f"Bearer {bad_signature}"},
+                )
+                issuer_mismatch = client.get(
+                    "/api/v1/auth/me",
+                    headers={"Authorization": f"Bearer {wrong_issuer}"},
+                )
+                audience_mismatch = client.get(
+                    "/api/v1/auth/me",
+                    headers={"Authorization": f"Bearer {wrong_audience}"},
+                )
+                accepted = client.get(
+                    "/api/v1/auth/me",
+                    headers={"Authorization": f"Bearer {valid_token}"},
+                )
+                repeated = client.get(
+                    "/api/v1/auth/me",
+                    headers={"Authorization": f"Bearer {valid_token}"},
+                )
+
+            assert missing.status_code == 401
+            assert forged.status_code == 401
+            assert issuer_mismatch.status_code == 401
+            assert audience_mismatch.status_code == 401
+            assert accepted.status_code == 200, accepted.text
+            assert repeated.status_code == 200, repeated.text
+            assert accepted.json()["id"] == repeated.json()["id"]
+            assert accepted.json()["email"] == f"{subject}@example.test"
+            assert accepted.json()["account_status"] == "active"
+        finally:
+            app.dependency_overrides.clear()
+            engine = create_engine(settings.database_url.replace("+asyncpg", "+psycopg"))
+            try:
+                with engine.begin() as connection:
+                    connection.execute(
+                        text(
+                            "DELETE FROM user_account "
+                            "WHERE identity_provider = :provider_id AND subject_id = :subject"
+                        ),
+                        {"provider_id": provider_id, "subject": subject},
+                    )
+            finally:
+                engine.dispose()
