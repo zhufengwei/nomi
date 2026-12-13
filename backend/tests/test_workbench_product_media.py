@@ -296,6 +296,66 @@ def test_clean_application_asset_can_be_bound_and_served_as_product_image(monkey
             assert duplicate_bind.status_code == 409, duplicate_bind.text
             assert bound.json()["is_primary"] is True
 
+            def _set_scan_state(attachment_status: str, scan_status: str) -> None:
+                with engine.begin() as connection:
+                    connection.execute(
+                        text(
+                            "UPDATE supplier_application_attachment "
+                            "SET attachment_status = :attachment_status, "
+                            "scan_status = :scan_status "
+                            "WHERE id = :attachment_id"
+                        ),
+                        {
+                            "attachment_id": attachment_id,
+                            "attachment_status": attachment_status,
+                            "scan_status": scan_status,
+                        },
+                    )
+
+            bind_body = {
+                "enterprise_id": str(enterprise_id),
+                "file_asset_id": str(asset_id),
+                "file_asset_version_id": str(version_id),
+            }
+
+            _set_scan_state("quarantined", "infected")
+            quarantined_bind = client.post(
+                f"/api/v1/workbench/products/{product_id}/images",
+                headers=headers,
+                json=bind_body,
+            )
+            assert quarantined_bind.status_code == 409, quarantined_bind.text
+            assert "quarantined" in quarantined_bind.json()["detail"]
+
+            _set_scan_state("pending_validation", "pending")
+            pending_bind = client.post(
+                f"/api/v1/workbench/products/{product_id}/images",
+                headers=headers,
+                json=bind_body,
+            )
+            assert pending_bind.status_code == 409, pending_bind.text
+            assert "awaiting the security scan" in pending_bind.json()["detail"]
+
+            _set_scan_state("rejected", "clean")
+            rejected_bind = client.post(
+                f"/api/v1/workbench/products/{product_id}/images",
+                headers=headers,
+                json=bind_body,
+            )
+            assert rejected_bind.status_code == 409, rejected_bind.text
+            assert "rejected by security validation" in rejected_bind.json()["detail"]
+
+            _set_scan_state("pending_validation", "error")
+            unknown_bind = client.post(
+                f"/api/v1/workbench/products/{product_id}/images",
+                headers=headers,
+                json=bind_body,
+            )
+            assert unknown_bind.status_code == 409, unknown_bind.text
+            assert "could not be confirmed" in unknown_bind.json()["detail"]
+
+            _set_scan_state("available", "clean")
+
             images = client.get(
                 f"/api/v1/workbench/products/{product_id}/images",
                 params={"enterprise_id": str(enterprise_id)},

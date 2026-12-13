@@ -162,10 +162,42 @@ async def _get_clean_image_asset(
     )
     asset = result.mappings().one_or_none()
     if asset is None:
-        raise HTTPException(
-            status_code=409,
-            detail="Only an image asset from this enterprise with a clean scan can be attached",
+        state_result = await session.execute(
+            text(
+                """
+                SELECT a.attachment_status, a.scan_status
+                FROM supplier_application_attachment a
+                JOIN supplier_application sa ON sa.id = a.application_id
+                WHERE sa.enterprise_id = :enterprise_id
+                  AND a.file_asset_id = :file_asset_id
+                  AND a.file_asset_version_id = :version_id
+                  AND a.deleted_at IS NULL
+                ORDER BY a.created_at DESC, a.id DESC
+                LIMIT 1
+                """
+            ),
+            {
+                "enterprise_id": enterprise_id,
+                "file_asset_id": file_asset_id,
+                "version_id": file_asset_version_id,
+            },
         )
+        state = state_result.mappings().one_or_none()
+        detail = (
+            "Only an image asset from this enterprise with a clean scan can be attached"
+        )
+        if state is not None:
+            scan_status = state["scan_status"]
+            attachment_status = state["attachment_status"]
+            if attachment_status == "quarantined" or scan_status == "infected":
+                detail = "Image asset was quarantined by the security scan"
+            elif attachment_status == "rejected":
+                detail = "Image asset was rejected by security validation"
+            elif scan_status in {"pending", "not_scanned"}:
+                detail = "Image asset is awaiting the security scan"
+            elif scan_status in {"error", "unknown"}:
+                detail = "Image asset scan status could not be confirmed"
+        raise HTTPException(status_code=409, detail=detail)
     return dict(asset)
 
 
