@@ -118,9 +118,8 @@ jobs:
         env:
           OIDC_TEST_PORT: "19090"
           NOMI_TEST_FRONTEND_URL: http://127.0.0.1:3000
-        run: |
-          CHROME_PATH="$(command -v google-chrome || command -v google-chrome-stable)" \
-            node frontend/e2e/oidc-bff-integration.mjs
+          CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
+        run: node frontend/e2e/oidc-bff-integration.mjs
       - name: Verify browser identity was persisted in PostgreSQL
         run: |
           count="$(psql "$PSQL_URL" -Atc "SELECT count(*) FROM user_account WHERE identity_provider = 'nomi_browser_ci' AND subject_id = 'nomi-browser-e2e-user'")"
