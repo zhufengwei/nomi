@@ -236,7 +236,7 @@ async function main() {
     "--remote-debugging-port=0",
     `--user-data-dir=${profile}`,
     "about:blank",
-  ], { stdio: "ignore" });
+  ], { stdio: "ignore", detached: true });
 
   let cdp;
   try {
@@ -303,9 +303,19 @@ async function main() {
     }, null, 2));
   } finally {
     cdp?.close();
-    try { chrome.kill("SIGTERM"); } catch {}
+    try { process.kill(-chrome.pid, "SIGTERM"); } catch {}
     issuerServer.close();
-    rmSync(profile, { recursive: true, force: true });
+    await Promise.race([
+      new Promise((resolve) => chrome.once("exit", resolve)),
+      sleep(5000),
+    ]);
+    try { process.kill(-chrome.pid, "SIGKILL"); } catch {}
+    await sleep(300);
+    try {
+      rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
+    } catch (cleanupError) {
+      console.warn("Browser profile cleanup warning:", cleanupError?.message || cleanupError);
+    }
   }
 }
 
