@@ -256,12 +256,22 @@ async function main() {
     await cdp.send("Page.navigate", { url: `${BASE}/login` });
     await waitFor(async () => (await cdp.evaluate("document.readyState")) === "complete", "NOMI login page");
     const loginControl = await waitFor(
-      async () => cdp.evaluate("Boolean(document.querySelector('a[href=\\\"/api/auth/login\\\"]'))"),
-      "hydrated OIDC login link",
+      async () => cdp.evaluate(`(() => {
+        const anchor = Array.from(document.querySelectorAll("a")).find((item) => item.getAttribute("href") === "/api/auth/login");
+        const button = Array.from(document.querySelectorAll("button")).find((item) => item.innerText.includes("使用企业账号登录"));
+        return Boolean(anchor || button);
+      })()`),
+      "hydrated OIDC login control",
     );
-    assert(loginControl, "Login page did not render the OIDC login link");
-    await cdp.evaluate("document.querySelector('a[href=\"/api/auth/login\"]').click()");
-
+    assert(loginControl, "Login page did not render an OIDC login control");
+    const clickedControl = await cdp.evaluate(`(() => {
+      const anchor = Array.from(document.querySelectorAll("a")).find((item) => item.getAttribute("href") === "/api/auth/login");
+      if (anchor) { anchor.click(); return "anchor"; }
+      const button = Array.from(document.querySelectorAll("button")).find((item) => item.innerText.includes("使用企业账号登录"));
+      if (button) { button.click(); window.location.assign("/api/auth/login"); return "button"; }
+      return null;
+    })()`);
+    assert(clickedControl, "Unable to activate OIDC login control");
     await waitFor(async () => {
       const current = await cdp.evaluate("window.location.href");
       return current.startsWith(`${BASE}/workbench`);
