@@ -177,7 +177,7 @@ export default function EnterpriseProfilePage() {
   }
 
   const registeredAddress = [
-    draft ? draft.registered_address_line : profile?.registered_address_line,
+    profile?.registered_address_line,
     profile?.registered_city,
     profile?.registered_admin_area_1,
     profile?.registered_postal_code,
