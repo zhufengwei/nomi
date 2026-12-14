@@ -292,7 +292,14 @@ async function main() {
       }, "OIDC callback and redirect to workbench", 45000);
     } catch (error) {
       const currentUrl = await cdp.evaluate("window.location.href").catch((detail) => String(detail));
-      console.error("[browser] callback diagnostic", { currentUrl, issuerEvents });
+      const pageText = await cdp.evaluate("document.body.innerText").catch((detail) => String(detail));
+      const cookies = await cdp.send("Network.getAllCookies").catch((detail) => ({ error: String(detail) }));
+      console.error("[browser] callback diagnostic", {
+        currentUrl,
+        pageText,
+        cookieNames: cookies.cookies?.map((cookie) => cookie.name),
+        issuerEvents,
+      });
       throw error;
     }
     console.log("[browser] OIDC callback redirected to workbench");
