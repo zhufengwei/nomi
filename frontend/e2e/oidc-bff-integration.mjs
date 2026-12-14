@@ -297,7 +297,7 @@ async function main() {
       console.error("[browser] callback diagnostic", {
         currentUrl,
         pageText,
-        cookieNames: cookies.cookies?.map((cookie) => cookie.name),
+        cookies: cookies.cookies?.map(({ name, domain, path, secure, httpOnly, sameSite }) => ({ name, domain, path, secure, httpOnly, sameSite })),
         issuerEvents,
       });
       throw error;
