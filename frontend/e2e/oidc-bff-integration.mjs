@@ -370,6 +370,7 @@ async function main() {
     await cdp.evaluate("sessionStorage.setItem('nomi:selected-enterprise', " + JSON.stringify(seeded.enterprise_id) + "); window.location.assign('/workbench/products');");
     await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('产品中心')"), "product center page");
 
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('button')).some((item) => item.getClientRects().length > 0 && item.innerText.trim() === '新建产品')"), "new product button");
     await clickButtonText(cdp, "新建产品");
     await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('新建产品档案'))"), "new product modal");
     const productName = "NOMI Browser Product " + randomBytes(4).toString("hex");
