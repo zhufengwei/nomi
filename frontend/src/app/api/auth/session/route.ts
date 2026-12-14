@@ -1,13 +1,49 @@
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 
+import {
+  ACCESS_TOKEN_COOKIE,
+  REFRESH_TOKEN_COOKIE,
+  clearTokenCookies,
+  setTokenCookies,
+} from "@/lib/oidc-cookies";
+import {
+  exchangeRefreshToken,
+  isAccessTokenExpired,
+  type TokenSet,
+} from "@/lib/oidc-refresh";
+
 export const runtime = "nodejs";
 
+function unauthenticated(clear: boolean, error?: string) {
+  const response = NextResponse.json(
+    { authenticated: false, account: null, ...(error ? { error } : {}) },
+    { headers: { "Cache-Control": "no-store" } },
+  );
+  if (clear) clearTokenCookies(response);
+  return response;
+}
+
 export async function GET() {
-  const token = (await cookies()).get("nomi_id_token")?.value;
-  if (!token) return NextResponse.json({ authenticated: false, account: null });
+  const cookieStore = await cookies();
+  let token = cookieStore.get(ACCESS_TOKEN_COOKIE)?.value;
+  let refreshed: TokenSet | null = null;
+
+  if (isAccessTokenExpired(token)) {
+    const refreshToken = cookieStore.get(REFRESH_TOKEN_COOKIE)?.value;
+    if (refreshToken) {
+      const result = await exchangeRefreshToken(refreshToken);
+      if (result.ok) {
+        refreshed = result.tokens;
+        token = result.tokens.access_token;
+      }
+    }
+  }
+
+  if (!token || isAccessTokenExpired(token, 0)) return unauthenticated(true);
+
   const base = process.env.NOMI_API_BASE_URL;
-  if (!base) return NextResponse.json({ authenticated: false, account: null, error: "api_not_configured" }, { status: 503 });
+  if (!base) return unauthenticated(false, "api_not_configured");
 
   try {
     const response = await fetch(new URL("/api/v1/auth/me", base), {
@@ -15,11 +51,17 @@ export async function GET() {
       cache: "no-store",
     });
     if (!response.ok) {
-      return NextResponse.json({ authenticated: false, account: null }, { status: 200 });
+      // A token that the API itself rejects cannot be rescued by refreshing.
+      return unauthenticated(response.status === 401 || response.status === 403);
     }
     const account = await response.json();
-    return NextResponse.json({ authenticated: true, account }, { headers: { "Cache-Control": "no-store" } });
+    const result = NextResponse.json(
+      { authenticated: true, account },
+      { headers: { "Cache-Control": "no-store" } },
+    );
+    if (refreshed) setTokenCookies(result, refreshed);
+    return result;
   } catch {
-    return NextResponse.json({ authenticated: false, account: null, error: "api_unavailable" }, { status: 503 });
+    return unauthenticated(false, "api_unavailable");
   }
 }

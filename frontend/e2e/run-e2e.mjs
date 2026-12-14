@@ -2068,8 +2068,20 @@ async function main() {
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false,
     });
+    // The BFF now treats the cookie as an OIDC access token and refreshes it
+    // when its exp claim is missing or past. The mock backend does not verify
+    // signatures, so a well-formed, unexpired JWT keeps the proxy path real.
+    const mockAccessToken = [
+      Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url"),
+      Buffer.from(JSON.stringify({
+        sub: "mock-account",
+        aud: "nomi-mock-api",
+        exp: Math.floor(Date.now() / 1000) + 3600,
+      })).toString("base64url"),
+      "",
+    ].join(".");
     await cdp.send("Network.setCookie", {
-      name: "nomi_id_token", value: "mock-token", domain: "127.0.0.1", path: "/",
+      name: "nomi_access_token", value: mockAccessToken, domain: "127.0.0.1", path: "/",
     });
 
     await navigate(cdp, "/workbench/products");

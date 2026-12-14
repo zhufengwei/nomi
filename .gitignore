@@ -29,6 +29,13 @@ uploads/
 *.sqlite
 *.db
 
+# Local Logto/E2E scratch (development only)
+/.tmp-bin/
+/.frontend*.log
+/.backend*.log
+/.e2e-*.log
+frontend/e2e/.tmp-*.mjs
+
 # Editors and OS
 .DS_Store
 Thumbs.db

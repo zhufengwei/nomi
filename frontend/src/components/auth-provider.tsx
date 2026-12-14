@@ -84,10 +84,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const logout = useCallback(async () => {
-    await fetch("/api/auth/logout", { method: "POST" });
     setAccount(null);
     setOrganizations([]);
     setSelectedEnterpriseIdState(null);
+    // Navigate through the BFF so the Logto provider session is ended too
+    // (RP-initiated logout), instead of only dropping the local cookies. A
+    // router push cannot follow the BFF's redirect to the identity provider.
+    // eslint-disable-next-line @next/next/no-location-assign-relative-destination
+    window.location.assign("/api/auth/logout");
   }, []);
 
   const value = useMemo(() => ({

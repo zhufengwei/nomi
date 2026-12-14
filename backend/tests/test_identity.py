@@ -3,7 +3,7 @@ from uuid import uuid4
 
 import jwt
 import pytest
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
@@ -14,6 +14,8 @@ from app.main import create_app
 
 PRIVATE_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 PUBLIC_KEY = PRIVATE_KEY.public_key()
+ES384_PRIVATE_KEY = ec.generate_private_key(ec.SECP384R1())
+ES384_PUBLIC_KEY = ES384_PRIVATE_KEY.public_key()
 
 
 def make_settings() -> Settings:
@@ -43,6 +45,79 @@ def make_token(
         "name": "Nomi Test User",
     }
     return jwt.encode(claims, PRIVATE_KEY, algorithm="RS256")
+
+
+def make_es384_token(
+    *,
+    issuer: str = "https://logto.example.test/oidc",
+    audience: str = "https://api.example.test",
+    expires_delta: timedelta = timedelta(minutes=5),
+    email_verified: bool = True,
+) -> str:
+    now = datetime.now(UTC)
+    claims = {
+        "iss": issuer,
+        "aud": audience,
+        "sub": "logto-user-123",
+        "iat": now,
+        "exp": now + expires_delta,
+        "client_id": "nomi-web",
+        "scope": "openid profile email",
+        "email": "logto@example.test",
+        "email_verified": email_verified,
+        "name": "Logto Test User",
+    }
+    return jwt.encode(claims, ES384_PRIVATE_KEY, algorithm="ES384")
+
+
+def test_decode_logto_es384_access_token() -> None:
+    settings = Settings(
+        _env_file=None,
+        oidc_issuer="https://logto.example.test/oidc",
+        oidc_audience="https://api.example.test",
+        oidc_jwks_url="https://logto.example.test/oidc/jwks",
+    )
+
+    identity = decode_identity_token(make_es384_token(), settings, ES384_PUBLIC_KEY)
+
+    assert identity.subject == "logto-user-123"
+    assert identity.email == "logto@example.test"
+    assert identity.email_verified is True
+
+
+def test_unverified_email_is_not_trusted() -> None:
+    settings = Settings(
+        _env_file=None,
+        oidc_issuer="https://logto.example.test/oidc",
+        oidc_audience="https://api.example.test",
+    )
+
+    identity = decode_identity_token(
+        make_es384_token(email_verified=False),
+        settings,
+        ES384_PUBLIC_KEY,
+    )
+
+    assert identity.email_verified is False
+
+
+def test_rejects_id_token_used_as_access_token() -> None:
+    # An ID token has the client ID as its audience; the API resource audience
+    # check must reject it even though the signature and issuer are valid.
+    settings = Settings(
+        _env_file=None,
+        oidc_issuer="https://logto.example.test/oidc",
+        oidc_audience="https://api.example.test",
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        decode_identity_token(
+            make_es384_token(audience="nomi-web"),
+            settings,
+            ES384_PUBLIC_KEY,
+        )
+
+    assert exc_info.value.status_code == 401
 
 
 def test_decode_verified_identity_token() -> None:

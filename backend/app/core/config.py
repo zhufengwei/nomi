@@ -19,6 +19,11 @@ class Settings(BaseSettings):
     oidc_issuer: str | None = None
     oidc_audience: str | None = None
     oidc_jwks_url: str | None = None
+    # Logto signs access tokens with ES384; RS256 remains allowed for the
+    # previous provider so the integration can be rolled back by configuration.
+    oidc_signing_algorithms: list[str] = Field(
+        default_factory=lambda: ["RS256", "ES256", "ES384", "PS256"]
+    )
     private_storage_root: str = "var/private-uploads"
     supplier_attachment_max_bytes: int = Field(default=20 * 1024 * 1024, ge=1, le=100 * 1024 * 1024)
     supplier_upload_intent_ttl_seconds: int = Field(default=600, ge=60, le=1800)

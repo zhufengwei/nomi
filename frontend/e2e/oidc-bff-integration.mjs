@@ -19,7 +19,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 const BASE = process.env.NOMI_TEST_FRONTEND_URL || "http://127.0.0.1:3000";
 const OIDC_PORT = Number(process.env.OIDC_TEST_PORT || 19090);
 const OIDC_ISSUER = `http://127.0.0.1:${OIDC_PORT}/issuer`;
-const OIDC_AUDIENCE = "nomi-browser-e2e-client";
+const OIDC_AUDIENCE = "nomi-browser-e2e-api";
+const OIDC_CLIENT_ID = "nomi-browser-e2e-client";
 const RUN_SUFFIX = randomBytes(8).toString("hex");
 const OIDC_SUBJECT = `nomi-browser-e2e-user-${RUN_SUFFIX}`;
 const REDIRECT_URI = `${BASE}/api/auth/callback`;
@@ -67,13 +68,19 @@ const publicJwk = {
 const pendingCodes = new Map();
 const issuerEvents = [];
 
-function issueIdToken(nonce) {
-  const now = Math.floor(Date.now() / 1000);
+function issueJwt(payload) {
   const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
   const header = encode({ alg: "RS256", typ: "JWT", kid: KID });
-  const payload = encode({
+  const input = `${header}.${encode(payload)}`;
+  const signature = signBytes("RSA-SHA256", Buffer.from(input), privateKey).toString("base64url");
+  return `${input}.${signature}`;
+}
+
+function issueIdToken(nonce) {
+  const now = Math.floor(Date.now() / 1000);
+  return issueJwt({
     iss: OIDC_ISSUER,
-    aud: OIDC_AUDIENCE,
+    aud: OIDC_CLIENT_ID,
     sub: OIDC_SUBJECT,
     iat: now,
     exp: now + 300,
@@ -82,9 +89,22 @@ function issueIdToken(nonce) {
     email_verified: true,
     name: "NOMI Browser E2E",
   });
-  const input = `${header}.${payload}`;
-  const signature = signBytes("RSA-SHA256", Buffer.from(input), privateKey).toString("base64url");
-  return `${input}.${signature}`;
+}
+
+function issueAccessToken() {
+  const now = Math.floor(Date.now() / 1000);
+  return issueJwt({
+    iss: OIDC_ISSUER,
+    aud: OIDC_AUDIENCE,
+    sub: OIDC_SUBJECT,
+    client_id: OIDC_CLIENT_ID,
+    scope: "openid profile email",
+    iat: now,
+    exp: now + 300,
+    email: TEST_EMAIL,
+    email_verified: true,
+    name: "NOMI Browser E2E",
+  });
 }
 
 async function readBody(request) {
@@ -115,10 +135,12 @@ const issuerServer = createServer(async (request, response) => {
     const nonce = url.searchParams.get("nonce");
     const challenge = url.searchParams.get("code_challenge");
     const method = url.searchParams.get("code_challenge_method");
+    const resource = url.searchParams.get("resource");
     if (
       url.searchParams.get("response_type") !== "code" ||
-      clientId !== OIDC_AUDIENCE ||
+      clientId !== OIDC_CLIENT_ID ||
       redirectUri !== REDIRECT_URI ||
+      resource !== OIDC_AUDIENCE ||
       !state ||
       !nonce ||
       !challenge ||
@@ -157,7 +179,12 @@ const issuerServer = createServer(async (request, response) => {
       return;
     }
     pendingCodes.delete(code);
-    const body = JSON.stringify({ token_type: "Bearer", expires_in: 300, id_token: issueIdToken(record.nonce) });
+    const body = JSON.stringify({
+      token_type: "Bearer",
+      expires_in: 300,
+      access_token: issueAccessToken(),
+      id_token: issueIdToken(record.nonce),
+    });
     response.writeHead(200, {
       "Content-Type": "application/json",
       "Cache-Control": "no-store",
@@ -547,10 +574,12 @@ async function main() {
     console.log("[browser] product UI CRUD, model/variant/spec persistence and cross-enterprise denial passed");
 
     const cookies = await cdp.send("Network.getAllCookies");
-    const tokenCookie = cookies.cookies.find((cookie) => cookie.name === "nomi_id_token");
-    assert(tokenCookie?.httpOnly === true, "ID token cookie is not HttpOnly");
-    assert(tokenCookie?.secure === true, "ID token cookie is not Secure in production mode");
-    assert(tokenCookie?.sameSite === "Lax", "ID token cookie SameSite is not Lax");
+    const accessCookie = cookies.cookies.find((cookie) => cookie.name === "nomi_access_token");
+    const idTokenCookie = cookies.cookies.find((cookie) => cookie.name === "nomi_id_token");
+    assert(accessCookie?.httpOnly === true, "Access token cookie is not HttpOnly");
+    assert(accessCookie?.secure === true, "Access token cookie is not Secure in production mode");
+    assert(accessCookie?.sameSite === "Lax", "Access token cookie SameSite is not Lax");
+    assert(idTokenCookie?.httpOnly === true, "ID token cookie is not HttpOnly");
     assert(!cookies.cookies.some((cookie) => cookie.name.startsWith("nomi_oidc_")), "OIDC flow cookies were not cleared");
 
     console.log(JSON.stringify({
@@ -559,8 +588,9 @@ async function main() {
         "browser loads actual NOMI login page",
         "Authorization Code + PKCE redirect and one-time code exchange",
         "state and nonce round-trip",
-        "Next.js callback stores HttpOnly Secure SameSite=Lax ID-token cookie",
-        "BFF session validates identity through FastAPI JWKS and PostgreSQL",
+        "Next.js callback stores HttpOnly Secure SameSite=Lax access-token cookie",
+        "ID token kept only as an HttpOnly logout hint",
+        "BFF session validates the access token through FastAPI JWKS and PostgreSQL",
         "BFF proxy forwards authenticated request to FastAPI organizations endpoint",
         "browser creates a product linked to an explicitly selected producing factory and production relation",
         "browser persists and reads back model, variant and specification data",

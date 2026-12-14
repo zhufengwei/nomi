@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from uuid import uuid4
 
 import jwt
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 
@@ -18,9 +18,12 @@ from app.main import create_app
 
 
 @contextmanager
-def local_jwks_server(public_key, kid: str):
-    jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(public_key))
-    jwk.update({"kid": kid, "use": "sig", "alg": "RS256"})
+def local_jwks_server(public_key, kid: str, algorithm: str = "RS256"):
+    if algorithm.startswith("ES"):
+        jwk = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(public_key))
+    else:
+        jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(public_key))
+    jwk.update({"kid": kid, "use": "sig", "alg": algorithm})
     payload = json.dumps({"keys": [jwk]}).encode()
 
     class Handler(BaseHTTPRequestHandler):
@@ -57,6 +60,7 @@ def make_signed_token(
     issuer: str,
     audience: str,
     subject: str,
+    algorithm: str = "RS256",
 ) -> str:
     now = datetime.now(UTC)
     return jwt.encode(
@@ -71,7 +75,7 @@ def make_signed_token(
             "name": "Live JWKS CI User",
         },
         private_key,
-        algorithm="RS256",
+        algorithm=algorithm,
         headers={"kid": kid},
     )
 
@@ -201,6 +205,87 @@ def test_auth_me_uses_real_ephemeral_jwks_signature_issuer_and_audience() -> Non
                             "subject": subject,
                             "concurrent_subject": concurrent_subject,
                         },
+                    )
+            finally:
+                engine.dispose()
+
+
+def test_auth_me_accepts_es384_access_token_from_jwks() -> None:
+    # Logto signs API access tokens with ES384 on the tenant JWKS endpoint.
+    signing_key = ec.generate_private_key(ec.SECP384R1())
+    attacker_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    kid = f"nomi-logto-ci-{uuid4().hex}"
+    issuer = f"http://127.0.0.1/logto-test-issuer/{uuid4().hex}/oidc"
+    audience = f"http://127.0.0.1/nomi-api-ci-{uuid4().hex}"
+    provider_id = f"logto_ci_{uuid4().hex}"
+    subject = f"logto-ci-{uuid4().hex}"
+
+    with local_jwks_server(signing_key.public_key(), kid, algorithm="ES384") as jwks_url:
+        settings = Settings(
+            _env_file=None,
+            database_url=get_settings().database_url,
+            oidc_provider_id=provider_id,
+            oidc_issuer=issuer,
+            oidc_audience=audience,
+            oidc_jwks_url=jwks_url,
+        )
+        app = create_app()
+        app.dependency_overrides[get_settings] = lambda: settings
+
+        access_token = make_signed_token(
+            signing_key,
+            kid=kid,
+            issuer=issuer,
+            audience=audience,
+            subject=subject,
+            algorithm="ES384",
+        )
+        id_token_audience = make_signed_token(
+            signing_key,
+            kid=kid,
+            issuer=issuer,
+            audience=f"nomi-web-{uuid4().hex}",
+            subject=subject,
+            algorithm="ES384",
+        )
+        forged = make_signed_token(
+            attacker_key,
+            kid=kid,
+            issuer=issuer,
+            audience=audience,
+            subject=subject,
+        )
+
+        try:
+            with TestClient(app) as client:
+                accepted = client.get(
+                    "/api/v1/auth/me",
+                    headers={"Authorization": f"Bearer {access_token}"},
+                )
+                id_token_rejected = client.get(
+                    "/api/v1/auth/me",
+                    headers={"Authorization": f"Bearer {id_token_audience}"},
+                )
+                forged_rejected = client.get(
+                    "/api/v1/auth/me",
+                    headers={"Authorization": f"Bearer {forged}"},
+                )
+
+            assert accepted.status_code == 200, accepted.text
+            assert accepted.json()["email"] == f"{subject}@example.test"
+            assert id_token_rejected.status_code == 401
+            assert forged_rejected.status_code == 401
+        finally:
+            app.dependency_overrides.clear()
+            engine = create_engine(settings.database_url.replace("+asyncpg", "+psycopg"))
+            try:
+                with engine.begin() as connection:
+                    connection.execute(
+                        text(
+                            "DELETE FROM user_account "
+                            "WHERE identity_provider = :provider_id AND subject_id = :subject"
+                        ),
+                        {"provider_id": provider_id, "subject": subject},
                     )
             finally:
                 engine.dispose()

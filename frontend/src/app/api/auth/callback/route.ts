@@ -1,6 +1,9 @@
 import { timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 
+import { validateAccessToken, validateIdToken } from "@/lib/oidc-claims";
+import { setTokenCookies } from "@/lib/oidc-cookies";
+
 export const runtime = "nodejs";
 
 function clearFlowCookies(response: NextResponse) {
@@ -13,16 +16,6 @@ function sameSecret(left: string, right: string) {
   const a = Buffer.from(left);
   const b = Buffer.from(right);
   return a.length === b.length && timingSafeEqual(a, b);
-}
-
-function decodeJwtPayload(token: string): Record<string, unknown> | null {
-  try {
-    const part = token.split(".")[1];
-    if (!part) return null;
-    return JSON.parse(Buffer.from(part, "base64url").toString("utf8")) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
 }
 
 function fail(request: NextRequest, code: string) {
@@ -46,6 +39,7 @@ export async function GET(request: NextRequest) {
   const tokenEndpoint = process.env.NOMI_OIDC_TOKEN_ENDPOINT;
   const clientId = process.env.NOMI_OIDC_CLIENT_ID;
   const redirectUri = process.env.NOMI_OIDC_REDIRECT_URI;
+  const issuer = process.env.NOMI_OIDC_ISSUER;
   if (!tokenEndpoint || !clientId || !redirectUri) return fail(request, "oidc_not_configured");
 
   try {
@@ -56,6 +50,10 @@ export async function GET(request: NextRequest) {
       client_id: clientId,
       code_verifier: verifier,
     });
+    const clientSecret = process.env.NOMI_OIDC_CLIENT_SECRET;
+    if (clientSecret) body.set("client_secret", clientSecret);
+    const requestedResource = process.env.NOMI_OIDC_RESOURCE;
+    if (requestedResource) body.set("resource", requestedResource);
     const tokenResponse = await fetch(tokenEndpoint, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -63,32 +61,31 @@ export async function GET(request: NextRequest) {
       cache: "no-store",
     });
     if (!tokenResponse.ok) return fail(request, "token_exchange_failed");
-    const tokens = await tokenResponse.json() as { id_token?: string };
+    const tokens = await tokenResponse.json() as {
+      access_token?: string;
+      id_token?: string;
+      refresh_token?: string;
+    };
+    if (!tokens.access_token) return fail(request, "missing_access_token");
     if (!tokens.id_token) return fail(request, "missing_identity_token");
 
-    // The backend verifies the ID-token signature, issuer, audience and expiry on every API call.
-    // This BFF additionally binds the returned token to the one-time login nonce.
-    const claims = decodeJwtPayload(tokens.id_token);
-    if (!claims || claims.nonce !== nonce || typeof claims.exp !== "number" || claims.exp <= Math.floor(Date.now() / 1000)) {
-      return fail(request, "invalid_identity_token");
-    }
-    if (process.env.NOMI_OIDC_ISSUER && claims.iss !== process.env.NOMI_OIDC_ISSUER) {
-      return fail(request, "invalid_identity_issuer");
-    }
-    const audience = claims.aud;
-    if (!(audience === clientId || (Array.isArray(audience) && audience.includes(clientId)))) {
-      return fail(request, "invalid_identity_audience");
-    }
+    // The ID token only binds the login nonce and serves as the logout hint.
+    // The API credential is the access token: FastAPI verifies its signature,
+    // issuer, audience and expiry against Logto's JWKS on every request, so an
+    // ID token (audience = client ID) can never be replayed as API access.
+    const idToken = validateIdToken(tokens.id_token, { issuer, clientId, nonce });
+    if (!idToken.ok) return fail(request, "invalid_identity_token");
 
-    const maxAge = Math.min(3600, Math.max(60, claims.exp - Math.floor(Date.now() / 1000)));
-    const response = NextResponse.redirect(new URL("/workbench", request.url));
-    response.cookies.set("nomi_id_token", tokens.id_token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: "lax",
-      path: "/",
-      maxAge,
+    const resource = process.env.NOMI_OIDC_RESOURCE;
+    const accessToken = validateAccessToken(tokens.access_token, {
+      issuer,
+      audience: resource || clientId,
+      clientId,
     });
+    if (!accessToken.ok) return fail(request, "invalid_access_token");
+
+    const response = NextResponse.redirect(new URL("/workbench", request.url));
+    setTokenCookies(response, tokens);
     clearFlowCookies(response);
     return response;
   } catch {

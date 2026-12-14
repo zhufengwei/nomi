@@ -91,10 +91,11 @@ services:
       APP_NAME: ${APP_NAME:-Nomi Supplier Platform API}
       DATABASE_URL: postgresql+asyncpg://${NOMI_RUNTIME_USER:-nomi_runtime}:${NOMI_RUNTIME_PASSWORD:?set NOMI_RUNTIME_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-gnb}
       CORS_ORIGINS: ${CORS_ORIGINS:-[]}
-      OIDC_PROVIDER_ID: ${OIDC_PROVIDER_ID:-nomi_oidc}
+      OIDC_PROVIDER_ID: ${OIDC_PROVIDER_ID:-logto}
       OIDC_ISSUER: ${OIDC_ISSUER:-}
       OIDC_AUDIENCE: ${OIDC_AUDIENCE:-}
       OIDC_JWKS_URL: ${OIDC_JWKS_URL:-}
+      OIDC_SIGNING_ALGORITHMS: ${OIDC_SIGNING_ALGORITHMS:-["RS256","ES256","ES384","PS256"]}
       TZ: Asia/Shanghai
     ports:
       - "${API_PORT:-8000}:8000"

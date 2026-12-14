@@ -41,7 +41,8 @@ jobs:
       MIGRATION_DATABASE_URL: postgresql+psycopg://nomi_e2e:nomi_e2e_only@127.0.0.1:5432/nomi_oidc_e2e
       API_DATABASE_URL: postgresql+asyncpg://nomi_e2e:nomi_e2e_only@127.0.0.1:5432/nomi_oidc_e2e
       OIDC_TEST_ISSUER: http://127.0.0.1:19090/issuer
-      OIDC_TEST_AUDIENCE: nomi-browser-e2e-client
+      OIDC_TEST_AUDIENCE: nomi-browser-e2e-api
+      OIDC_TEST_CLIENT_ID: nomi-browser-e2e-client
       OIDC_TEST_JWKS_URL: http://127.0.0.1:19090/.well-known/jwks.json
       OIDC_TEST_PROVIDER_ID: nomi_browser_ci
     steps:
@@ -100,10 +101,11 @@ jobs:
           NOMI_API_BASE_URL: http://127.0.0.1:8000
           NOMI_OIDC_AUTHORIZATION_ENDPOINT: http://127.0.0.1:19090/authorize
           NOMI_OIDC_TOKEN_ENDPOINT: http://127.0.0.1:19090/token
-          NOMI_OIDC_CLIENT_ID: ${{ env.OIDC_TEST_AUDIENCE }}
+          NOMI_OIDC_CLIENT_ID: ${{ env.OIDC_TEST_CLIENT_ID }}
           NOMI_OIDC_REDIRECT_URI: http://localhost:3000/api/auth/callback
           NOMI_OIDC_ISSUER: ${{ env.OIDC_TEST_ISSUER }}
           NOMI_OIDC_SCOPE: openid profile email
+          NOMI_OIDC_RESOURCE: ${{ env.OIDC_TEST_AUDIENCE }}
         run: |
           nohup npm run start -- --hostname 127.0.0.1 --port 3000 > /tmp/nomi-next.log 2>&1 &
           for attempt in $(seq 1 60); do

@@ -1,0 +1,48 @@
+name: nomi-logto-dev
+
+# Isolated Logto identity service for local/CI integration only.
+# It uses its own PostgreSQL container and volume; it never points at the NOMI
+# business database. Secrets are supplied through environment variables and are
+# never committed.
+services:
+  logto-postgres:
+    image: postgres:16-alpine
+    container_name: nomi-logto-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${LOGTO_DB_NAME:-logto}
+      POSTGRES_USER: ${LOGTO_DB_USER:-logto}
+      POSTGRES_PASSWORD: ${LOGTO_DB_PASSWORD:?set LOGTO_DB_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${LOGTO_DB_USER:-logto} -d ${LOGTO_DB_NAME:-logto}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - nomi_logto_postgres_data:/var/lib/postgresql/data
+
+  logto:
+    image: ghcr.io/logto-io/logto:${LOGTO_IMAGE_TAG:-1.40.1}
+    container_name: nomi-logto
+    restart: unless-stopped
+    depends_on:
+      logto-postgres:
+        condition: service_healthy
+    entrypoint: ["sh", "-c", "npm run cli db seed -- --swe && npm start"]
+    environment:
+      DB_URL: postgres://${LOGTO_DB_USER:-logto}:${LOGTO_DB_PASSWORD:?set LOGTO_DB_PASSWORD}@logto-postgres:5432/${LOGTO_DB_NAME:-logto}
+      # Use 127.0.0.1 rather than localhost: in production mode Logto rejects
+      # CORS origins whose hostname is exactly "localhost", which would break
+      # the admin console and management API for local development.
+      ENDPOINT: ${LOGTO_ENDPOINT:-http://127.0.0.1:3301}
+      ADMIN_ENDPOINT: ${LOGTO_ADMIN_ENDPOINT:-http://127.0.0.1:3302}
+      PORT: "3001"
+      ADMIN_PORT: "3002"
+      TRUST_PROXY_HEADER: "0"
+      NODE_ENV: ${LOGTO_NODE_ENV:-production}
+    ports:
+      - "${LOGTO_PORT:-3301}:3001"
+      - "${LOGTO_ADMIN_PORT:-3302}:3002"
+
+volumes:
+  nomi_logto_postgres_data:

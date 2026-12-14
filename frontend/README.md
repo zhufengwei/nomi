@@ -22,16 +22,22 @@ npm run dev
 - NOMI_API_BASE_URL：FastAPI 后端根地址，不包含 /api/v1。
 - NOMI_OIDC_AUTHORIZATION_ENDPOINT：OIDC 授权端点。
 - NOMI_OIDC_TOKEN_ENDPOINT：OIDC Token 端点。
-- NOMI_OIDC_CLIENT_ID：OIDC 公共客户端 ID。
-- NOMI_OIDC_ISSUER：预期 ID Token issuer；BFF 检查 issuer/audience/nonce/expiry，后端负责验签和完整 claims 校验。
+- NOMI_OIDC_END_SESSION_ENDPOINT：Logto 的 end_session_endpoint，用于 RP 发起登出。
+- NOMI_OIDC_CLIENT_ID：OIDC 公共客户端 ID（Logto SPA 应用）。
+- NOMI_OIDC_CLIENT_SECRET：可选，仅机密客户端需要；NOMI 的 Logto SPA 使用 PKCE，不需要。
+- NOMI_OIDC_ISSUER：预期 issuer；BFF 校验 ID Token 的 nonce/audience 和访问令牌的 issuer/audience/expiry，后端负责验签和完整校验。
 - NOMI_OIDC_REDIRECT_URI：必须与身份提供商登记的回调地址完全一致。
-- NOMI_OIDC_SCOPE：默认 openid profile email。
+- NOMI_OIDC_POST_LOGOUT_REDIRECT_URI：登出后回到的站内地址。
+- NOMI_OIDC_SCOPE：默认 openid profile email access；必须包含 API 资源上定义的权限名（本仓库为 access）。
+- NOMI_OIDC_RESOURCE：请求的 API 资源标识（audience），必须与后端 OIDC_AUDIENCE 完全一致。
 
 ## 已实现的前端页面与流程
 
 - OIDC Authorization Code + PKCE 登录跳转、回调、state/nonce 校验。
-- HttpOnly ID Token cookie；浏览器不接触 token，不将 token 写入 localStorage/sessionStorage。
-- Next.js BFF 将授权请求转发至 FastAPI；后端继续验证 ID Token 签名、issuer、audience 与有效期。
+- HttpOnly 访问令牌 cookie（API 凭据）；ID Token 仅作为 HttpOnly 登出提示保存。浏览器不接触 token，不将 token 写入 localStorage/sessionStorage。
+- 访问令牌临近过期时，BFF 使用 Logto 旋转刷新令牌静默续期；刷新失败才要求重新登录。
+- Next.js BFF 将授权请求转发至 FastAPI；后端验证 Logto 访问令牌签名、issuer、audience 与有效期。
+- RP 发起登出：同时结束 Logto 会话并清除 NOMI cookie。
 - 企业工作台框架、企业上下文切换、退出登录；没有企业的账号可在站内查看并接受/拒绝成员邀请。
 - 供应商入库申请向导：创建申请、填写六个资料步骤、保存草稿/标记完成、上传附件、查看修订历史并提交不可变版本。
 - 工作台概览。

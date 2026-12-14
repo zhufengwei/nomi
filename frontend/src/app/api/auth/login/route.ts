@@ -34,6 +34,11 @@ export async function GET(request: Request) {
   url.searchParams.set("nonce", nonce);
   url.searchParams.set("code_challenge", challenge);
   url.searchParams.set("code_challenge_method", "S256");
+  // Logto only issues a JWT whose `aud` is the API resource indicator when the
+  // authorization request asks for that resource. FastAPI verifies `aud`, so
+  // without this the backend would correctly reject the resulting token.
+  const resource = process.env.NOMI_OIDC_RESOURCE;
+  if (resource) url.searchParams.set("resource", resource);
 
   const response = NextResponse.redirect(url);
   response.cookies.set("nomi_oidc_state", state, cookieOptions(600));
