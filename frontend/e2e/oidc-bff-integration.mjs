@@ -390,12 +390,12 @@ async function main() {
     await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('编辑型号与规格'))"), "model editor");
     await clickButtonText(cdp, "添加型号", ".ant-modal");
     await waitFor(async () => cdp.evaluate("document.querySelectorAll('.ant-modal .model-editor').length === 1"), "new model draft");
-    await fillInput(cdp, ".ant-modal .model-editor input:nth-of-type(1)", "BROWSER-MODEL-01");
-    await fillInput(cdp, ".ant-modal .model-editor input:nth-of-type(2)", "Browser Model");
+    await fillInput(cdp, ".ant-modal .model-editor .form-grid-two .invite-field:nth-child(1) input", "BROWSER-MODEL-01");
+    await fillInput(cdp, ".ant-modal .model-editor .form-grid-two .invite-field:nth-child(2) input", "Browser Model");
     await clickButtonText(cdp, "添加规格组合", ".ant-modal");
     await waitFor(async () => cdp.evaluate("document.querySelectorAll('.ant-modal .variant-editor').length === 1"), "new variant draft");
-    await fillInput(cdp, ".ant-modal .variant-editor input:nth-of-type(1)", "BROWSER-VARIANT-10");
-    await fillInput(cdp, ".ant-modal .variant-editor input:nth-of-type(2)", "10 mm");
+    await fillInput(cdp, ".ant-modal .variant-editor .form-grid-two .invite-field:nth-child(1) input", "BROWSER-VARIANT-10");
+    await fillInput(cdp, ".ant-modal .variant-editor .form-grid-two .invite-field:nth-child(2) input", "10 mm");
     await clickButtonText(cdp, "添加参数", ".ant-modal");
     await waitFor(async () => cdp.evaluate("document.querySelector('.ant-modal input[placeholder=\"参数名称\"]') !== null"), "specification row");
     await fillInput(cdp, ".ant-modal input[placeholder=\"参数名称\"]", "Inner diameter");
