@@ -78,4 +78,5 @@
 - 后端：`pytest tests/test_workbench_partners.py tests/test_workbench_messages.py`，`ruff check`。
 - 前端：`tsc --noEmit`、`eslint .`、`node --test`。
 - 浏览器：真实 Chromium + 本地 OIDC stub + Docker PostgreSQL 16，输出 `result: PASS`；CI 使用同一脚本的 PostgreSQL 16 service 与 Chrome。
+- 测试环境安全：本分支继承 PR #43 的 fail-closed 数据库/存储门禁。运行后端测试必须显式设置 `NOMI_TEST_DATABASE_URL`、`NOMI_TEST_DATABASE_DISPOSABLE`、`NOMI_TEST_STORAGE_ROOT`、`NOMI_TEST_STORAGE_DISPOSABLE=1`；E2E 还必须让 `PSQL_URL`/`PSQL_DOCKER_*` 指向 `nomi_*_test`/`nomi_*_e2e` 一次性库，并让存储根与后端 `PRIVATE_STORAGE_ROOT` 完全一致。fixture 清理失败会使 E2E 失败，不再只打印 warning。
 - 本文件不把 mock、单测或 CI 配置本身当作业务验收；业务验收以 Chromium E2E + 认证 API/数据库回读为准。
