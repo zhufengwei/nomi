@@ -241,7 +241,7 @@ function seedBrowserEnterprise(accountId) {
     "factory_facility AS (INSERT INTO factory_profile_facility (factory_profile_id, facility_id, relation_type) SELECT factory_row.id, facility_row.id, 'production_site' FROM factory_row, facility_row RETURNING factory_profile_id)",
     "SELECT json_build_object('enterprise_id', enterprise_row.id::text, 'factory_id', factory_row.id::text, 'outsider_enterprise_id', outsider_enterprise.id::text)::text FROM enterprise_row, factory_row, outsider_enterprise, membership, outsider_membership, enterprise_factory, factory_facility;"
   ].join(" ");
-  const output = execFileSync("psql", ["-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", sql], {
+  const output = execFileSync("psql", [process.env.PSQL_URL, "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", sql], {
     env: process.env, encoding: "utf8"
   }).trim();
   assert(output, "PostgreSQL browser fixture seeding returned no row");
