@@ -7,6 +7,7 @@ export interface Account {
   id: string;
   email?: string | null;
   display_name?: string | null;
+  email_verified?: boolean;
 }
 
 export interface Organization {

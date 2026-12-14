@@ -97,10 +97,12 @@ jobs:
         run: |
           cat > /tmp/nomi-idp-identities.json <<JSON
           [
-            {"key":"admin","sub":"pa-admin-${E2E_RUN_SUFFIX}","email":"pa-admin-${E2E_RUN_SUFFIX}@example.test","name":"平台管理员 E2E","label":"平台管理员（E2E）"},
-            {"key":"operator","sub":"pa-operator-${E2E_RUN_SUFFIX}","email":"pa-operator-${E2E_RUN_SUFFIX}@example.test","name":"平台操作员 E2E","label":"平台操作员（E2E）"},
-            {"key":"owner","sub":"pa-owner-${E2E_RUN_SUFFIX}","email":"pa-owner-${E2E_RUN_SUFFIX}@example.test","name":"企业 Owner E2E","label":"企业 Owner（E2E）"},
-            {"key":"ent-admin","sub":"pa-ent-admin-${E2E_RUN_SUFFIX}","email":"pa-ent-admin-${E2E_RUN_SUFFIX}@example.test","name":"企业 Admin E2E","label":"企业 Admin（E2E）"}
+            {"key":"admin","sub":"pa-admin-${E2E_RUN_SUFFIX}","email":"pa-admin-${E2E_RUN_SUFFIX}@example.test","email_verified":true,"name":"平台管理员 E2E","label":"平台管理员（E2E）"},
+            {"key":"operator","sub":"pa-operator-${E2E_RUN_SUFFIX}","email":"pa-operator-${E2E_RUN_SUFFIX}@example.test","email_verified":true,"name":"平台操作员 E2E","label":"平台操作员（E2E）"},
+            {"key":"owner","sub":"pa-owner-${E2E_RUN_SUFFIX}","email":"pa-owner-${E2E_RUN_SUFFIX}@example.test","email_verified":true,"name":"企业 Owner E2E","label":"企业 Owner（E2E）"},
+            {"key":"ent-admin","sub":"pa-ent-admin-${E2E_RUN_SUFFIX}","email":"pa-ent-admin-${E2E_RUN_SUFFIX}@example.test","email_verified":true,"name":"企业 Admin E2E","label":"企业 Admin（E2E）"},
+            {"key":"unverified","sub":"pa-unverified-${E2E_RUN_SUFFIX}","email":"pa-unverified-${E2E_RUN_SUFFIX}@example.test","email_verified":false,"name":"未验证邮箱 E2E","label":"未验证邮箱（email_verified=false）"},
+            {"key":"missing-verified","sub":"pa-missing-verified-${E2E_RUN_SUFFIX}","email":"pa-missing-verified-${E2E_RUN_SUFFIX}@example.test","name":"缺少验证声明 E2E","label":"缺少验证声明（无 email_verified）"}
           ]
           JSON
           IDP_PORT="${E2E_OIDC_PORT}" \
@@ -193,6 +195,11 @@ jobs:
           test "$(policy "SELECT count(*) FROM platform_audit_event WHERE action = 'enterprise.self_registration.rejected' AND outcome = 'denied'")" -ge 1
           test "$(policy "SELECT count(*) FROM platform_audit_event WHERE action = 'enterprise.claim.requested' AND outcome = 'denied'")" -ge 1
           test "$(policy "SELECT count(*) FROM platform_audit_event WHERE action = 'platform_access.offboard_role_revoked' AND outcome = 'success'")" -ge 1
+          test "$(policy "SELECT count(*) FROM user_account WHERE identity_provider = '${E2E_OIDC_PROVIDER_ID}' AND subject_id IN ('pa-unverified-${E2E_RUN_SUFFIX}','pa-missing-verified-${E2E_RUN_SUFFIX}')")" = "2"
+          test "$(policy "SELECT count(*) FROM enterprise e WHERE e.legal_name LIKE '未验证企业 UI %${E2E_RUN_SUFFIX}' OR e.legal_name LIKE '未验证企业 API %${E2E_RUN_SUFFIX}'")" = "0"
+          test "$(policy "SELECT count(*) FROM enterprise_registration er JOIN user_account ua ON ua.id = er.created_by_account_id WHERE ua.identity_provider = '${E2E_OIDC_PROVIDER_ID}' AND ua.subject_id IN ('pa-unverified-${E2E_RUN_SUFFIX}','pa-missing-verified-${E2E_RUN_SUFFIX}')")" = "0"
+          test "$(policy "SELECT count(*) FROM enterprise_membership em JOIN user_account ua ON ua.id = em.user_account_id WHERE ua.identity_provider = '${E2E_OIDC_PROVIDER_ID}' AND ua.subject_id IN ('pa-unverified-${E2E_RUN_SUFFIX}','pa-missing-verified-${E2E_RUN_SUFFIX}')")" = "0"
+          test "$(policy "SELECT count(*) FROM enterprise_membership_event eme JOIN user_account ua ON ua.id = eme.target_account_id WHERE ua.identity_provider = '${E2E_OIDC_PROVIDER_ID}' AND ua.subject_id IN ('pa-unverified-${E2E_RUN_SUFFIX}','pa-missing-verified-${E2E_RUN_SUFFIX}')")" = "0"
           echo "PostgreSQL readback PASS for platform-auth integration E2E"
       - name: Dump E2E logs on failure
         if: failure()

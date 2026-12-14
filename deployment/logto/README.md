@@ -53,9 +53,10 @@ node scripts/provision-logto.mjs
 
 1. API 资源 `NOMI API`，标识 `http://127.0.0.1:8000/api/v1`，并设为 **Default API**（Logto 只为资源签发 JWT 访问令牌；否则返回不透明令牌）。
 2. API 权限 `access`。
-3. 单页应用 `NOMI Web (dev)`，回调 `http://localhost:3100/api/auth/callback`、登出回调 `http://localhost:3100/login`、CORS 来源 `http://localhost:3100`，并开启旋转刷新令牌。
-4. 默认角色 `nomi_user`（授予 API 权限 `access`），使新注册用户自动获得该权限。
-5. HTTP Email 连接器（默认指向 `http://host.docker.internal:4318/logto-email`，由 `scripts/logto-email-sink.mjs` 转发到 Mailpit）。
+3. **API Access token Custom JWT claims**：通过租户 Management API `PUT /api/configs/jwt-customizer/access-token` 写入 `scripts/logto-access-token-claims.mjs` 的脚本（`getCustomJwtClaims` 返回 `email`/`email_verified`/`name`，`blockIssuanceOnError=true`）并回读校验。脚本使用管理控制台登录会话保存在浏览器 localStorage 中的 Management API 访问令牌完成调用，令牌只读入内存、不打印、不落盘。Logto 默认 API 访问令牌不含 email/name；缺少该配置时 FastAPI 会认为邮箱未验证，企业创建返回 403 `verified_email_required`。
+4. 单页应用 `NOMI Web (dev)`，回调 `http://localhost:3100/api/auth/callback`、登出回调 `http://localhost:3100/login`、CORS 来源 `http://localhost:3100`，并开启旋转刷新令牌。
+5. 默认角色 `nomi_user`（授予 API 权限 `access`），使新注册用户自动获得该权限。
+6. HTTP Email 连接器（默认指向 `http://host.docker.internal:4318/logto-email`，由 `scripts/logto-email-sink.mjs` 转发到 Mailpit）。
 
 可通过环境变量覆盖：`LOGTO_ENDPOINT`、`LOGTO_ADMIN_ENDPOINT`、`LOGTO_API_RESOURCE_INDICATOR`、`LOGTO_SPA_REDIRECT_URI`、`LOGTO_SPA_POST_LOGOUT_URI`、`LOGTO_EMAIL_CONNECTOR_ENDPOINT` 等。
 
@@ -74,9 +75,9 @@ node scripts/configure-logto-dev-experience.mjs --show
 node scripts/configure-logto-dev-experience.mjs --revert
 ```
 
-设置内容：`sign_up.identifiers=["email"]`、`sign_up.verify=true`、`sign_in` 为 email+password、`forgot_password_methods=["EmailVerificationCode"]`。更新后重启 `nomi-logto` 让缓存失效。
+设置内容：`sign_up.identifiers=["email"]`、`sign_up.verify=true`、`sign_in` 为 email+password、`forgot_password_methods=["EmailVerificationCode"]`；同时写入 API Access token Custom JWT claims（`logto_configs` key=`jwt.accessToken`，脚本来自 `scripts/logto-access-token-claims.mjs`）。`--show` 会显示当前 Custom JWT 配置；`--revert` 会删除该配置。更新后重启 `nomi-logto` 让缓存失效。
 
-> 该脚本直接更新隔离容器里的 Logto 1.40.1 租户表，因为控制台没有 CLI/API bootstrap，本环境也没有保存管理员凭据。它只应作用于一次性开发租户；其他环境请在控制台 **Sign-in experience** 中做同样的修改。
+> 该脚本直接更新隔离容器里的 Logto 1.40.1 租户表，因为控制台没有 CLI/API bootstrap，本环境也没有保存管理员凭据。它只应作用于一次性开发租户；其他环境请使用 `scripts/provision-logto.mjs` 或在控制台 **Custom JWT → Access token** 中配置同样的脚本（`getCustomJwtClaims` 返回 verified email claims）。
 
 ## 界面品牌（与 NOMI 工作台一致）
 
@@ -126,15 +127,15 @@ $env:MAILPIT_API_BASE = "http://127.0.0.1:8025"
 node e2e/logto-auth-e2e.mjs
 ```
 
-可选：`LOGTO_E2E_EMAIL`、`LOGTO_E2E_SECOND_EMAIL`、`LOGTO_E2E_RESET_PASSWORD`、`LOGTO_E2E_MAIL_TIMEOUT_MS`。
+可选：`LOGTO_E2E_EMAIL`、`LOGTO_E2E_SECOND_EMAIL`、`LOGTO_E2E_RESET_PASSWORD`、`LOGTO_E2E_MAIL_TIMEOUT_MS`；隔离栈使用非默认端口时设置 `LOGTO_E2E_LOGTO_PORTS`（逗号分隔，默认 `3301,3302`）与 `LOGTO_E2E_API_RESOURCE`（默认 `http://127.0.0.1:8000/api/v1`）。
 
-覆盖：邮箱注册并从 Mailpit 读取验证码、密码登录、Authorization Code + PKCE 回调、FastAPI 校验 ES384 访问令牌、工作台会话、访问令牌过期后的静默刷新、跨企业拒绝、RP 发起登出、邮箱找回密码（Mailpit 验证码）后用新密码登录同一账号、第二个身份映射到独立内部账号且不继承任何企业。
+覆盖：邮箱注册并从 Mailpit 读取验证码、密码登录、Authorization Code + PKCE 回调、**断言 Logto 签发的访问令牌含 Custom JWT `email` 与 `email_verified=true`、FastAPI `/api/v1/auth/me` 返回对应已验证邮箱且刷新后仍保留**、FastAPI 校验 ES384 访问令牌、工作台会话、访问令牌过期后的静默刷新、跨企业拒绝、RP 发起登出、邮箱找回密码（Mailpit 验证码）后用新密码登录同一账号、第二个身份映射到独立内部账号且不继承任何企业。
 
 ## 已知限制（本阶段）
 
-- **短信**：未配置短信连接器，也不在 V1 范围；Logto 控制台中保留 SMS 能力，但 NOMI 不支持短信登录/验证。
+- **短信**：未配置短信连接器，也不在 V1 范围；Logto 控制台中保留 SMS 能力，但 NOMI 不支持短信登录/验证，企业创建边界也只接受已验证邮箱声明，不接受手机号/短信替代。
 - **邮件**：开发环境使用 Mailpit + `scripts/logto-email-sink.mjs`；生产必须接入真实邮件服务，且不得复用本仓库的测试邮箱或验证码。
-- **企业创建/成为 Owner**：当前代码基线没有“用户创建企业”的 API；企业由平台入驻/审核流程产生。E2E 只能验证新身份没有继承任何企业，不能伪造企业创建。
+- **企业创建/成为 Owner**：已实现自助创建企业（`POST /workbench/enterprises`，创建者为 Owner，待平台审核/非认证）；要求访问令牌声明 `email_verified=true` 且 `email` 非空，缺少或为 false 返回 403 `verified_email_required` 且不创建任何企业相关记录。未配置 API Custom JWT claims 的租户中用户仍可登录但不能创建企业。
 - 开发栈默认 `LOGTO_NODE_ENV=development` 以放宽 localhost CORS；生产必须使用 `production` 并以 TLS 终止。
 - 控制台管理员凭据不落盘；`provision-logto.mjs` 需要操作者通过环境变量提供密码。租户设置脚本只适用于一次性开发租户。
 

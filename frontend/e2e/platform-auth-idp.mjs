@@ -2,10 +2,16 @@
 //
 // It is a test double with ephemeral keys and in-memory accounts only. It
 // supports:
-//   - selecting pre-seeded test identities (admin / operator / owner / admin)
+//   - selecting pre-seeded test identities (admin / operator / owner / admin,
+//     plus unverified-email identities used for negative boundary tests)
 //   - registering a brand-new account with an e-mail verification code step
 //   - Authorization Code + PKCE and RS256 access/ID tokens verified by the
 //     real Next.js BFF (jose + JWKS) and FastAPI (PyJWT + JWKS).
+//
+// The API access token models Logto + NOMI's Custom JWT claims script: it only
+// carries email/email_verified/name when the identity fixture declares them
+// (no unconditional email_verified=true), so missing/false verified-email
+// claims reach the real FastAPI boundary instead of being masked here.
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import http from "node:http";
@@ -287,14 +293,27 @@ const server = http.createServer(async (request, response) => {
     }
     const now = Math.floor(Date.now() / 1000);
     const { identity } = entry;
+    // Model the real Logto contract: Logto's default API access token does NOT
+    // contain email/name. NOMI installs a Logto Custom JWT claims script that
+    // emits email/email_verified/name into the signed access token. This
+    // disposable provider mirrors the verified claims declared by each test
+    // identity and never invents `email_verified: true` unconditionally:
+    // `email_verified` is copied from the fixture exactly (false stays false,
+    // an omitted fixture claim stays omitted). The ID token also reflects the
+    // fixture so browser registration and BFF verification stay realistic.
+    const tokenIdentityClaims = {
+      ...(identity.email ? { email: identity.email } : {}),
+      ...(typeof identity.email_verified === "boolean"
+        ? { email_verified: identity.email_verified }
+        : {}),
+      ...(identity.name ? { name: identity.name } : {}),
+    };
     const accessToken = signJwt({
       iss: ISSUER,
       aud: RESOURCE,
       sub: identity.sub,
       client_id: CLIENT_ID,
-      email: identity.email,
-      email_verified: true,
-      name: identity.name,
+      ...tokenIdentityClaims,
       scope: "openid profile email",
       iat: now,
       exp: now + 3600,
@@ -303,9 +322,7 @@ const server = http.createServer(async (request, response) => {
       iss: ISSUER,
       aud: CLIENT_ID,
       sub: identity.sub,
-      email: identity.email,
-      email_verified: true,
-      name: identity.name,
+      ...tokenIdentityClaims,
       nonce: entry.nonce,
       iat: now,
       exp: now + 3600,

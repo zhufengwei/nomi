@@ -38,6 +38,8 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 
+import { NOMI_ACCESS_TOKEN_CLAIMS_SCRIPT } from "./logto-access-token-claims.mjs";
+
 const CONTAINER = process.env.LOGTO_PG_CONTAINER || "nomi-logto-postgres";
 const DB_USER = process.env.LOGTO_DB_USER || "logto";
 const DB_NAME = process.env.LOGTO_DB_NAME || "logto";
@@ -140,6 +142,14 @@ function show() {
       forgot_password_methods: JSON.parse(forgotPasswordMethods || "[]"),
     }, null, 2));
   }
+  const claimsRaw = psql(
+    `SELECT value::text FROM logto_configs WHERE tenant_id = '${TENANT_ID}' AND key = 'jwt.accessToken'`,
+  );
+  console.log(JSON.stringify({
+    access_token_custom_claims: claimsRaw
+      ? JSON.parse(claimsRaw)
+      : { configured: false, hint: "run without --show to apply NOMI API access-token claims" },
+  }, null, 2));
 }
 
 function update(mode) {
@@ -207,6 +217,32 @@ function applyBranding() {
   );
 }
 
+function applyApiAccessTokenClaims() {
+  const value = JSON.stringify({
+    script: NOMI_ACCESS_TOKEN_CLAIMS_SCRIPT,
+    blockIssuanceOnError: true,
+  }).replaceAll("'", "''");
+  const result = psql(
+    `INSERT INTO logto_configs (tenant_id, key, value)
+          VALUES ('${TENANT_ID}', 'jwt.accessToken', '${value}'::jsonb)
+     ON CONFLICT (tenant_id, key) DO UPDATE SET value = EXCLUDED.value
+       RETURNING key`,
+  );
+  if (result !== "jwt.accessToken") {
+    throw new Error("failed to persist Logto API access-token custom claims");
+  }
+  console.log(
+    "[configure-logto-dev] configured API access-token custom claims (email, email_verified, name; blocks issuance on script error)",
+  );
+}
+
+function removeApiAccessTokenClaims() {
+  psql(
+    `DELETE FROM logto_configs WHERE tenant_id = '${TENANT_ID}' AND key = 'jwt.accessToken'`,
+  );
+  console.log("[configure-logto-dev] removed API access-token custom claims");
+}
+
 const arg = process.argv[2] || "";
 if (process.env.NODE_ENV === "production") {
   console.error("[configure-logto-dev] refusing to run with NODE_ENV=production");
@@ -218,6 +254,7 @@ try {
     show();
   } else if (arg === "--revert") {
     update(MODE_USERNAME_ONLY);
+    removeApiAccessTokenClaims();
     show();
   } else if (arg === "--branding") {
     applyBranding();
@@ -226,6 +263,7 @@ try {
     update(MODE_EMAIL_VERIFICATION);
     ensureFrontendOrigin();
     applyBranding();
+    applyApiAccessTokenClaims();
     show();
   } else {
     console.error(`Unknown option: ${arg}`);

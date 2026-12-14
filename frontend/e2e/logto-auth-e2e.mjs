@@ -19,6 +19,8 @@ import { setTimeout as sleep } from "node:timers/promises";
  *   - registration at the Logto-hosted sign-up screen with an email code read
  *     from Mailpit;
  *   - the Next.js callback exchanging the code for a Logto access token;
+ *   - the Logto API access-token Custom JWT claims (`email`, `email_verified`,
+ *     `name`) are signed into the access token and received by FastAPI;
  *   - the FastAPI backend verifying that access token (signature/issuer/
  *     audience/expiry) and mapping the Logto `sub` to one NOMI account;
  *   - the authenticated workbench and an empty-enterprise state;
@@ -38,6 +40,14 @@ const EMAIL = process.env.LOGTO_E2E_EMAIL || `nomi_logto_e2e_${RUN}@example.test
 const SECOND_EMAIL = process.env.LOGTO_E2E_SECOND_EMAIL || `nomi_logto_e2e_${RUN}_b@example.test`;
 const MAILPIT_API_BASE = (process.env.MAILPIT_API_BASE || "http://127.0.0.1:8025").replace(/\/$/, "");
 const MAIL_TIMEOUT_MS = Number(process.env.LOGTO_E2E_MAIL_TIMEOUT_MS || 45000);
+// Logto-hosted sign-in redirects leave the NOMI frontend on the Logto port.
+// The default isolated stack uses 3301 (tenant) / 3302 (admin console); allow
+// an override when the disposable stack runs on alternate local ports.
+const LOGTO_PORTS = (process.env.LOGTO_E2E_LOGTO_PORTS || "3301,3302")
+  .split(",")
+  .map((item) => item.trim())
+  .filter(Boolean);
+const API_RESOURCE = process.env.LOGTO_E2E_API_RESOURCE || "http://127.0.0.1:8000/api/v1";
 const chromeCandidates = [
   process.env.CHROME_PATH,
   "C:/Program Files/Google/Chrome/Application/chrome.exe",
@@ -196,7 +206,11 @@ async function openLogin(cdp) {
   await waitFor(() => cdp.evaluate("Boolean(document.querySelector('a[href=\"/api/auth/login\"]'))"), "NOMI login page");
   await cdp.evaluate("document.querySelector('a[href=\"/api/auth/login\"]').click()");
   try {
-    await waitFor(() => cdp.evaluate("location.port === '3301' || location.port === '3302'"), "Logto sign-in page", 45000);
+    await waitFor(
+      () => cdp.evaluate(`(${JSON.stringify(LOGTO_PORTS)}).includes(location.port)`),
+      "Logto sign-in page",
+      45000,
+    );
   } catch (error) {
     console.error("LOGIN_URL", await cdp.evaluate("location.href"));
     console.error("LOGIN_BODY", (await cdp.evaluate("document.body.innerText")).slice(0, 800));
@@ -477,8 +491,27 @@ async function main() {
     const access = cookies.cookies.find((cookie) => cookie.name === "nomi_access_token");
     assert(access?.httpOnly === true, "Access token cookie must be HttpOnly");
     const payload = JSON.parse(Buffer.from(access.value.split(".")[1], "base64url").toString("utf8"));
-    assert(payload.aud === "http://127.0.0.1:8000/api/v1", `Access token audience is not the API resource: ${payload.aud}`);
+    assert(payload.aud === API_RESOURCE, `Access token audience is not the API resource: ${payload.aud}`);
     assert(typeof payload.sub === "string" && payload.sub.length > 0, "Access token subject missing");
+    // Real Logto contract: the NOMI API Custom JWT claims script signs verified
+    // email claims into the API access token (Logto's default access token has
+    // no email/name), and FastAPI — which only trusts the signed access token —
+    // must receive and expose them through /api/v1/auth/me.
+    assert(
+      payload.email === EMAIL,
+      `Access token is missing the Custom JWT email claim (${payload.email}); run scripts/configure-logto-dev-experience.mjs or provision Logto API Custom JWT claims`,
+    );
+    assert(payload.email_verified === true, `Access token email_verified is not true: ${JSON.stringify(payload.email_verified)}`);
+    assert(
+      payload.name === undefined || typeof payload.name === "string",
+      `Access token name claim has an unexpected type: ${JSON.stringify(payload.name)}`,
+    );
+    assert(
+      session.body.account?.email?.toLowerCase() === EMAIL.toLowerCase(),
+      `FastAPI did not receive the verified email claim: ${JSON.stringify(session.body.account)}`,
+    );
+    assert(session.body.account?.email_verified === true, `FastAPI did not report email_verified=true: ${JSON.stringify(session.body.account)}`);
+    console.log("[browser] Logto Custom JWT email/email_verified claims reached FastAPI");
 
     // Expired access token + valid refresh token: the BFF must renew the token
     // through Logto's refresh grant instead of forcing another login.
@@ -496,6 +529,11 @@ async function main() {
     const refreshedAccess = refreshedCookies.cookies.find((cookie) => cookie.name === "nomi_access_token");
     const refreshedPayload = JSON.parse(Buffer.from(refreshedAccess.value.split(".")[1], "base64url").toString("utf8"));
     assert(refreshedPayload.exp > Math.floor(Date.now() / 1000), "Refresh did not produce a valid access token");
+    // The refreshed access token must keep the verified Custom JWT claims too.
+    assert(
+      refreshedPayload.email === EMAIL && refreshedPayload.email_verified === true,
+      "Refreshed access token lost verified email claims",
+    );
 
     // The new identity must not be able to read another tenant's products.
     const crossTenant = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products?enterprise_id=' + encodeURIComponent('00000000-0000-0000-0000-000000000000'), {cache:'no-store'}); return r.status; })()");
@@ -548,6 +586,11 @@ async function main() {
     const secondSession = await cdp.evaluate("(async () => { const r = await fetch('/api/auth/session', {cache:'no-store'}); return {status: r.status, body: await r.json()}; })()");
     assert(secondSession.body.authenticated === true, "Second identity was not authenticated");
     assert(secondSession.body.account.id !== session.body.account.id, "Two Logto identities mapped to the same internal account");
+    assert(
+      secondSession.body.account?.email?.toLowerCase() === SECOND_EMAIL.toLowerCase() &&
+        secondSession.body.account?.email_verified === true,
+      `Second identity did not receive verified email claims through FastAPI: ${JSON.stringify(secondSession.body.account)}`,
+    );
     const secondOrganizations = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/organizations', {cache:'no-store'}); return {status: r.status, body: await r.json()}; })()");
     assert(secondOrganizations.status === 200 && Array.isArray(secondOrganizations.body.items), "Second identity could not load its organization list");
     assert(secondOrganizations.body.items.length === 0, "A new identity unexpectedly inherits another account's enterprise");
@@ -562,6 +605,7 @@ async function main() {
       scenarios: [
         "Logto-hosted email registration with the verification code read from Mailpit",
         "Authorization Code + PKCE callback stores an HttpOnly access token",
+        "Logto API Custom JWT claims sign verified email/email_verified into the access token received by FastAPI",
         "FastAPI verifies the Logto ES384 access token and maps sub to one account",
         "workbench session is authenticated",
         "expired access token is renewed with the Logto refresh grant",

@@ -12,6 +12,9 @@
 // Covered scenarios:
 //   1. New account register -> e-mail verification -> OIDC login -> empty workbench
 //   2. Self-service enterprise creation -> creator is Owner -> pending review (non-certified)
+//   2b. Unverified identity (email_verified=false and missing claim): login is
+//      allowed, enterprise creation is rejected with 403 verified_email_required
+//      in UI + API and creates no enterprise/membership/registration rows
 //   3. Reload keeps the user in the enterprise; duplicate creation / existing-enterprise
 //      claim / duplicate claim / unauthorized invitation are rejected and audited
 //   4. Platform operator explicit login -> /platform-admin; review registration &
@@ -48,6 +51,8 @@ const IDENTITY_KEYS = {
   operator: "operator",
   owner: "owner",
   enterpriseAdmin: "ent-admin",
+  unverified: "unverified",
+  missingVerified: "missing-verified",
 };
 const NEW_EMAIL = `self-${RUN_SUFFIX}@example.test`;
 const NEW_NAME = `自助新用户 ${RUN_SUFFIX}`;
@@ -399,6 +404,88 @@ async function waitSessionEmail(cdp, email) {
   return session;
 }
 
+async function assertUnverifiedIdentityBlockedFromEnterpriseCreation(cdp, identityKey, label) {
+  await logout(cdp);
+  await loginThroughWorkbench(cdp, identityKey);
+  const session = await pageJson(cdp, "/api/auth/session", { cache: "no-store" });
+  assert(session.authenticated === true, `${label}: login must remain allowed`);
+  assert(
+    session.account?.email_verified === false,
+    `${label}: session must report email_verified=false, got ${JSON.stringify(session.account)}`,
+  );
+  assert(
+    session.account?.email == null,
+    `${label}: unverified token email must not be trusted as account email`,
+  );
+  await waitFor(
+    () => cdp.evaluate(`Boolean(document.querySelector('[data-testid="unverified-email-notice"]'))`),
+    `${label}: unverified email notice`,
+    30000,
+  );
+  const organizationsBefore = await pageJson(cdp, "/api/backend/workbench/organizations");
+  assert(
+    organizationsBefore.items?.length === 0,
+    `${label}: unverified identity must start with no enterprise`,
+  );
+
+  // UI boundary: submit the real create-enterprise modal and surface the
+  // clear verified-email message from FastAPI (403 verified_email_required).
+  const uiEnterpriseName = `未验证企业 UI ${label} ${RUN_SUFFIX}`;
+  await clickButtonText(cdp, "创建企业");
+  await waitFor(
+    async () => cdp.evaluate(`Array.from(document.querySelectorAll('.ant-modal')).some((item) =>
+      item.getClientRects().length > 0 && item.innerText.includes('创建后你将成为企业所有者'))`),
+    `${label}: create enterprise modal`,
+  );
+  await fillInput(cdp, 'input[placeholder="例如：杭州某某科技有限公司"]', uiEnterpriseName);
+  await clickModalButton(cdp, "创建后你将成为企业所有者", "创建企业");
+  await waitBodyIncludes(cdp, "当前账号未完成邮箱验证，暂时不能创建企业", 15000);
+  await clickModalButton(cdp, "创建后你将成为企业所有者", "取消");
+  await waitFor(
+    async () => !(await cdp.evaluate(`Array.from(document.querySelectorAll('.ant-modal')).some((item) =>
+      item.getClientRects().length > 0 && item.innerText.includes('创建后你将成为企业所有者'))`)),
+    `${label}: create enterprise modal closed`,
+  );
+
+  // API boundary: the same rejection is enforced server-side, independent of UI.
+  const apiEnterpriseName = `未验证企业 API ${label} ${RUN_SUFFIX}`;
+  const apiAttempt = await pageFetch(cdp, "/api/backend/workbench/enterprises", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Idempotency-Key": `unverified-${identityKey}-${RUN_SUFFIX}`,
+    },
+    body: JSON.stringify({
+      legal_name: apiEnterpriseName,
+      country_code: "CN",
+      profile_description: "Unverified email claim must not create an enterprise",
+    }),
+  });
+  assert(
+    apiAttempt.status === 403,
+    `${label}: unverified enterprise creation must be 403, got ${apiAttempt.status}: ${JSON.stringify(apiAttempt.body)}`,
+  );
+  assert(
+    apiAttempt.body?.detail?.code === "verified_email_required",
+    `${label}: expected verified_email_required detail, got ${JSON.stringify(apiAttempt.body)}`,
+  );
+  const detailMessage = String(apiAttempt.body?.detail?.message || "");
+  assert(
+    detailMessage.toLowerCase().includes("verified email") &&
+      detailMessage.toLowerCase().includes("sms/phone verification is not supported"),
+    `${label}: unclear verified-email error message: ${detailMessage}`,
+  );
+
+  const organizationsAfter = await pageJson(cdp, "/api/backend/workbench/organizations");
+  assert(
+    organizationsAfter.items?.length === 0,
+    `${label}: rejected creation must not create an enterprise or membership`,
+  );
+  record(
+    `unverified identity (${label}) can log in but enterprise creation is rejected by UI + API with no rows`,
+  );
+}
+
 function rawRequest({ method = "GET", path, headers = {}, body }) {
   const base = new URL(BASE);
   return new Promise((resolve, reject) => {
@@ -602,8 +689,23 @@ async function main() {
     assert(unauthorizedJoin.status === 403, `Unauthorized join/invite should be 403, got ${unauthorizedJoin.status}`);
     record("duplicate creation, existing-enterprise claim and unauthorized join rejected");
 
-    // 4. Platform admin explicit login and review actions.
+    // 3b. Unverified email claims: login is allowed, enterprise creation is
+    // rejected with a clear 403 and creates no business rows. The disposable
+    // IdP emits email_verified=false for one identity and omits the claim for
+    // the other; neither is masked with unconditional email_verified=true.
+    await assertUnverifiedIdentityBlockedFromEnterpriseCreation(
+      cdp,
+      IDENTITY_KEYS.unverified,
+      "email_verified=false",
+    );
+    await assertUnverifiedIdentityBlockedFromEnterpriseCreation(
+      cdp,
+      IDENTITY_KEYS.missingVerified,
+      "missing email_verified",
+    );
     await logout(cdp);
+
+    // 4. Platform admin explicit login and review actions.
     await loginThroughPlatformLogin(cdp, IDENTITY_KEYS.admin);
     await waitBodyIncludes(cdp, "平台总览", 30000);
     const me = await pageJson(cdp, "/api/backend/platform/admin/me");

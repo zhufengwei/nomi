@@ -1193,6 +1193,135 @@ def test_self_service_enterprise_creation_review_and_isolation(monkeypatch) -> N
         engine.dispose()
 
 
+def test_enterprise_creation_requires_verified_email_claim(monkeypatch) -> None:
+    """Missing/false email_verified blocks enterprise creation but not login."""
+
+    suffix = uuid4().hex
+    identities = {
+        "false-claim-token": VerifiedIdentity(
+            issuer="https://identity.example.test/",
+            subject=f"unverified-false-{suffix}",
+            email=f"unverified-false-{suffix}@example.test",
+            email_verified=False,
+            display_name="Unverified False",
+        ),
+        "missing-claim-token": VerifiedIdentity(
+            issuer="https://identity.example.test/",
+            subject=f"unverified-missing-{suffix}",
+            email=f"unverified-missing-{suffix}@example.test",
+            email_verified=False,
+            display_name="Unverified Missing",
+        ),
+        "no-email-token": VerifiedIdentity(
+            issuer="https://identity.example.test/",
+            subject=f"verified-without-email-{suffix}",
+            email=None,
+            email_verified=True,
+            display_name="Verified Without Email",
+        ),
+    }
+    monkeypatch.setattr(
+        "app.core.auth.verify_identity_token",
+        lambda token, _settings: identities[token],
+    )
+    engine = _engine()
+    account_ids: list[str] = []
+    enterprise_ids: list[str] = []
+    names: list[str] = []
+    try:
+        with TestClient(create_app()) as client:
+            for index, (token, identity) in enumerate(identities.items()):
+                headers = {"Authorization": f"Bearer {token}"}
+                # Login is allowed for unverified identities.
+                me = client.get("/api/v1/auth/me", headers=headers)
+                assert me.status_code == 200, me.text
+                body = me.json()
+                account_ids.append(body["id"])
+                assert body["email"] is None, body
+                assert body["email_verified"] is False, body
+                assert body["account_status"] == "active", body
+
+                enterprise_name = f"未验证邮箱企业 {suffix} {index}"
+                names.append(enterprise_name)
+                attempt = client.post(
+                    "/api/v1/workbench/enterprises",
+                    headers={**headers, "Idempotency-Key": f"unverified-{suffix}-{index}"},
+                    json=_create_payload(enterprise_name, f"9133UNV{suffix.upper()}{index}"),
+                )
+                assert attempt.status_code == 403, attempt.text
+                detail = attempt.json()["detail"]
+                assert detail["code"] == "verified_email_required", detail
+                assert "verified email" in detail["message"].lower(), detail
+                assert "sms/phone verification is not supported" in detail["message"].lower(), detail
+
+                organizations = client.get("/api/v1/workbench/organizations", headers=headers)
+                assert organizations.status_code == 200, organizations.text
+                assert organizations.json()["items"] == []
+
+            with engine.connect() as connection:
+                assert (
+                    connection.execute(
+                        text("SELECT count(*) FROM enterprise WHERE legal_name = ANY(:names)"),
+                        {"names": names},
+                    ).scalar_one()
+                    == 0
+                )
+                assert (
+                    connection.execute(
+                        text(
+                            "SELECT count(*) FROM enterprise_registration "
+                            "WHERE created_by_account_id = ANY(CAST(:ids AS uuid[]))"
+                        ),
+                        {"ids": account_ids},
+                    ).scalar_one()
+                    == 0
+                )
+                assert (
+                    connection.execute(
+                        text(
+                            "SELECT count(*) FROM enterprise_membership "
+                            "WHERE user_account_id = ANY(CAST(:ids AS uuid[]))"
+                        ),
+                        {"ids": account_ids},
+                    ).scalar_one()
+                    == 0
+                )
+                assert (
+                    connection.execute(
+                        text(
+                            "SELECT count(*) FROM enterprise_membership_event "
+                            "WHERE target_account_id = ANY(CAST(:ids AS uuid[])) "
+                            "OR actor_account_id = ANY(CAST(:ids AS uuid[]))"
+                        ),
+                        {"ids": account_ids},
+                    ).scalar_one()
+                    == 0
+                )
+                assert (
+                    connection.execute(
+                        text(
+                            "SELECT count(*) FROM platform_audit_event "
+                            "WHERE action = 'enterprise.self_registration.created' "
+                            "AND actor_account_id = ANY(CAST(:ids AS uuid[]))"
+                        ),
+                        {"ids": account_ids},
+                    ).scalar_one()
+                    == 0
+                )
+    finally:
+        with engine.begin() as connection:
+            enterprise_ids = [
+                row[0]
+                for row in connection.execute(
+                    text("SELECT id::text FROM enterprise WHERE legal_name = ANY(:names)"),
+                    {"names": names},
+                )
+            ]
+        _delete_enterprises(engine, enterprise_ids)
+        _remove_accounts(engine, account_ids)
+        engine.dispose()
+
+
 def test_concurrent_duplicate_enterprise_creation_serializes(monkeypatch) -> None:
     suffix = uuid4().hex
     accounts = {

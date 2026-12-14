@@ -67,7 +67,9 @@ def decode_identity_token(
         )
 
     email = claims.get("email")
-    if not isinstance(email, str) or not email.strip():
+    if isinstance(email, str):
+        email = email.strip() or None
+    else:
         email = None
 
     display_name = claims.get("name")

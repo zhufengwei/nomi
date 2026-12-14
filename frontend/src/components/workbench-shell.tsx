@@ -100,7 +100,7 @@ function reviewStatusLabel(status: string | null | undefined): string {
 }
 
 function NoOrganizationPanel() {
-  const { refreshOrganizations, logout } = useAuth();
+  const { account, refreshOrganizations, logout } = useAuth();
   const { message } = AntApp.useApp();
   const router = useRouter();
   const [state, setState] = useState<{ items: PendingInvitation[]; error: string; loaded: boolean }>({
@@ -239,6 +239,17 @@ function NoOrganizationPanel() {
           新注册账号可以自助创建自己的企业并成为企业所有者，也可以接受企业管理员发出的邀请。
           创建后企业资料需经平台审核（仅资料审核，非认证），审核状态不影响你登录和有限使用工作台。
         </Typography.Paragraph>
+
+        {account?.email_verified === false ? (
+          <div data-testid="unverified-email-notice" style={{ marginBottom: 16 }}>
+            <Alert
+              type="warning"
+              showIcon
+              message="当前账号未完成邮箱验证"
+              description="你可以登录并查看工作台，但暂时不能创建企业。请先在身份提供方完成邮箱验证后重新登录；本系统不支持短信或手机号验证。"
+            />
+          </div>
+        ) : null}
 
         <Space wrap style={{ marginBottom: 16 }}>
           <Button type="primary" onClick={openCreate} data-testid="create-enterprise-button">

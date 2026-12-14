@@ -4,17 +4,24 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
+import { NOMI_ACCESS_TOKEN_CLAIMS_SCRIPT } from "./logto-access-token-claims.mjs";
+
 /**
  * Provisions the isolated Logto development tenant for NOMI:
  *
  *   1. creates (or reuses) the NOMI API resource that issues JWT access tokens;
  *   2. creates (or reuses) the NOMI single-page application used by Next.js;
- *   3. registers the login / logout redirect URIs on that application.
+ *   3. registers the login / logout redirect URIs on that application;
+ *   4. configures the Logto API access-token Custom JWT claims so verified
+ *      email/name claims are signed into the NOMI API access token.
  *
  * It drives the Logto Admin Console in a headless Chrome because Logto has no
  * CLI or bootstrap API for applications/resources: the Management API itself
- * requires an M2M token that can only be created from the console. Everything
- * runs against the local development stack; no production resource is touched.
+ * requires an M2M token that can only be created from the console. The JWT
+ * customizer is written through the tenant Management API using the console's
+ * own authenticated session token (never logged or persisted by this script).
+ * Everything runs against the local development stack; no production resource
+ * is touched.
  *
  * Usage (admin password comes from the environment and is never logged):
  *   LOGTO_ADMIN_PASSWORD=... node scripts/provision-logto.mjs
@@ -175,6 +182,72 @@ async function ensureApiResource(cdp) {
   console.log(`Created API resource: ${resourceIndicator}`);
 }
 
+async function ensureApiAccessTokenClaims(cdp) {
+  // The console's Logto SDK stores its Management API access token map in
+  // localStorage under `logto:<appId>:accessToken`. Navigating to the API
+  // resources page makes the console call the Management API and populate it.
+  await cdp.send("Page.navigate", { url: `${adminEndpoint}/console/api-resources` });
+  await waitFor(
+    () => cdp.evaluate(`document.body.textContent.includes(${JSON.stringify(resourceName)})`),
+    "api resources list before custom claims",
+    40000,
+  );
+  const managementToken = await waitFor(async () => {
+    const raw = await cdp.evaluate("localStorage.getItem('logto:admin-console:accessToken')");
+    if (!raw) return false;
+    try {
+      const map = JSON.parse(raw);
+      const entry = Object.entries(map).find(
+        ([key]) => key.includes("@https://default.logto.app/api"),
+      );
+      const value = entry?.[1];
+      const token = typeof value === "string" ? value : value?.token;
+      return typeof token === "string" && token.length > 0 ? token : false;
+    } catch {
+      return false;
+    }
+  }, "console Management API access token", 20000);
+
+  const payload = {
+    script: NOMI_ACCESS_TOKEN_CLAIMS_SCRIPT,
+    blockIssuanceOnError: true,
+  };
+  const headers = {
+    Authorization: `Bearer ${managementToken}`,
+    "Content-Type": "application/json",
+  };
+  const put = await fetch(`${endpoint}/api/configs/jwt-customizer/access-token`, {
+    method: "PUT",
+    headers,
+    body: JSON.stringify(payload),
+  });
+  if (!put.ok) {
+    throw new Error(
+      `failed to configure API access-token custom claims: HTTP ${put.status} ${await put.text()}`,
+    );
+  }
+  const saved = await put.json();
+  if (saved?.script !== payload.script || saved?.blockIssuanceOnError !== true) {
+    throw new Error("API access-token custom claims response did not match the requested script");
+  }
+
+  const verify = await fetch(`${endpoint}/api/configs/jwt-customizer/access-token`, {
+    headers: { Authorization: `Bearer ${managementToken}` },
+  });
+  if (!verify.ok) {
+    throw new Error(
+      `failed to read back API access-token custom claims: HTTP ${verify.status} ${await verify.text()}`,
+    );
+  }
+  const persisted = await verify.json();
+  if (persisted?.script !== payload.script || persisted?.blockIssuanceOnError !== true) {
+    throw new Error("API access-token custom claims did not persist");
+  }
+  console.log(
+    "Configured API access-token Custom JWT claims: email, email_verified, name (block issuance on error)",
+  );
+}
+
 async function createApplication(cdp) {
   await cdp.send("Page.navigate", { url: `${adminEndpoint}/console/applications` });
   await waitFor(() => cdp.evaluate("document.body.innerText.includes('My apps')"), "applications page");
@@ -332,7 +405,19 @@ async function ensureRole(cdp) {
     await fillInput(cdp, "description", "NOMI API user");
     await sleep(300);
     if (!(await clickByText(cdp, "Create role"))) throw new Error("create role button not found");
-    await waitFor(async () => (await cdp.evaluate("location.pathname")) === "/console/roles" || Boolean(await roleHref(cdp)), "role created");
+    await waitFor(
+      async () => {
+        const path = await cdp.evaluate("location.pathname");
+        const onRolePage =
+          path === "/console/roles" ||
+          (/^\/console\/roles\/[^/]+/.test(path) && !path.endsWith("/create"));
+        const skipVisible = await cdp.evaluate(
+          "Array.from(document.querySelectorAll('button')).some((item) => (item.innerText || '').trim() === 'Skip for now')",
+        );
+        return onRolePage || skipVisible;
+      },
+      "role created",
+    );
     await sleep(1500);
     const skip = await cdp.evaluate(`(() => {
       const button = Array.from(document.querySelectorAll('button')).find((item) => (item.innerText || '').trim() === 'Skip for now');
@@ -495,6 +580,7 @@ async function main() {
   await ensureApiResource(cdp);
   const resourceId = await ensureDefaultApiResource(cdp);
   await ensureApiPermission(cdp, resourceId);
+  await ensureApiAccessTokenClaims(cdp);
   const appId = await createApplication(cdp);
   await configureApplication(cdp, appId);
   await ensureEmailConnector(cdp);

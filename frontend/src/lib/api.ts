@@ -62,9 +62,21 @@ export function apiErrorServerDetail(error: unknown): string | null {
   return null;
 }
 
+function apiErrorDetailCode(error: ApiError): string | null {
+  const detail = error.detail;
+  if (detail && typeof detail === "object" && "code" in detail) {
+    const code = (detail as { code: unknown }).code;
+    return typeof code === "string" ? code : null;
+  }
+  return null;
+}
+
 export function apiErrorMessage(error: unknown): string {
   if (error instanceof ApiError) {
     if (error.status === 401) return "登录状态已失效，请重新登录。";
+    if (error.status === 403 && apiErrorDetailCode(error) === "verified_email_required") {
+      return "当前账号未完成邮箱验证，暂时不能创建企业。请先在身份提供方完成邮箱验证并重新登录；本系统不支持短信或手机号验证。";
+    }
     if (error.status === 403) return "当前账号没有执行此操作的权限。";
     if (error.status === 409) return "资料已发生变化或当前状态不允许此操作，请刷新后重试。";
     if (typeof error.detail === "string") return error.detail;

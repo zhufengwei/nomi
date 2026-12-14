@@ -34,7 +34,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import get_current_account
+from app.core.auth import get_account_with_verified_email, get_current_account
 from app.core.enterprise_access import find_active_enterprise_membership_role
 from app.db.session import get_db_session
 
@@ -210,10 +210,15 @@ async def create_self_service_enterprise(
     request: Request,
     response: Response,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    account: Annotated[dict[str, Any], Depends(get_account_with_verified_email)],
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict[str, Any]:
-    """Create a new enterprise and make the caller its initial owner atomically."""
+    """Create a new enterprise and make the caller its initial owner atomically.
+
+    Requires a signed access-token identity claim with ``email_verified=true``
+    and a non-empty ``email``. Missing/false claims are rejected with 403
+    before any database transaction starts.
+    """
     if idempotency_key is not None:
         idempotency_key = idempotency_key.strip()
         if not idempotency_key or len(idempotency_key) > 160 or not re.fullmatch(

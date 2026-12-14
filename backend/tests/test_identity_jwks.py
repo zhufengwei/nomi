@@ -61,19 +61,24 @@ def make_signed_token(
     audience: str,
     subject: str,
     algorithm: str = "RS256",
+    email_verified: bool | None = True,
+    include_email: bool = True,
 ) -> str:
     now = datetime.now(UTC)
+    claims = {
+        "iss": issuer,
+        "aud": audience,
+        "sub": subject,
+        "iat": now,
+        "exp": now + timedelta(minutes=5),
+        "name": "Live JWKS CI User",
+    }
+    if include_email:
+        claims["email"] = f"{subject}@example.test"
+    if email_verified is not None:
+        claims["email_verified"] = email_verified
     return jwt.encode(
-        {
-            "iss": issuer,
-            "aud": audience,
-            "sub": subject,
-            "iat": now,
-            "exp": now + timedelta(minutes=5),
-            "email": f"{subject}@example.test",
-            "email_verified": True,
-            "name": "Live JWKS CI User",
-        },
+        claims,
         private_key,
         algorithm=algorithm,
         headers={"kid": kid},
@@ -205,6 +210,156 @@ def test_auth_me_uses_real_ephemeral_jwks_signature_issuer_and_audience() -> Non
                             "subject": subject,
                             "concurrent_subject": concurrent_subject,
                         },
+                    )
+            finally:
+                engine.dispose()
+
+
+def test_enterprise_creation_rejects_missing_or_false_email_verified_jwks_tokens() -> None:
+    # Real signed JWKS tokens that model a real Logto tenant without (or with a
+    # broken) API Custom JWT claims script: email present with email_verified
+    # false, email present without email_verified, and Logto's default access
+    # token with neither claim. Login must stay allowed; enterprise creation
+    # must return a clear 403 and leave no enterprise/membership/registration.
+    signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    kid = f"nomi-claims-ci-{uuid4().hex}"
+    issuer = f"http://127.0.0.1/claims-test-issuer/{uuid4().hex}"
+    audience = f"nomi-api-claims-{uuid4().hex}"
+    provider_id = f"nomi_claims_ci_{uuid4().hex}"
+    suffix = uuid4().hex
+    subjects = {
+        "false": f"claims-false-{suffix}",
+        "missing-claim": f"claims-missing-{suffix}",
+        "default-token": f"claims-default-{suffix}",
+    }
+
+    with local_jwks_server(signing_key.public_key(), kid) as jwks_url:
+        settings = Settings(
+            _env_file=None,
+            database_url=get_settings().database_url,
+            oidc_provider_id=provider_id,
+            oidc_issuer=issuer,
+            oidc_audience=audience,
+            oidc_jwks_url=jwks_url,
+        )
+        app = create_app()
+        app.dependency_overrides[get_settings] = lambda: settings
+        token_cases = {
+            "false": (subjects["false"], {"email_verified": False, "include_email": True}),
+            "missing-claim": (
+                subjects["missing-claim"],
+                {"email_verified": None, "include_email": True},
+            ),
+            "default-token": (
+                subjects["default-token"],
+                {"email_verified": None, "include_email": False},
+            ),
+        }
+        tokens = {
+            label: make_signed_token(
+                signing_key,
+                kid=kid,
+                issuer=issuer,
+                audience=audience,
+                subject=subject,
+                **options,
+            )
+            for label, (subject, options) in token_cases.items()
+        }
+        enterprise_names: list[str] = []
+        account_ids: list[str] = []
+        try:
+            with TestClient(app) as client:
+                for index, (label, token) in enumerate(tokens.items()):
+                    headers = {"Authorization": f"Bearer {token}"}
+                    me = client.get("/api/v1/auth/me", headers=headers)
+                    assert me.status_code == 200, me.text
+                    body = me.json()
+                    account_ids.append(body["id"])
+                    assert body["email"] is None, (label, body)
+                    assert body["email_verified"] is False, (label, body)
+
+                    name = f"JWKS 未验证企业 {suffix} {index}"
+                    enterprise_names.append(name)
+                    created = client.post(
+                        "/api/v1/workbench/enterprises",
+                        headers={**headers, "Idempotency-Key": f"jwks-{suffix}-{index}"},
+                        json={
+                            "legal_name": name,
+                            "country_code": "CN",
+                            "registration_authority": "CN-SAMR",
+                            "registration_number": f"9133JWK{suffix.upper()}{index}",
+                        },
+                    )
+                    assert created.status_code == 403, (label, created.text)
+                    detail = created.json()["detail"]
+                    assert detail["code"] == "verified_email_required", (label, detail)
+                    assert "sms/phone verification is not supported" in detail["message"].lower()
+
+            engine = create_engine(settings.database_url.replace("+asyncpg", "+psycopg"))
+            try:
+                with engine.connect() as connection:
+                    assert (
+                        connection.execute(
+                            text("SELECT count(*) FROM enterprise WHERE legal_name = ANY(:names)"),
+                            {"names": enterprise_names},
+                        ).scalar_one()
+                        == 0
+                    )
+                    for table, column in (
+                        ("enterprise_registration", "created_by_account_id"),
+                        ("enterprise_membership", "user_account_id"),
+                        ("enterprise_membership_event", "target_account_id"),
+                        ("platform_audit_event", "actor_account_id"),
+                    ):
+                        assert (
+                            connection.execute(
+                                text(
+                                    f"SELECT count(*) FROM {table} "
+                                    f"WHERE {column} = ANY(CAST(:ids AS uuid[]))"
+                                ),
+                                {"ids": account_ids},
+                            ).scalar_one()
+                            == 0
+                        ), table
+            finally:
+                engine.dispose()
+        finally:
+            app.dependency_overrides.clear()
+            engine = create_engine(settings.database_url.replace("+asyncpg", "+psycopg"))
+            try:
+                with engine.begin() as connection:
+                    leaked_enterprises = [
+                        row[0]
+                        for row in connection.execute(
+                            text("SELECT id::text FROM enterprise WHERE legal_name = ANY(:names)"),
+                            {"names": enterprise_names},
+                        )
+                    ]
+                    for enterprise_id in leaked_enterprises:
+                        for table in (
+                            "enterprise_registration",
+                            "enterprise_membership_event",
+                            "enterprise_membership",
+                        ):
+                            connection.execute(
+                                text(
+                                    f"DELETE FROM {table} "
+                                    "WHERE enterprise_id = CAST(:id AS uuid)"
+                                ),
+                                {"id": enterprise_id},
+                            )
+                        connection.execute(
+                            text("DELETE FROM enterprise WHERE id = CAST(:id AS uuid)"),
+                            {"id": enterprise_id},
+                        )
+                    connection.execute(
+                        text(
+                            "DELETE FROM user_account "
+                            "WHERE identity_provider = :provider_id "
+                            "AND subject_id = ANY(:subjects)"
+                        ),
+                        {"provider_id": provider_id, "subjects": list(subjects.values())},
                     )
             finally:
                 engine.dispose()
