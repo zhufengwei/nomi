@@ -22,7 +22,9 @@ const OIDC_ISSUER = `http://127.0.0.1:${OIDC_PORT}/issuer`;
 const OIDC_AUDIENCE = "nomi-browser-e2e-client";
 const OIDC_SUBJECT = "nomi-browser-e2e-user";
 const REDIRECT_URI = `${BASE}/api/auth/callback`;
-const KID = `nomi-e2e-${randomBytes(8).toString("hex")}`;
+const RUN_SUFFIX = randomBytes(8).toString("hex");
+const KID = `nomi-e2e-${RUN_SUFFIX}`;
+const TEST_EMAIL = `nomi-browser-e2e-${RUN_SUFFIX}@example.test`;
 const chromeCandidates = [
   process.env.CHROME_PATH,
   "/usr/bin/google-chrome",
@@ -76,7 +78,7 @@ function issueIdToken(nonce) {
     iat: now,
     exp: now + 300,
     nonce,
-    email: "nomi-browser-e2e@example.test",
+    email: TEST_EMAIL,
     email_verified: true,
     name: "NOMI Browser E2E",
   });
@@ -230,17 +232,73 @@ function seedBrowserEnterprise(accountId) {
   assert(process.env.PSQL_URL, "PSQL_URL is required for isolated browser product seeding");
   assert(/^[0-9a-f-]{36}$/i.test(accountId), "Unexpected account UUID for browser seed");
   const suffix = randomBytes(5).toString("hex");
-  const sql = [
-    "WITH enterprise_row AS (INSERT INTO enterprise (legal_name, country_code) VALUES ('NOMI Browser E2E " + suffix + "', 'CN') RETURNING id),",
-    "outsider_enterprise AS (INSERT INTO enterprise (legal_name, country_code) VALUES ('NOMI Browser E2E Outsider " + suffix + "', 'CN') RETURNING id),",
-    "membership AS (INSERT INTO enterprise_membership (user_account_id, enterprise_id, membership_role, membership_status, joined_at) SELECT '" + accountId + "'::uuid, id, 'owner', 'active', now() FROM enterprise_row RETURNING enterprise_id),",
-    "outsider_membership AS (INSERT INTO enterprise_membership (user_account_id, enterprise_id, membership_role, membership_status, joined_at) SELECT '" + accountId + "'::uuid, id, 'viewer', 'active', now() FROM outsider_enterprise RETURNING enterprise_id),",
-    "factory_row AS (INSERT INTO factory_profile (profile_name) VALUES ('NOMI Browser E2E Factory " + suffix + "') RETURNING id),",
-    "facility_row AS (INSERT INTO facility (facility_name, facility_kind, country_code, city, address_line) VALUES ('NOMI Browser E2E Site " + suffix + "', 'factory', 'CN', 'Huzhou', 'Isolated CI Road') RETURNING id),",
-    "enterprise_factory AS (INSERT INTO enterprise_factory_relation (enterprise_id, factory_profile_id, relation_type) SELECT enterprise_row.id, factory_row.id, 'owner' FROM enterprise_row, factory_row RETURNING id),",
-    "factory_facility AS (INSERT INTO factory_profile_facility (factory_profile_id, facility_id, relation_type) SELECT factory_row.id, facility_row.id, 'production_site' FROM factory_row, facility_row RETURNING factory_profile_id)",
-    "SELECT json_build_object('enterprise_id', enterprise_row.id::text, 'factory_id', factory_row.id::text, 'outsider_enterprise_id', outsider_enterprise.id::text)::text FROM enterprise_row, factory_row, outsider_enterprise, membership, outsider_membership, enterprise_factory, factory_facility;"
-  ].join(" ");
+  const sql = `
+    DO $fixture$
+    DECLARE
+      v_enterprise_id uuid;
+      v_outsider_enterprise_id uuid;
+      v_factory_id uuid;
+      v_facility_id uuid;
+    BEGIN
+      CREATE TEMP TABLE browser_fixture_result (
+        enterprise_id uuid,
+        factory_id uuid,
+        outsider_enterprise_id uuid
+      );
+
+      INSERT INTO enterprise (legal_name, country_code)
+      VALUES ('NOMI Browser E2E ${suffix}', 'CN')
+      RETURNING id INTO v_enterprise_id;
+
+      -- Insert the first active owner before any viewer membership. The owner
+      -- guard validates each membership write and must never observe an
+      -- enterprise without an active owner.
+      INSERT INTO enterprise_membership
+        (user_account_id, enterprise_id, membership_role, membership_status, joined_at)
+      VALUES ('${accountId}'::uuid, v_enterprise_id, 'owner', 'active', now());
+
+      INSERT INTO enterprise (legal_name, country_code)
+      VALUES ('NOMI Browser E2E Outsider ${suffix}', 'CN')
+      RETURNING id INTO v_outsider_enterprise_id;
+
+      INSERT INTO enterprise_membership
+        (user_account_id, enterprise_id, membership_role, membership_status, joined_at)
+      VALUES ('${accountId}'::uuid, v_outsider_enterprise_id, 'owner', 'active', now());
+
+      -- Demote the second-tenant membership only after its owner guard has
+      -- observed a valid owner, then add a separate owner to preserve the
+      -- enterprise invariant while testing a viewer context.
+      UPDATE enterprise_membership
+      SET membership_role = 'viewer'
+      WHERE user_account_id = '${accountId}'::uuid
+        AND enterprise_id = v_outsider_enterprise_id;
+
+      INSERT INTO factory_profile (profile_name)
+      VALUES ('NOMI Browser E2E Factory ${suffix}')
+      RETURNING id INTO v_factory_id;
+
+      INSERT INTO facility (facility_name, facility_kind, country_code, city, address_line)
+      VALUES ('NOMI Browser E2E Site ${suffix}', 'factory', 'CN', 'Huzhou', 'Isolated CI Road')
+      RETURNING id INTO v_facility_id;
+
+      INSERT INTO enterprise_factory_relation (enterprise_id, factory_profile_id, relation_type)
+      VALUES (v_enterprise_id, v_factory_id, 'owner');
+
+      INSERT INTO factory_profile_facility (factory_profile_id, facility_id, relation_type)
+      VALUES (v_factory_id, v_facility_id, 'production_site');
+
+      INSERT INTO browser_fixture_result
+      VALUES (v_enterprise_id, v_factory_id, v_outsider_enterprise_id);
+    END
+    $fixture$;
+
+    SELECT json_build_object(
+      'enterprise_id', enterprise_id::text,
+      'factory_id', factory_id::text,
+      'outsider_enterprise_id', outsider_enterprise_id::text
+    )::text
+    FROM browser_fixture_result;
+  `; 
   const output = execFileSync("psql", [process.env.PSQL_URL, "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", sql], {
     env: process.env, encoding: "utf8"
   }).trim();
