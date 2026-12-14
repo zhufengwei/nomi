@@ -13,7 +13,7 @@ import { ProductAttributeTemplate } from "@/components/product-attribute-templat
 import { ProductCategorySelect } from "@/components/product-category-select";
 import { ProductMaterialEditor, type MaterialDraft } from "@/components/product-material-editor";
 import { ProductProcessRoute } from "@/components/product-process-route";
-import { buildProductCreatePayload, buildProductUpdatePayload } from "@/lib/product-save-payload";
+import { buildProductCreatePayload, buildProductUpdatePayload, productBasicsEditBlockReason } from "@/lib/product-save-payload";
 import {
   PARTNER_RELATION_NOTICE,
   RELATION_TYPE_NOTICE,
@@ -525,16 +525,16 @@ export default function ProductsPage() {
   }
 
   async function saveProductBasics() {
-    if (!selectedEnterpriseId || editContextEnterpriseId !== selectedEnterpriseId || !detail || !editName.trim()) {
-      message.warning("产品名称不能为空");
-      return;
-    }
-    if (!editCategoryCode && !editCategory.trim()) {
-      message.warning("请选择 NOMI 主分类，或保留企业自定义分类");
-      return;
-    }
-    if (editCategoryCode && !canPersistCategory(taxonomy.source)) {
-      message.warning(categoryPersistBlockReason(taxonomy.source));
+    if (!selectedEnterpriseId || editContextEnterpriseId !== selectedEnterpriseId || !detail) return;
+    // D-8：与新建保持一致，分类为空不阻断基本资料保存；仅拦截空白名称与
+    // 不可写入的平台分类（契约样例/尚未发布）。
+    const blockReason = productBasicsEditBlockReason({
+      productName: editName,
+      categoryCode: editCategoryCode,
+      taxonomySource: taxonomy.source,
+    });
+    if (blockReason) {
+      message.warning(blockReason);
       return;
     }
     // UI-RV-02：选 NOMI 分类保存会替换企业原分类（后端先 DELETE 再写入），必须显式确认。

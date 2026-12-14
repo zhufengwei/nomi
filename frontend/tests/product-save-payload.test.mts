@@ -8,6 +8,7 @@ import {
   LOCAL_DRAFT_ONLY_FIELDS,
   buildProductCreatePayload,
   buildProductUpdatePayload,
+  productBasicsEditBlockReason,
   sanitizeRevisionProductRows,
 } from "../src/lib/product-save-payload.ts";
 
@@ -190,4 +191,37 @@ test("入库快照清洗：code 为空串（表单默认值）按企业自定义
   const cleaned = sanitizeRevisionProductRows([{ product_name: "P", category_code: "", category_name: "家居与收纳" }]);
   assert.equal(cleaned[0].category_name, "家居与收纳");
   assert.equal(cleaned[0].category_code, null);
+});
+
+test("编辑基本资料门禁：未设置任何分类时允许保存（与新建一致，D-8）", () => {
+  for (const taxonomySource of ["not_published", "contract_fixture", "api"] as const) {
+    assert.equal(
+      productBasicsEditBlockReason({ productName: "NOMI Browser Product Updated", categoryCode: null, taxonomySource }),
+      null,
+      `taxonomySource=${taxonomySource} 时分类为空不得阻断基本资料更新`,
+    );
+  }
+  // 空字符串 code 同样视为未选择
+  assert.equal(
+    productBasicsEditBlockReason({ productName: "P", categoryCode: "", taxonomySource: "not_published" }),
+    null,
+  );
+});
+
+test("编辑基本资料门禁：空白产品名称仍被拒绝", () => {
+  assert.equal(
+    productBasicsEditBlockReason({ productName: "   ", categoryCode: null, taxonomySource: "api" }),
+    "产品名称不能为空",
+  );
+});
+
+test("编辑基本资料门禁：显式选择不可写入的平台分类仍被拒绝（样例/未发布）", () => {
+  for (const taxonomySource of ["not_published", "contract_fixture"] as const) {
+    const reason = productBasicsEditBlockReason({ productName: "P", categoryCode: "N06-02-01", taxonomySource });
+    assert.ok(reason && reason.length > 0, `taxonomySource=${taxonomySource} 必须给出拒绝原因`);
+  }
+  assert.equal(
+    productBasicsEditBlockReason({ productName: "P", categoryCode: "N06-02-01", taxonomySource: "api" }),
+    null,
+  );
 });

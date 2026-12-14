@@ -330,6 +330,74 @@ async function fillInput(cdp, selector, value) {
   assert(await cdp.evaluate(expression), "Could not fill input: " + selector);
 }
 
+/**
+ * 记录浏览器内对 `PUT /api/backend/workbench/products/{id}`（基本资料更新）的请求结果。
+ * 仅记录阶段、方法、状态码与脱敏后的响应结构（字段名 / 错误码 / 校验字段名），
+ * 绝不记录 Authorization、cookie、token 或用户数据。
+ */
+async function installProductUpdateRecorder(cdp) {
+  const installed = await cdp.evaluate(`(() => {
+    const state = { requests: [] };
+    const originalFetch = window.fetch.bind(window);
+    const sanitizeResponse = (body) => {
+      if (body === null || body === undefined) return { kind: "empty" };
+      if (typeof body !== "object") return { kind: typeof body, length: String(body).length };
+      if (Array.isArray(body)) return { kind: "array", length: body.length };
+      const keys = Object.keys(body).sort().slice(0, 24);
+      const detail = body.detail;
+      let error = null;
+      if (typeof detail === "string") {
+        error = { code: null, message: detail.slice(0, 200) };
+      } else if (detail && typeof detail === "object" && !Array.isArray(detail)) {
+        error = {
+          code: typeof detail.code === "string" ? detail.code.slice(0, 80) : null,
+          message: typeof detail.message === "string" ? detail.message.slice(0, 200) : null,
+          keys: Object.keys(detail).sort().slice(0, 12),
+        };
+      } else if (Array.isArray(detail)) {
+        error = {
+          code: "validation_error",
+          fields: detail.map((item) => (
+            item && typeof item === "object" && Array.isArray(item.loc) && item.loc.length
+              ? String(item.loc[item.loc.length - 1]).slice(0, 60)
+              : "unknown"
+          )).slice(0, 12),
+        };
+      }
+      return { kind: "object", keys, error };
+    };
+    window.fetch = async (input, init = {}) => {
+      const rawUrl = typeof input === "string" ? input : (input && input.url) || "";
+      const method = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
+      let pathname = "";
+      try { pathname = new URL(rawUrl, window.location.origin).pathname; } catch { pathname = ""; }
+      const isProductBasicsUpdate = method === "PUT"
+        && pathname.startsWith("/api/backend/workbench/products/")
+        && pathname.split("/").length === 6;
+      if (!isProductBasicsUpdate) return originalFetch(input, init);
+      let response;
+      try {
+        response = await originalFetch(input, init);
+      } catch (error) {
+        state.requests.push({ stage: "bff", method, productUpdate: true, status: null, networkError: String((error && error.name) || "fetch_failed") });
+        throw error;
+      }
+      let responseBody = null;
+      try {
+        const text = await response.clone().text();
+        try { responseBody = JSON.parse(text); } catch { responseBody = text.slice(0, 120); }
+      } catch { responseBody = null; }
+      const entry = { stage: "bff", method, productUpdate: true, status: response.status, ok: response.ok, response: sanitizeResponse(responseBody) };
+      state.requests.push(entry);
+      console.log("[browser] product basics PUT diagnostic", JSON.stringify(entry));
+      return response;
+    };
+    window.__nomiProductUpdateRecorder = state;
+    return true;
+  })()`);
+  assert(installed, "Could not install product update diagnostics recorder");
+}
+
 async function chooseSelectOption(cdp, fieldLabel, optionText) {
   const openExpression = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.getClientRects().length > 0 && item.innerText.includes('新建产品档案')); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes(" + JSON.stringify(fieldLabel) + ")); const select = field?.querySelector('.ant-select:not(.ant-select-disabled)'); if (!select) return false; const target = select.querySelector('.ant-select-content') || select; target.dispatchEvent(new MouseEvent('mousedown', {bubbles:true, cancelable:true, view:window})); target.click(); return true; })()";
   const opened = await cdp.evaluate(openExpression);
@@ -535,15 +603,28 @@ async function main() {
     const updatedProductName = productName + " Updated";
     const setUpdatedName = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.innerText.includes('编辑产品基本资料')); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes('产品名称')); const input = field?.querySelector('input'); if (!input) return false; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, " + JSON.stringify(updatedProductName) + "); input.dispatchEvent(new Event('input',{bubbles:true})); input.dispatchEvent(new Event('change',{bubbles:true})); return true; })()";
     assert(await cdp.evaluate(setUpdatedName), "Product edit name field was not available");
+    await installProductUpdateRecorder(cdp);
     await clickButtonText(cdp, "保存", ".ant-modal");
-    const updatedDetail = await waitFor(async () => cdp.evaluate("(async () => { const r = await fetch(" + JSON.stringify(detailUrl) + ", {cache:'no-store'}); if (!r.ok) return null; const body = await r.json(); return body.product_name === " + JSON.stringify(updatedProductName) + " ? body : null; })()"), "updated product persisted");
+    const updatedDetail = await waitFor(async () => cdp.evaluate("(async () => { const r = await fetch(" + JSON.stringify(detailUrl) + ", {cache:'no-store'}); if (!r.ok) return null; const body = await r.json(); return body.product_name === " + JSON.stringify(updatedProductName) + " ? body : null; })()"), "updated product persisted").catch(async (error) => {
+      // 脱敏诊断：定位失败阶段（前端校验未发请求 / BFF 非 2xx / 已 2xx 但读回未变更）。
+      const diagnostic = await cdp.evaluate("(async () => { const visible = (item) => item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden'; const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.innerText.includes('编辑产品基本资料') && visible(item)); const state = { productUpdateRequests: (window.__nomiProductUpdateRecorder && window.__nomiProductUpdateRecorder.requests) || [], editModalVisible: Boolean(modal), visibleMessages: Array.from(document.querySelectorAll('.ant-message-notice-content')).filter(visible).map((item) => item.innerText.trim().slice(0, 160)), visibleAlerts: Array.from(document.querySelectorAll('.ant-alert')).filter(visible).map((item) => item.innerText.trim().slice(0, 160)) }; const r = await fetch(" + JSON.stringify(detailUrl) + ", {cache:'no-store'}); let body = null; try { body = await r.json(); } catch {} state.detailReadbackStatus = r.status; state.detailReadbackKeys = body && typeof body === 'object' ? Object.keys(body).sort().slice(0, 24) : []; state.updatedNamePersisted = Boolean(body && body.product_name === " + JSON.stringify(updatedProductName) + "); return state; })()");
+      throw new Error(error.message + "; product-update diagnostic=" + JSON.stringify(diagnostic));
+    });
     assert(updatedDetail.models?.[0]?.variants?.[0]?.specifications?.[0]?.attribute_value === "10", "Product update unexpectedly lost model specifications");
+    const recordedProductUpdates = await cdp.evaluate("(window.__nomiProductUpdateRecorder && window.__nomiProductUpdateRecorder.requests) || []");
+    console.log("[browser] product basics PUT diagnostic", JSON.stringify(recordedProductUpdates));
+    assert(recordedProductUpdates.some((entry) => entry.method === "PUT" && entry.status === 200 && entry.ok === true), "Product basics update was not observed as an HTTP 200 PUT through the BFF");
 
     const outsiderList = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + "), {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
     assert(outsiderList.status === 200, "Authorized second-tenant list returned " + outsiderList.status);
     assert(Array.isArray(outsiderList.body.items) && outsiderList.body.items.length === 0, "Second tenant could enumerate another enterprise product");
     const outsiderDetail = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products/" + product.product_id + "?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + "), {cache:'no-store'}); return {status:r.status}; })()");
     assert(outsiderDetail.status === 404, "Cross-enterprise product detail should be hidden, got " + outsiderDetail.status);
+    const outsiderUpdate = await cdp.evaluate("(async () => { const r = await fetch(" + JSON.stringify("/api/backend/workbench/products/" + product.product_id) + ", {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({enterprise_id:" + JSON.stringify(seeded.outsider_enterprise_id) + ", product_name:" + JSON.stringify(updatedProductName + " Outsider") + ", category_name:null, description:null, material:null, brand_name:null})}); return {status:r.status}; })()");
+    assert(outsiderUpdate.status === 403 || outsiderUpdate.status === 404, "Cross-enterprise product update should be denied, got " + outsiderUpdate.status);
+    const afterOutsiderUpdate = await cdp.evaluate("(async () => { const r = await fetch(" + JSON.stringify(detailUrl) + ", {cache:'no-store'}); if (!r.ok) return null; const body = await r.json(); return { nameMatches: body.product_name === " + JSON.stringify(updatedProductName) + ", modelCode: body.models?.[0]?.model_code, variantCode: body.models?.[0]?.variants?.[0]?.variant_code, specValue: body.models?.[0]?.variants?.[0]?.specifications?.[0]?.attribute_value }; })()");
+    assert(afterOutsiderUpdate?.nameMatches === true, "Denied cross-enterprise update unexpectedly changed the product name");
+    assert(afterOutsiderUpdate?.modelCode === "BROWSER-MODEL-01" && afterOutsiderUpdate?.variantCode === "BROWSER-VARIANT-10" && afterOutsiderUpdate?.specValue === "10", "Model/variant/spec data changed after denied cross-enterprise update attempt");
     console.log("[browser] product UI CRUD, model/variant/spec persistence and cross-enterprise denial passed");
 
     const cookies = await cdp.send("Network.getAllCookies");
@@ -566,6 +647,7 @@ async function main() {
         "browser persists and reads back model, variant and specification data",
         "browser updates product basics without losing saved model specifications",
         "cross-enterprise product list and detail requests are denied",
+        "cross-enterprise product update request is denied and leaves product unchanged",
       ],
       accountEmail: session.body.account.email,
       organizationCount: organizations.body.items.length,

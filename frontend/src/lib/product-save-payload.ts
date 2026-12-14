@@ -17,6 +17,11 @@ import {
   buildFactoryProductRelation,
   isProductionRelationType,
 } from "./product-production-relation.ts";
+import {
+  canPersistCategory,
+  categoryPersistBlockReason,
+  type CategorySourceKind,
+} from "./product-taxonomy.ts";
 
 /**
  * F-04：后端 `create_product` / `update_product` 的 `_get_or_create_category` 会按
@@ -123,6 +128,30 @@ export function buildProductCreatePayload(draft: ProductSaveDraft): ProductSaveP
 /** 编辑产品基本资料：既有契约不接收 `factory_relations`，不擅自新增。 */
 export function buildProductUpdatePayload(draft: ProductSaveDraft): ProductSavePayload {
   return envelope(baseBody(draft));
+}
+
+export interface ProductBasicsEditValidation {
+  productName: string;
+  /** 本次表单选中的 NOMI 平台主分类编码；未选为 null/空。 */
+  categoryCode?: string | null;
+  taxonomySource: CategorySourceKind;
+}
+
+/**
+ * 编辑产品基本资料的前台保存门禁。
+ *
+ * D-8：分类不可用不得阻断企业维护产品档案 —— 新建流程允许「不填分类先建档案」
+ * （见 products/page.tsx `createProduct`），编辑流程必须一致：
+ * - 分类是可选信息，企业自定义分类为空、且未选平台分类时仍允许保存名称/材质/品牌/描述；
+ * - 只有显式选中了平台分类但该分类数据源不可写入（契约样例/尚未发布）时才拒绝；
+ * - 产品名称仍为必填。
+ */
+export function productBasicsEditBlockReason(input: ProductBasicsEditValidation): string | null {
+  if (!input.productName.trim()) return "产品名称不能为空";
+  if (input.categoryCode && !canPersistCategory(input.taxonomySource)) {
+    return categoryPersistBlockReason(input.taxonomySource);
+  }
+  return null;
 }
 
 /** 入库申请 revision 快照里的一行产品；只声明清洗需要的三个字段。 */
