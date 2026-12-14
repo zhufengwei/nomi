@@ -327,9 +327,13 @@ async function fillInput(cdp, selector, value) {
 }
 
 async function chooseSelectOption(cdp, fieldLabel, optionText) {
-  const openExpression = "(() => { const field = Array.from(document.querySelectorAll('.ant-modal .invite-field')).find((item) => item.innerText.includes(" + JSON.stringify(fieldLabel) + ")); const selector = field?.querySelector('.ant-select-selector'); if (!selector) return false; selector.click(); return true; })()";
-  assert(await cdp.evaluate(openExpression), "Could not open select for " + fieldLabel);
-  const chosen = await waitFor(async () => cdp.evaluate("(() => { const option = Array.from(document.querySelectorAll('.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option')).find((item) => item.innerText.includes(" + JSON.stringify(optionText) + ")); if (!option) return false; option.click(); return true; })()"), "select option " + optionText, 10000);
+  const openExpression = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.getClientRects().length > 0 && item.innerText.includes('新建产品档案')); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes(" + JSON.stringify(fieldLabel) + ")); const selector = field?.querySelector('.ant-select-selector'); if (!selector) return false; selector.click(); return true; })()";
+  const opened = await cdp.evaluate(openExpression);
+  if (!opened) {
+    const diagnostic = await cdp.evaluate("(() => { const modals = Array.from(document.querySelectorAll('.ant-modal')).map((item) => ({visible: item.getClientRects().length > 0, text: item.innerText.slice(0, 500), fields: Array.from(item.querySelectorAll('.invite-field')).map((field) => ({text: field.innerText, hasSelect: Boolean(field.querySelector('.ant-select-selector'))}))})); return modals; })()");
+    throw new Error("Could not open select for " + fieldLabel + ": " + JSON.stringify(diagnostic));
+  }
+  const chosen = await waitFor(async () => cdp.evaluate("(() => { const option = Array.from(document.querySelectorAll('.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option')).find((item) => item.getClientRects().length > 0 && item.innerText.includes(" + JSON.stringify(optionText) + ")); if (!option) return false; option.click(); return true; })()"), "select option " + optionText, 10000);
   assert(chosen, "Could not select option " + optionText);
 }
 
