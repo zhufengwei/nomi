@@ -1,7 +1,7 @@
 # 企业注册与准入闭环设计 V1（DESIGN ONLY）
 
 - **任务：** `CLAUDE-NOMI-AUTH-ADMISSION-DESIGN-001`
-- **修订：** Rev 6（2026-12-13），处理 Rev 5 收尾项 N-15~N-18（事件表 ACL、申请状态受控入口、统一锁序、全角色默认 ACL），并记录 N-19 观察项；Gate 0 已获设计层 PASS WITH FOLLOW-UP。
+- **修订：** Rev 7（2026-12-14），修正 Rev 6 复审 P1：审批/授权撤销统一按 membership→admission 锁序、所选 authorization `FOR SHARE` 锁定；核心敏感表补 TRUNCATE 与 maintenance 撤权、catalog 断言及 A-50~A-53；统一函数/事件表计数口径。
 - **基线：** PR #2 HEAD `4610327fa8f9c47b57696e0370f18be96603bfa2`；branch `design/page-inventory-v1`；base `main` `57ae9a9ef90917c6cb01f4427f6b19d9c8eea946`；PR #2 Open/Draft。
 - **状态：** 仅设计交付。未修改业务代码、SQL/DDL、Alembic、测试、配置或 secrets；未执行 SQL/PG16/Alembic/API/E2E；未连接数据库或生产；不合并、不部署。
 - **输入：** Claude AUDIT-001；豆包 X-01/X-02/X-03、D-01~D-26、N-1~N-5；ChatGPT 协调裁定 `#7670018582` 与 PR #39 审查 `#7670252120`；既有 `docs/product/SUPPLIER_ADMISSION_TRANSACTION_DESIGN_V1.md`（D1–D10）。
@@ -660,12 +660,14 @@ sequenceDiagram
   participant DB as PostgreSQL
   API->>DB: BEGIN
   API->>DB: lock supplier_application FOR UPDATE
-  API->>DB: load current revision + authorization(s) + documents + verifications
+  API->>DB: load current revision + authorization(s) + documents
+  API->>DB: lock selected authorization FOR SHARE (before verification)
   API->>DB: verify status/validity/scope/evidence/version-hash
+  API->>DB: lock verification FOR SHARE
   API->>DB: lock/resolve enterprise_registration_identity
   API->>DB: create/link enterprise, factory, relation
-  API->>DB: insert supplier_admission(source_revision_id, authorization_id) or reuse
   API->>DB: grant membership(s) per scope (first/added owner rules)
+  API->>DB: insert supplier_admission(source_revision_id, authorization_id) or reuse
   API->>DB: update application approved + decided_at
   API->>DB: insert audit + outbox
   API->>DB: COMMIT
@@ -680,15 +682,16 @@ sequenceDiagram
    - 企业级：`supplier_application.enterprise_authorization_id` 必须非空且指向该企业一条 `status='approved'`、有效期覆盖审批日的授权；不自动挑选。
    - 判定规则：`supplier_application.enterprise_authorization_id` 非空 → 只用该企业级授权；为空 → 只用申请级。两者都存在 approved 记录时，按该字段择一，另一条不参与本次授予并写审计说明。
    - 两者都必须：有效期覆盖审批日、材料 verified+clean 且版本/哈希匹配、acting account 被授权覆盖。
+   - **锁定所选 authorization 行 `FOR SHARE`**，再进入 verification 锁；并发 revoke/expire 必须等待，若已转非 approved 则 409 回滚。
 4. 校验 scope→role 映射；未覆盖 → 409，不降级。
 5. 锁定并校验自然人核验（`FOR SHARE`，先于企业锁）：`status='verified'`、`valid_until >= current_date` 且 `>= authorization.valid_until`、`superseded_by_id IS NULL`、未被撤销/过期；法人路径要求 `person_account_id = representative_account_id`；代理/签署人路径要求账号绑定或 verified 授权书 + 签署人核验；document 路径校验文件版本未 superseded、`scan_status='clean'` 且 sha256 匹配；official_registry 路径校验 `evidence_captured_at` 可回溯。任一失败 → 409/补充材料。
 6. 解析/创建企业身份（§5.2）；冲突/重复 → 409/disputed。解析后校验企业级授权的 `enterprise_id` 与解析企业一致，不一致 409 回滚（N-14）。
 7. 按 D5 创建/关联 factory/facility/relation；`existing_factory` 必须满足 D3 approved claim（当前 claim 无 API，Q 未决，不得默认闭环）。
-8. Admission：
+8. 首授/追加 Owner 规则（§6.2）；写 membership + events；申请级授权回填 `enterprise_id` 仅作溯源（不得被其他申请复用）。Owner 授予函数必须重复步骤 5 的核验检查，不得只依赖审批快照。
+9. Admission：
    - 新企业/新工厂：插入 admission（`source_revision_id` + `authorization_id`）；`23505` → 409 返回已有 id。
    - `existing_factory` 且 `(enterprise, factory)` 已有 active admission：**复用**，不重复插入；复用前校验其 `authorization_id` 仍 approved+有效；若已失效但本次审批授权有效，则在同一事务内把 `authorization_id` 重绑到本次授权并写 event/audit；两者都无效 → 409。写 `application_admission_reuse` 与审计，并仍完整校验 scope/证据。
    - `existing_factory` 且无 active admission：按 D5/claim 规则插入或 409，不得静默跳过。
-9. 首授/追加 Owner 规则（§6.2）；写 membership + events；申请级授权回填 `enterprise_id` 仅作溯源（不得被其他申请复用）。Owner 授予函数必须重复步骤 5 的核验检查，不得只依赖审批快照。
 10. 更新 approved + review event + audit + outbox；任一失败全回滚。
 
 ### 7.4 幂等、兜底与历史例外
@@ -779,7 +782,7 @@ ORDER BY a.decided_at, a.id;
 | `nomi_readonly` | 监控/报表 | 脱敏视图 SELECT |
 
 ```sql
-REVOKE INSERT, UPDATE, DELETE ON
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON
   enterprise, enterprise_registration_identity,
   enterprise_authorization, authorization_scope, authorization_document,
   authorization_event, natural_person_verification, natural_person_verification_event,
@@ -787,7 +790,7 @@ REVOKE INSERT, UPDATE, DELETE ON
   supplier_application, supplier_application_revision, supplier_application_event,
   application_admission_reuse, application_conflict,
   enterprise_membership, admission_closure_exception, admission_outbox
-FROM nomi_runtime;
+FROM PUBLIC, nomi_runtime, nomi_maintenance;
 
 -- authorization_scope_role_map：ACL 是授权语义的一部分，写权限只属 migration
 REVOKE ALL ON authorization_scope_role_map FROM PUBLIC;
@@ -853,13 +856,22 @@ ALTER DEFAULT PRIVILEGES FOR ROLE nomi_readonly IN SCHEMA public
    CROSS JOIN (VALUES ('INSERT'),('UPDATE'),('DELETE'),('TRUNCATE')) p(privilege)
    WHERE c.relkind IN ('r','p')
      AND c.relnamespace = 'public'::regnamespace
-     AND c.relname = ANY (ARRAY['authorization_scope_role_map',
+     AND c.relname = ANY (ARRAY[
+         'authorization_scope_role_map',
+         'enterprise','enterprise_registration_identity',
+         'enterprise_authorization','authorization_scope','authorization_document',
+         'natural_person_verification',
+         'supplier_application','supplier_application_revision',
+         'supplier_admission','enterprise_membership',
+         'admission_closure_exception','application_conflict',
+         'application_admission_reuse','admission_outbox',
          'enterprise_membership_event','authorization_event',
          'natural_person_verification_event','supplier_admission_event',
          'supplier_application_event','platform_audit_event']);
   -- 期望全部 false；PUBLIC 通过 aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) 检查
   ```
   同时对 `pg_default_acl` 全量断言；出现意外写授权即 CI 失败。
+- 第一组核心表中 `nomi_runtime` 与 `nomi_maintenance` 均无 INSERT/UPDATE/DELETE/TRUNCATE；runtime 仅经 §9.2 受控函数写入，maintenance 仅 EXECUTE 过期/回填函数。PUBLIC 同样无写权限。
 - 迁移期内，`supplier_application` 的既有 API 直写可保留为受控例外（feature flag + 审计），D3 切换受控函数后撤销；例外范围不得扩大到其它敏感表。
 - 敏感列（normalized 列、status 等）列级 REVOKE，防止绕过受控函数。
 - RLS/列 ACL 作为强制第二道防线（D-26）：企业域表 `ENABLE` + `FORCE ROW LEVEL SECURITY`，策略以 `enterprise_id` 为租户键；受控 SECURITY DEFINER 函数在完成成员/角色校验后设置 `nomi.actor_id`/`nomi.enterprise_id` GUC 再读写，或使用 owner 绕过并配合列级 ACL。策略与函数必须成对评审，避免“函数绕过 RLS”变成新缺口。
@@ -930,7 +942,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE nomi_readonly IN SCHEMA public
 ### 10.1 任务与顺序
 
 - `nomi_maintenance` 调用 `nomi_expire_authorizations`；UTC 日期边界：`valid_until` 当日有效，次日起过期（D-21）。
-- 每个授权事务按 §7.1 规范锁序：锁 authorization →（如有关联且需复核）锁 verification → 锁 enterprise → 复核 last-owner → 更新 authorization 状态与 event → 按 `supplier_admission.authorization_id` 更新依赖 admission 状态（suspended/expired/revoked）与 event → 暂停/收回引用同一授权的 membership 与 event → 目录读取基于 effective admission 立即生效。
+- 每个授权事务按 §7.1 规范锁序：锁 authorization →（如有关联且需复核）锁 verification → 锁 enterprise → 复核 last-owner → 更新 authorization 状态与 event → 暂停/收回引用同一授权的 membership 与 event → 按 `supplier_admission.authorization_id` 更新依赖 admission 状态（suspended/expired/revoked）与 event → 目录读取基于 effective admission 立即生效。
 - 历史 admission（`authorization_id IS NULL`）不参与自动联动，列入回填清单；回填前按 legacy 处理并在运营报告标注。
 - 同步联动优先于最终一致；若拆 outbox，读取路径必须实时校验授权有效性，禁止只依赖异步状态。
 - 幂等键 `(authorization_id, target_id, event_type)`；状态条件更新；重试安全（D-22）。
@@ -1050,6 +1062,10 @@ ALTER DEFAULT PRIVILEGES FOR ROLE nomi_readonly IN SCHEMA public
 | A-47 | P1 | 审批与核验撤销并发 | 按 §7.1 锁序无死锁；一方等待/失败，无部分写入 | PG16 并发 |
 | A-48 | P1 | 授权撤销与核验撤销并发 | 锁序一致；结果可解释，无死锁 | PG16 并发 |
 | A-49 | P1 | 任意建表角色的默认 ACL 授予 runtime/maintenance 写 | Gate 2 catalog 断言失败 | PG16/CI |
+| A-50 | P1 | 审批与授权 revoke/expire 并发 | 审批先 `FOR SHARE` 锁所选 authorization；撤销/过期等待；状态已变则审批 409，无部分写入 | PG16 并发 |
+| A-51 | P1 | runtime TRUNCATE 核心敏感表 | 42501；catalog 无 TRUNCATE 授权 | PG16 |
+| A-52 | P1 | maintenance TRUNCATE 核心敏感表 | 42501；catalog 无 TRUNCATE 授权 | PG16 |
+| A-53 | P2 | 核心敏感表 catalog 全量断言 | runtime/maintenance/PUBLIC 无 INSERT/UPDATE/DELETE/TRUNCATE | PG16/CI |
 
 现有测试可扩展：`test_workbench_members.py`、`test_enterprise_membership_application_access.py`、`test_platform_supplier_applications.py`、`test_membership_lifecycle_constraints.py`、`test_supplier_applications.py`、`test_private_local_storage.py`、`test_runtime_db_role.py`。全部使用一次性 PG16。
 
@@ -1124,7 +1140,7 @@ ALTER DEFAULT PRIVILEGES FOR ROLE nomi_readonly IN SCHEMA public
 | D-13 SECURITY DEFINER | P2 | 采纳 | §9.2：owner/search_path/无动态 SQL/入参白名单 |
 | D-14 maintenance 边界 | P2 | 采纳 | §9.2/§10：仅受控函数，强制审计 |
 | D-15 材料读取权限 | P2 | 采纳 | §6.3/§9.3：专用权限 + 成员/平台双校验；A-14 |
-| D-16 审计 append-only | P2 | 采纳 | §9.4：四类事件表拒改 + REVOKE；A-17 |
+| D-16 审计 append-only | P2 | 采纳 | §9.4：六张事件表（platform_audit_event、membership、authorization、verification、application、admission）拒改 + REVOKE；A-17 |
 | D-17 索引切换窗口 | P2 | 采纳 | §11：先建新索引→校验→删/改旧索引；窗口禁写；演练 |
 | D-18 历史例外治理 | P2 | 采纳 | §7.4/§11：例外表 + maintenance 受控函数；禁止全局放宽 |
 | D-19 回滚可见性 | P2 | 采纳 | §11：回滚时审批 503；effective admission 读取；不产生新 approved 无 admission |
@@ -1173,4 +1189,4 @@ ALTER DEFAULT PRIVILEGES FOR ROLE nomi_readonly IN SCHEMA public
 | 10 | 准入域受控写入口清单 | §9.2 24 个函数 + 默认禁止 + 撤权清单 |
 | 11 | 最后 Owner 并发锁保护 | §10.2 enterprise 行锁内复核；recovery_required；A-20 |
 
-**自检声明：** 以上为设计层面的关闭点，不等于运行时验证；PG16 索引/并发/触发器/权限行为均 [NV]，需 Gate 2 隔离演练。D-09/D-20/D-24/N-13 为部分采纳，N-19 未关闭，理由见 §17；N-6/N-7 已在 Rev 4 关闭，N-9 已在 Rev 5 关闭，N-15~N-18 已在 Rev 6 关闭；Q1–Q10 仍需产品确认。
+**自检声明：** 以上为设计层面的关闭点，不等于运行时验证；PG16 索引/并发/触发器/权限行为均 [NV]，需 Gate 2 隔离演练。D-09/D-20/D-24/N-13 为部分采纳，N-19 未关闭，理由见 §17；N-6/N-7 已在 Rev 4 关闭，N-9 已在 Rev 5 关闭，N-15~N-18 已在 Rev 6 关闭；Rev 7 已修正锁序倒置、TRUNCATE 撤权与计数口径；Q1–Q10 仍需产品确认。
