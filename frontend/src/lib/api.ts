@@ -48,7 +48,7 @@ export async function uploadToIntent(uploadPath: string, uploadToken: string, fi
  * 服务端 detail 原文。
  *
  * 409 的通用文案（「资料已发生变化或当前状态不允许此操作」）会盖掉真正的原因，
- * 例如「型号被图片/MOQ/价格阶梯引用，不能删除」。这类原因必须如实展示，
+ * 例如「型号被图片/MOQ 引用，不能删除」。这类原因必须如实展示，
  * 否则用户只能看到「操作不允许」而不知道要先去解除哪条引用。
  */
 export function apiErrorServerDetail(error: unknown): string | null {
