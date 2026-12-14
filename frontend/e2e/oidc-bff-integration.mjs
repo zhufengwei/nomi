@@ -11,6 +11,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -240,11 +241,13 @@ function seedBrowserEnterprise(accountId) {
       v_outsider_owner_id uuid;
       v_factory_id uuid;
       v_facility_id uuid;
+      v_application_id uuid;
     BEGIN
       CREATE TEMP TABLE browser_fixture_result (
         enterprise_id uuid,
         factory_id uuid,
-        outsider_enterprise_id uuid
+        outsider_enterprise_id uuid,
+        application_id uuid
       );
 
       INSERT INTO enterprise (legal_name, country_code)
@@ -296,15 +299,25 @@ function seedBrowserEnterprise(accountId) {
       INSERT INTO factory_profile_facility (factory_profile_id, facility_id, relation_type)
       VALUES (v_factory_id, v_facility_id, 'production_site');
 
+      -- Product image upload reuses the supplier-application attachment scan
+      -- pipeline. Keep a draft application scoped to this enterprise so the
+      -- browser can create a real upload intent.
+      INSERT INTO supplier_application
+        (applicant_account_id, application_kind, enterprise_id, status)
+      VALUES
+        ('${accountId}'::uuid, 'new_supplier', v_enterprise_id, 'draft')
+      RETURNING id INTO v_application_id;
+
       INSERT INTO browser_fixture_result
-      VALUES (v_enterprise_id, v_factory_id, v_outsider_enterprise_id);
+      VALUES (v_enterprise_id, v_factory_id, v_outsider_enterprise_id, v_application_id);
     END
     $fixture$;
 
     SELECT json_build_object(
       'enterprise_id', enterprise_id::text,
       'factory_id', factory_id::text,
-      'outsider_enterprise_id', outsider_enterprise_id::text
+      'outsider_enterprise_id', outsider_enterprise_id::text,
+      'application_id', application_id::text
     )::text
     FROM browser_fixture_result;
   `; 
@@ -330,8 +343,8 @@ async function fillInput(cdp, selector, value) {
   assert(await cdp.evaluate(expression), "Could not fill input: " + selector);
 }
 
-async function chooseSelectOption(cdp, fieldLabel, optionText) {
-  const openExpression = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.getClientRects().length > 0 && item.innerText.includes('新建产品档案')); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes(" + JSON.stringify(fieldLabel) + ")); const select = field?.querySelector('.ant-select:not(.ant-select-disabled)'); if (!select) return false; const target = select.querySelector('.ant-select-content') || select; target.dispatchEvent(new MouseEvent('mousedown', {bubbles:true, cancelable:true, view:window})); target.click(); return true; })()";
+async function chooseSelectOption(cdp, fieldLabel, optionText, modalTitle = "新建产品档案") {
+  const openExpression = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.getClientRects().length > 0 && item.innerText.includes(" + JSON.stringify(modalTitle) + ")); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes(" + JSON.stringify(fieldLabel) + ")); const select = field?.querySelector('.ant-select:not(.ant-select-disabled)'); if (!select) return false; const target = select.querySelector('.ant-select-content') || select; target.dispatchEvent(new MouseEvent('mousedown', {bubbles:true, cancelable:true, view:window})); target.click(); return true; })()";
   const opened = await cdp.evaluate(openExpression);
   if (!opened) {
     const diagnostic = await cdp.evaluate("(() => { const modals = Array.from(document.querySelectorAll('.ant-modal')).map((item) => ({visible: item.getClientRects().length > 0, text: item.innerText.slice(0, 500), fields: Array.from(item.querySelectorAll('.invite-field')).map((field) => ({text: field.innerText, hasSelect: Boolean(field.querySelector('.ant-select-selector')), html: field.outerHTML.slice(0, 1200)}))})); return modals; })()");
@@ -347,6 +360,63 @@ async function chooseSelectOption(cdp, fieldLabel, optionText) {
   assert(chosen, "Could not select option " + optionText);
 }
 
+function sqlLiteral(value) {
+  return "'" + String(value).replace(/'/g, "''") + "'";
+}
+
+function psqlJson(sql) {
+  assert(process.env.PSQL_URL, "PSQL_URL is required for isolated browser fixture access");
+  const output = execFileSync("psql", [process.env.PSQL_URL, "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", sql], {
+    env: process.env,
+    encoding: "utf8",
+  }).trim();
+  assert(output, "PostgreSQL fixture query returned no row");
+  return JSON.parse(output);
+}
+
+function latestAttachment(applicationId, filename) {
+  return psqlJson(`
+    SELECT json_build_object(
+      'attachment_id', a.id::text,
+      'file_asset_id', a.file_asset_id::text,
+      'file_asset_version_id', a.file_asset_version_id::text,
+      'attachment_status', a.attachment_status,
+      'scan_status', a.scan_status,
+      'sha256', a.sha256
+    )::text
+    FROM supplier_application_attachment a
+    WHERE a.application_id = ${sqlLiteral(applicationId)}::uuid
+      AND a.file_name = ${sqlLiteral(filename)}
+      AND a.deleted_at IS NULL
+    ORDER BY a.created_at DESC, a.id DESC
+    LIMIT 1;
+  `);
+}
+
+/**
+ * Explicit CI-only scanner fixture. The production scanner writes these same
+ * columns after inspecting the stored object; this helper never fakes a
+ * production scan result outside the disposable browser database.
+ */
+function setAttachmentState(attachmentId, attachmentStatus, scanStatus) {
+  execFileSync("psql", [
+    process.env.PSQL_URL, "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c",
+    `UPDATE supplier_application_attachment
+     SET attachment_status = ${sqlLiteral(attachmentStatus)},
+         scan_status = ${sqlLiteral(scanStatus)},
+         verified_at = CASE WHEN ${sqlLiteral(scanStatus)} = 'clean' THEN now() ELSE NULL END
+     WHERE id = ${sqlLiteral(attachmentId)}::uuid;`,
+  ], { env: process.env, encoding: "utf8" });
+}
+
+async function setFileInput(cdp, selector, filePath) {
+  await cdp.send("DOM.enable");
+  const { root } = await cdp.send("DOM.getDocument", { depth: -1 });
+  const { nodeId } = await cdp.send("DOM.querySelector", { nodeId: root.nodeId, selector });
+  assert(nodeId, "File input not found: " + selector);
+  await cdp.send("DOM.setFileInputFiles", { files: [filePath], nodeId });
+}
+
 async function main() {
   assert(chromePath, `Chrome/Chromium not found; candidates: ${chromeCandidates.join(", ")}`);
   await new Promise((resolve, reject) => {
@@ -355,6 +425,13 @@ async function main() {
   });
 
   const profile = mkdtempSync(join(tmpdir(), "nomi-oidc-browser-"));
+  const fixtureDir = mkdtempSync(join(tmpdir(), "nomi-oidc-fixtures-"));
+  const imageFixturePath = join(fixtureDir, "browser-product.png");
+  const imageFixtureBytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z5ZkAAAAASUVORK5CYII=",
+    "base64",
+  );
+  writeFileSync(imageFixturePath, imageFixtureBytes);
   const chrome = spawn(chromePath, [
     "--headless=new",
     "--no-sandbox",
@@ -536,8 +613,87 @@ async function main() {
     const setUpdatedName = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.innerText.includes('编辑产品基本资料')); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes('产品名称')); const input = field?.querySelector('input'); if (!input) return false; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, " + JSON.stringify(updatedProductName) + "); input.dispatchEvent(new Event('input',{bubbles:true})); input.dispatchEvent(new Event('change',{bubbles:true})); return true; })()";
     assert(await cdp.evaluate(setUpdatedName), "Product edit name field was not available");
     await clickButtonText(cdp, "保存", ".ant-modal");
+    // Regression: an uncategorized product (allowed at creation) must still be
+    // editable. The old gate required a NOMI/custom category here and silently
+    // refused to send the update, leaving the modal open forever.
+    await waitFor(async () => cdp.evaluate("!Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('编辑产品基本资料') && item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden')"), "edit product modal closed after save");
     const updatedDetail = await waitFor(async () => cdp.evaluate("(async () => { const r = await fetch(" + JSON.stringify(detailUrl) + ", {cache:'no-store'}); if (!r.ok) return null; const body = await r.json(); return body.product_name === " + JSON.stringify(updatedProductName) + " ? body : null; })()"), "updated product persisted");
     assert(updatedDetail.models?.[0]?.variants?.[0]?.specifications?.[0]?.attribute_value === "10", "Product update unexpectedly lost model specifications");
+
+    // --- Product image: real browser upload -> scan gate -> bind -> read back ---
+    const imageFilename = "browser-product.png";
+    await clickButtonText(cdp, "上传图片", ".ant-drawer");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('上传产品图片') && item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden')"), "product image modal");
+    await chooseSelectOption(cdp, "关联供应商申请", seeded.application_id.slice(0, 8), "上传产品图片");
+    await setFileInput(cdp, ".ant-modal input[type=file]", imageFixturePath);
+    await clickButtonText(cdp, "上传并绑定", ".ant-modal");
+    await waitFor(async () => cdp.evaluate("document.body.innerText.includes('等待安全扫描')"), "pending image binding rejected");
+    const pendingAttachment = latestAttachment(seeded.application_id, imageFilename);
+    assert(pendingAttachment.scan_status === "pending", "Uploaded image should start in pending scan state");
+    console.log("[browser] image upload created pending scan attachment", pendingAttachment.attachment_id);
+
+    const imageBindUrl = "/api/backend/workbench/products/" + product.product_id + "/images";
+    const bindImage = (assetId, versionId) => cdp.evaluate(
+      "(async () => { const r = await fetch(" + JSON.stringify(imageBindUrl) + ", {method:'POST', headers:{'Content-Type':'application/json'}, cache:'no-store', body: JSON.stringify({enterprise_id:" + JSON.stringify(seeded.enterprise_id) + ", file_asset_id:" + JSON.stringify(assetId) + ", file_asset_version_id:" + JSON.stringify(versionId) + ", caption:'Browser product image', sort_order:0, is_primary:true})}); let body=null; try { body = await r.json(); } catch {} return {status:r.status, body}; })()"
+    );
+
+    const pendingBind = await bindImage(pendingAttachment.file_asset_id, pendingAttachment.file_asset_version_id);
+    assert(pendingBind.status === 409 && /awaiting the security scan/.test(String(pendingBind.body?.detail)), "Pending image binding was not rejected: " + JSON.stringify(pendingBind));
+
+    setAttachmentState(pendingAttachment.attachment_id, "quarantined", "infected");
+    const infectedBind = await bindImage(pendingAttachment.file_asset_id, pendingAttachment.file_asset_version_id);
+    assert(infectedBind.status === 409 && /quarantined/.test(String(infectedBind.body?.detail)), "Infected image binding was not rejected: " + JSON.stringify(infectedBind));
+
+    setAttachmentState(pendingAttachment.attachment_id, "pending_validation", "error");
+    const errorBind = await bindImage(pendingAttachment.file_asset_id, pendingAttachment.file_asset_version_id);
+    assert(errorBind.status === 409 && /could not be confirmed/.test(String(errorBind.body?.detail)), "Unknown scan state binding was not rejected: " + JSON.stringify(errorBind));
+
+    setAttachmentState(pendingAttachment.attachment_id, "rejected", "clean");
+    const rejectedBind = await bindImage(pendingAttachment.file_asset_id, pendingAttachment.file_asset_version_id);
+    assert(rejectedBind.status === 409 && /rejected by security validation/.test(String(rejectedBind.body?.detail)), "Rejected image binding was not rejected: " + JSON.stringify(rejectedBind));
+
+    setAttachmentState(pendingAttachment.attachment_id, "available", "clean");
+    const boundImage = await bindImage(pendingAttachment.file_asset_id, pendingAttachment.file_asset_version_id);
+    assert(boundImage.status === 201 && boundImage.body?.image_id, "Clean image could not be bound: " + JSON.stringify(boundImage));
+    const imageId = boundImage.body.image_id;
+
+    const boundImages = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products/" + product.product_id + "/images?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.enterprise_id) + "), {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
+    assert(boundImages.status === 200, "Bound image list returned " + boundImages.status);
+    const listedImage = boundImages.body.items.find((item) => item.image_id === imageId);
+    assert(listedImage && listedImage.file_asset_id === pendingAttachment.file_asset_id, "Bound image missing from product image list: " + JSON.stringify(boundImages.body.items));
+    assert(listedImage.file_asset_version_id === pendingAttachment.file_asset_version_id, "Bound image version mismatch");
+
+    const imageContent = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products/" + product.product_id + "/images/" + imageId + "/content?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.enterprise_id) + "), {cache:'no-store'}); const bytes = await r.arrayBuffer(); return {status:r.status, contentType:r.headers.get('content-type'), bytes:bytes.byteLength}; })()");
+    assert(imageContent.status === 200, "Bound image content returned " + imageContent.status);
+    assert(imageContent.contentType === "image/png", "Unexpected image content type: " + imageContent.contentType);
+    assert(imageContent.bytes === imageFixtureBytes.length, "Image content size mismatch");
+
+    const dbImageState = psqlJson(`
+      SELECT json_build_object(
+        'image_count', count(*),
+        'relation_count', (SELECT count(*) FROM file_asset_relation WHERE product_id = ${sqlLiteral(product.product_id)}::uuid AND file_asset_id = ${sqlLiteral(pendingAttachment.file_asset_id)}::uuid AND relation_type = 'product_image'),
+        'scan_status', max(a.scan_status)
+      )::text
+      FROM product_image pi
+      JOIN supplier_application_attachment a ON a.file_asset_id = pi.file_asset_id AND a.file_asset_version_id = pi.file_asset_version_id
+      WHERE pi.id = ${sqlLiteral(imageId)}::uuid AND pi.product_id = ${sqlLiteral(product.product_id)}::uuid;
+    `);
+    assert(Number(dbImageState.image_count) === 1, "PostgreSQL product_image row missing");
+    assert(Number(dbImageState.relation_count) === 1, "PostgreSQL file_asset_relation missing");
+    assert(dbImageState.scan_status === "clean", "Bound image is not backed by a clean scan");
+
+    const outsiderImageBind = await cdp.evaluate("(async () => { const r = await fetch(" + JSON.stringify(imageBindUrl) + ", {method:'POST', headers:{'Content-Type':'application/json'}, cache:'no-store', body: JSON.stringify({enterprise_id:" + JSON.stringify(seeded.outsider_enterprise_id) + ", file_asset_id:" + JSON.stringify(pendingAttachment.file_asset_id) + ", file_asset_version_id:" + JSON.stringify(pendingAttachment.file_asset_version_id) + "})}); return {status:r.status}; })()");
+    assert([403, 404].includes(outsiderImageBind.status), "Cross-enterprise image bind was not denied, got " + outsiderImageBind.status);
+    const outsiderImageContent = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products/" + product.product_id + "/images/" + imageId + "/content?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + "), {cache:'no-store'}); return {status:r.status}; })()");
+    assert([403, 404].includes(outsiderImageContent.status), "Cross-enterprise image read was not denied, got " + outsiderImageContent.status);
+
+    await clickButtonText(cdp, "取消", ".ant-modal");
+    await cdp.evaluate("window.location.reload()");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('产品中心')"), "product center after image bind");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes(" + JSON.stringify(updatedProductName) + "))"), "updated product row");
+    await cdp.evaluate("(() => { const row = Array.from(document.querySelectorAll('.ant-table-row')).find((item) => item.innerText.includes(" + JSON.stringify(updatedProductName) + ")); row.click(); })()");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-drawer img')).some((img) => img.complete && img.naturalWidth > 0 && img.src.includes(" + JSON.stringify(imageId) + "))"), "product image rendered in detail drawer");
+    console.log("[browser] product image upload, scan gate, bind, content and cross-tenant denial passed");
 
     const outsiderList = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + "), {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
     assert(outsiderList.status === 200, "Authorized second-tenant list returned " + outsiderList.status);
@@ -584,6 +740,11 @@ async function main() {
       rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
     } catch (cleanupError) {
       console.warn("Browser profile cleanup warning:", cleanupError?.message || cleanupError);
+    }
+    try {
+      rmSync(fixtureDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
+    } catch (cleanupError) {
+      console.warn("Browser fixture cleanup warning:", cleanupError?.message || cleanupError);
     }
   }
 }
