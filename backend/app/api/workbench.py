@@ -42,6 +42,13 @@ class PartnerBookmarkCreate(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
+class PartnerRelationshipEnd(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enterprise_id: UUID
+    reason: str | None = Field(default=None, max_length=500)
+
+
 async def _membership_role(
     session: AsyncSession,
     account_id: str,
@@ -462,8 +469,11 @@ async def list_partner_bookmarks(
     enterprise_id: UUID,
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    q: Annotated[str | None, Query(max_length=160)] = None,
+    include_ended: bool = False,
 ) -> dict[str, Any]:
     await _membership_role(session, account["id"], enterprise_id)
+    like = f"%{q.strip()}%" if q and q.strip() else None
     result = await session.execute(
         text(
             """
@@ -490,10 +500,19 @@ async def list_partner_bookmarks(
             JOIN enterprise e ON e.id = b.target_enterprise_id
             LEFT JOIN enterprise_directory_profile d ON d.enterprise_id = e.id
             WHERE b.owner_enterprise_id = :enterprise_id
+              AND (
+                CAST(:like AS text) IS NULL
+                OR (
+                    d.visibility_scope = 'platform'
+                    AND d.searchable_fields ? 'name'
+                    AND e.legal_name ILIKE CAST(:like AS text)
+                )
+                OR COALESCE(b.note, '') ILIKE CAST(:like AS text)
+              )
             ORDER BY b.created_at DESC
             """
         ),
-        {"enterprise_id": enterprise_id},
+        {"enterprise_id": enterprise_id, "like": like},
     )
     relationships = await session.execute(
         text(
@@ -505,7 +524,10 @@ async def list_partner_bookmarks(
                 other.country_code,
                 other.registered_city,
                 r.relationship_type,
+                r.relationship_status,
                 r.accepted_at,
+                r.ended_at,
+                r.end_reason,
                 CASE WHEN r.initiator_enterprise_id = :enterprise_id
                      THEN 'initiated' ELSE 'received' END AS direction
             FROM enterprise_cooperation_relationship r
@@ -517,16 +539,63 @@ async def list_partner_bookmarks(
               END
             WHERE (r.initiator_enterprise_id = :enterprise_id
                    OR r.recipient_enterprise_id = :enterprise_id)
-              AND r.relationship_status = 'active'
-            ORDER BY r.accepted_at DESC
+              AND (CAST(:include_ended AS boolean) OR r.relationship_status = 'active')
+              AND (
+                CAST(:like AS text) IS NULL
+                OR other.legal_name ILIKE CAST(:like AS text)
+              )
+            ORDER BY (r.relationship_status = 'active') DESC, r.accepted_at DESC
             """
         ),
-        {"enterprise_id": enterprise_id},
+        {
+            "enterprise_id": enterprise_id,
+            "include_ended": include_ended,
+            "like": like,
+        },
     )
     return {
         "items": [dict(row) for row in result.mappings().all()],
         "relationships": [dict(row) for row in relationships.mappings().all()],
     }
+
+
+@router.post("/partners/relationships/{relationship_id}/end")
+async def end_partner_relationship(
+    relationship_id: UUID,
+    payload: PartnerRelationshipEnd,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    await _require_write_membership(session, account["id"], payload.enterprise_id)
+    await session.commit()
+    async with session.begin():
+        result = await session.execute(
+            text(
+                """
+                UPDATE enterprise_cooperation_relationship
+                SET relationship_status = 'ended',
+                    ended_by_account_id = CAST(:account_id AS uuid),
+                    ended_at = now(),
+                    end_reason = :reason,
+                    updated_at = now()
+                WHERE id = :relationship_id
+                  AND relationship_status = 'active'
+                  AND (initiator_enterprise_id = :enterprise_id
+                       OR recipient_enterprise_id = :enterprise_id)
+                RETURNING id::text AS relationship_id, relationship_status, ended_at
+                """
+            ),
+            {
+                "relationship_id": relationship_id,
+                "enterprise_id": payload.enterprise_id,
+                "account_id": account["id"],
+                "reason": payload.reason.strip() if payload.reason else None,
+            },
+        )
+        ended = result.mappings().one_or_none()
+    if ended is None:
+        raise HTTPException(status_code=404, detail="Active cooperation relationship not found")
+    return dict(ended)
 
 
 @router.get("/partners/{target_enterprise_id}")
