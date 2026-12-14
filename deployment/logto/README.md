@@ -8,6 +8,8 @@
 - Logto PostgreSQL：`postgres:16-alpine`。
 - 租户端点（issuer）：`http://127.0.0.1:3301`，OIDC issuer 为 `http://127.0.0.1:3301/oidc`。
 - 管理控制台：`http://127.0.0.1:3302/console`。
+- Mailpit（开发邮件接收）：Web/API `http://127.0.0.1:8025`，SMTP `127.0.0.1:1025`。
+- 邮件中转脚本：`http://127.0.0.1:4318/logto-email`（仅本机）。
 
 > 使用 `127.0.0.1` 而不是 `localhost`：Logto 在 `NODE_ENV=production` 时会拒绝 hostname 恰为 `localhost` 的 CORS 来源，管理控制台会因此无法调用 Management API。`LOGTO_NODE_ENV` 可覆盖（默认 `development`，仅用于该开发栈）。
 
@@ -26,6 +28,20 @@ $env:LOGTO_ADMIN_PASSWORD = "<local-admin-password>"
 node scripts/setup-logto-admin.mjs
 ```
 
+## 邮件接收（Mailpit）
+
+Logto 的 HTTP Email 连接器把 `{ to, type, payload: { code } }` POST 到 `http://host.docker.internal:4318/logto-email`。启动本仓库的中转脚本后，邮件会转发进 Mailpit：
+
+```powershell
+node scripts/logto-email-sink.mjs
+```
+
+- Mailpit Web/API：`http://127.0.0.1:8025`；查询示例：`GET /api/v1/search?query=to:<email>`，`GET /api/v1/message/<id>`。
+- 脚本只监听 `127.0.0.1`，不打印验证码；`NODE_ENV=production` 时拒绝启动。
+- 可选环境变量：`LOGTO_EMAIL_SINK_PORT`、`LOGTO_EMAIL_SINK_PATH`、`MAILPIT_API_BASE`。
+- 容器访问宿主的 `host.docker.internal` 依赖 Docker Desktop；Linux 上需要给 `logto` 服务加 `extra_hosts: ["host.docker.internal:host-gateway"]`（本仓库未默认添加）。
+- Mailpit 仅存内存，重启后清空；验证码用一次性测试邮箱即可。
+
 ## 自动配置租户
 
 ```powershell
@@ -39,11 +55,28 @@ node scripts/provision-logto.mjs
 2. API 权限 `access`。
 3. 单页应用 `NOMI Web (dev)`，回调 `http://localhost:3100/api/auth/callback`、登出回调 `http://localhost:3100/login`、CORS 来源 `http://localhost:3100`，并开启旋转刷新令牌。
 4. 默认角色 `nomi_user`（授予 API 权限 `access`），使新注册用户自动获得该权限。
-5. HTTP Email 连接器（默认指向 `http://host.docker.internal:4318/logto-email`）。
+5. HTTP Email 连接器（默认指向 `http://host.docker.internal:4318/logto-email`，由 `scripts/logto-email-sink.mjs` 转发到 Mailpit）。
 
 可通过环境变量覆盖：`LOGTO_ENDPOINT`、`LOGTO_ADMIN_ENDPOINT`、`LOGTO_API_RESOURCE_INDICATOR`、`LOGTO_SPA_REDIRECT_URI`、`LOGTO_SPA_POST_LOGOUT_URI`、`LOGTO_EMAIL_CONNECTOR_ENDPOINT` 等。
 
 脚本输出的是**非敏感**标识（issuer、API 资源标识、SPA client id、端点 URL），可作为 NOMI 环境变量的取值。
+
+## 开发租户：邮箱注册、邮箱验证、找回密码
+
+开发栈的默认租户是“用户名注册、不做邮箱验证”。真实 E2E 需要邮箱注册 + 验证码 + 找回密码，可用脚本把**隔离租户**切换为：
+
+```powershell
+node scripts/configure-logto-dev-experience.mjs
+# 可选：把额外的本地前端 origin 注册为 SPA 回调/登出地址（例如 dev 模式前端 3102）
+node scripts/configure-logto-dev-experience.mjs --frontend-origin=http://localhost:3102
+# 只读 / 恢复用户名模式
+node scripts/configure-logto-dev-experience.mjs --show
+node scripts/configure-logto-dev-experience.mjs --revert
+```
+
+设置内容：`sign_up.identifiers=["email"]`、`sign_up.verify=true`、`sign_in` 为 email+password、`forgot_password_methods=["EmailVerificationCode"]`。更新后重启 `nomi-logto` 让缓存失效。
+
+> 该脚本直接更新隔离容器里的 Logto 1.40.1 租户表，因为控制台没有 CLI/API bootstrap，本环境也没有保存管理员凭据。它只应作用于一次性开发租户；其他环境请在控制台 **Sign-in experience** 中做同样的修改。
 
 ## NOMI 侧环境变量（仅名称）
 
@@ -69,24 +102,28 @@ node scripts/provision-logto.mjs
 
 ## 真实浏览器 E2E
 
-需要 Logto、后端、前端都已启动：
+需要 Logto、Mailpit、邮件中转脚本、后端、前端都已启动，且开发租户已按上一节切换为邮箱验证模式：
 
 ```powershell
 cd frontend
 $env:LOGTO_E2E = "1"
 $env:LOGTO_E2E_PASSWORD = "<e2e-user-password>"
-$env:NOMI_TEST_FRONTEND_URL = "http://localhost:3100"
+$env:NOMI_TEST_FRONTEND_URL = "http://localhost:3100"  # 必须与 SPA 注册的回调 origin 一致
+$env:MAILPIT_API_BASE = "http://127.0.0.1:8025"
 node e2e/logto-auth-e2e.mjs
 ```
 
-覆盖：Logto 注册与密码登录、Authorization Code + PKCE 回调、FastAPI 校验 ES384 访问令牌、工作台会话、访问令牌过期后的静默刷新、跨企业拒绝、RP 发起登出、第二个身份映射到独立内部账号且不继承任何企业。
+可选：`LOGTO_E2E_EMAIL`、`LOGTO_E2E_SECOND_EMAIL`、`LOGTO_E2E_RESET_PASSWORD`、`LOGTO_E2E_MAIL_TIMEOUT_MS`。
+
+覆盖：邮箱注册并从 Mailpit 读取验证码、密码登录、Authorization Code + PKCE 回调、FastAPI 校验 ES384 访问令牌、工作台会话、访问令牌过期后的静默刷新、跨企业拒绝、RP 发起登出、邮箱找回密码（Mailpit 验证码）后用新密码登录同一账号、第二个身份映射到独立内部账号且不继承任何企业。
 
 ## 已知限制（本阶段）
 
 - **短信**：未配置短信连接器，也不在 V1 范围；Logto 控制台中保留 SMS 能力，但 NOMI 不支持短信登录/验证。
-- **邮箱验证与找回密码**：HTTP Email 连接器已配置，但本仓库不包含本地邮件接收器；未接入邮件投递前，Logto 的邮箱验证码/找回密码无法在开发环境完成。这是刻意的：不得把验证码或邮件内容写入仓库或生产资源。
+- **邮件**：开发环境使用 Mailpit + `scripts/logto-email-sink.mjs`；生产必须接入真实邮件服务，且不得复用本仓库的测试邮箱或验证码。
 - **企业创建/成为 Owner**：当前代码基线没有“用户创建企业”的 API；企业由平台入驻/审核流程产生。E2E 只能验证新身份没有继承任何企业，不能伪造企业创建。
 - 开发栈默认 `LOGTO_NODE_ENV=development` 以放宽 localhost CORS；生产必须使用 `production` 并以 TLS 终止。
+- 控制台管理员凭据不落盘；`provision-logto.mjs` 需要操作者通过环境变量提供密码。租户设置脚本只适用于一次性开发租户。
 
 ## 回滚
 

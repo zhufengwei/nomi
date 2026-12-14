@@ -80,17 +80,18 @@
 | 后端集成 | `backend/tests/test_identity_jwks.py` | 真实 JWKS、ES384 验签、伪造签名、并发 `sub` 映射 |
 | 前端单元 | `frontend/tests/oidc-claims.test.mts` | access/ID token claims、nonce、audience、刷新过期判定 |
 | CI 浏览器 | `frontend/e2e/oidc-bff-integration.mjs` | 本地 OIDC stub + 真实 Next.js/FastAPI + 产品/文件流程 |
-| 真实 Logto E2E | `frontend/e2e/logto-auth-e2e.mjs` | Logto 注册/登录、ES384 访问令牌、静默刷新、登出、双身份隔离 |
+| 真实 Logto E2E | `frontend/e2e/logto-auth-e2e.mjs` | Logto 邮箱注册 + Mailpit 验证码、密码登录、ES384 访问令牌、静默刷新、找回密码后新密码登录、登出、双身份隔离 |
 
-真实 E2E 的运行方式见 `deployment/logto/README.md`。
+真实 E2E 的运行方式见 `deployment/logto/README.md`。开发租户通过 `scripts/configure-logto-dev-experience.mjs` 切换为邮箱注册 + 邮箱验证 + 邮箱找回密码；`scripts/logto-email-sink.mjs` 把 Logto 的 HTTP 邮件转发到 Mailpit。
 
 ## 7. 已知限制
 
 - **短信**：未配置、不支持；保留为 Logto 能力，不进入 V1 登录流程。
-- **邮箱验证 / 找回密码**：HTTP Email 连接器已配置，但仓库不包含本地邮件接收器。没有邮件投递时，Logto 无法把验证码送达，因此这两条 E2E 未执行。不得把验证码/邮件内容写入仓库或生产资源。
+- **邮件**：开发环境使用 Mailpit（内存存储）+ 本地中转脚本；生产必须接入真实邮件服务，验证码不得写入仓库或复用测试数据。
 - **企业创建并成为 Owner**：当前基线没有“用户创建企业”的 API（企业由平台入驻/审核流程产生）。E2E 验证新身份不会继承任何企业；企业创建能力标记为 NOT IMPLEMENTED，未用假数据冒充。
 - 开发栈默认 `LOGTO_NODE_ENV=development` 以放宽 localhost CORS；生产必须 `production` + TLS。
 - 访问令牌默认不包含 email/name；NOMI 账号的显示信息可能为空，直到配置 Logto Custom JWT 或账号资料同步。邮箱绝不用于账号合并。
+- 登录前端 origin 必须在 Logto SPA 的回调/登出地址中注册（默认 `localhost:3100`；可用脚本追加其他本地 origin）。
 
 ## 8. 回滚
 

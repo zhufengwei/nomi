@@ -34,6 +34,8 @@ uploads/
 /.frontend*.log
 /.backend*.log
 /.e2e-*.log
+/.logto-e2e-*.log
+/.mail-sink.log
 frontend/e2e/.tmp-*.mjs
 
 # Editors and OS
