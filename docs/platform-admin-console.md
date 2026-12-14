@@ -105,3 +105,13 @@ BFF 重定向与写请求来源校验**不再**盲目信任 `Host`、`request.ur
 - 前端：`npm test`（含 jose ID Token 负向用例、public-origin/Host/X-Forwarded/Origin/returnTo 负向用例）、`npm run lint`、`npm run typecheck`、`npm run build`。
 - Chromium E2E：`.github/workflows/platform-auth-integration-e2e.yml`（隔离 PostgreSQL 16 + 一次性 OIDC 提供方 + 真实 FastAPI + 生产 Next.js + Chromium）运行 `frontend/e2e/platform-auth-e2e.mjs`，覆盖注册→邮箱验证→登录→创建企业→Owner→刷新保持、未验证邮箱（false/缺失声明）登录允许但 UI/API 创建企业 403 且数据库无企业/注册/成员/成员事件行、重复创建/认领/未授权加入拒绝与审计、平台登录与审核+审计、Owner/Admin 拒绝、归档企业 API 拒绝且不撤销成员、离岗撤销+停用与自撤销 409、Host/X-Forwarded/跨源写拒绝、移动端 390×844 无横向溢出。
 - 现有 OIDC Browser Integration 工作流保持运行并已为 Next.js 生产服务注入 `NOMI_PUBLIC_ORIGINS`、`NOMI_OIDC_JWKS_URL` 与 `NOMI_TRUST_PROXY_HEADERS=false`。
+
+## 10. 文件中心与受控全局搜索集成（PR #46）
+
+- 在同一分支/同一 Next.js 应用与共享 BFF 上集成 PR #46（`claude/file-center-search-integration-003` @ `b61b4615`），不新增第二个前端/BFF；`/workbench/files` 与 `/workbench/search` 使用统一认证会话与 `/api/backend` 代理。
+- 保留 PR #46 的安全边界：active membership + active 企业校验、跨企业隔离、共享文件只读、`restricted` 文件对非 owner/admin 不可见、仅 clean 文件可下载、归档对象排除、客户/伙伴需仍处于 `visibility_scope=platform` 且 `searchable_fields` 含 `name` 的披露、不查询消息正文、不返回 storage key。
+- 全局搜索 API 加固（回应 PR #46 复审 `7698725412` 的 P2-1/P2-2）：
+  - `q` 先 `strip()` 再做 2–160 字符校验（Pydantic `StringConstraints(strip_whitespace=True)`）；全空白、去空白后不足 2 字符或超过 160 字符返回 422，不会退化为 `%%` 全匹配。
+  - `offset` 限制为 `0..1000`（`MAX_SEARCH_OFFSET`），每个实体查询 `LIMIT offset+limit` 上限 1050，阻止无界放大；排序稳定（名称、类型、id）。前端搜索分页总数同步封顶，避免请求被拒绝的页。
+  - 回归测试覆盖空白/trim 后过短/过长 `q`、`offset`/`limit` 越界、`entity_type=message` 拒绝、稳定分页、响应不含 `storage_key`。
+- 文件中心筛选（`q`、`scan_status`、`attachment_status`、`visibility`）、排序（`created_at`/`original_name`/`byte_size`）、分页与详情导航（产品/工厂/厂区/文件/伙伴）保留；前端提供中英文切换与移动端适配。

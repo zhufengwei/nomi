@@ -2,6 +2,7 @@ import hashlib
 import io
 from uuid import uuid4
 
+import db_guard
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -98,9 +99,11 @@ def test_clean_application_asset_can_be_bound_and_served_as_product_image(monkey
 
     monkeypatch.setattr("app.core.auth.verify_identity_token", fake_verify)
     settings = get_settings()
+    db_guard.require_isolated_storage_root(settings.private_storage_root)
     engine = create_engine(settings.database_url.replace("+asyncpg", "+psycopg"))
     storage = LocalPrivateStorage(settings.private_storage_root)
     enterprise_id = None
+    outsider_enterprise_id = None
     product_id = None
     application_id = None
     asset_id = uuid4()
@@ -168,6 +171,30 @@ def test_clean_application_asset_can_be_bound_and_served_as_product_image(monkey
                     ),
                     {"enterprise_id": enterprise_id},
                 ).scalar_one()
+                outsider_enterprise_id = connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise (legal_name, country_code)
+                        VALUES ('Product Image Outsider Enterprise', 'CN')
+                        RETURNING id
+                        """
+                    )
+                ).scalar_one()
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO enterprise_membership
+                            (user_account_id, enterprise_id, membership_role,
+                             membership_status, joined_at)
+                        VALUES
+                            (CAST(:account_id AS uuid), :enterprise_id, 'owner', 'active', now())
+                        """
+                    ),
+                    {
+                        "account_id": account.json()["id"],
+                        "enterprise_id": outsider_enterprise_id,
+                    },
+                )
                 application_id = connection.execute(
                     text(
                         """
@@ -317,6 +344,32 @@ def test_clean_application_asset_can_be_bound_and_served_as_product_image(monkey
                 "file_asset_id": str(asset_id),
                 "file_asset_version_id": str(version_id),
             }
+
+            viewer_bind = client.post(
+                f"/api/v1/workbench/products/{product_id}/images",
+                headers=viewer_headers,
+                json=bind_body,
+            )
+            assert viewer_bind.status_code == 403, viewer_bind.text
+
+            outsider_list = client.get(
+                f"/api/v1/workbench/products/{product_id}/images",
+                params={"enterprise_id": str(outsider_enterprise_id)},
+                headers=headers,
+            )
+            assert outsider_list.status_code == 404, outsider_list.text
+            outsider_content = client.get(
+                f"/api/v1/workbench/products/{product_id}/images/{image_id}/content",
+                params={"enterprise_id": str(outsider_enterprise_id)},
+                headers=headers,
+            )
+            assert outsider_content.status_code == 404, outsider_content.text
+            outsider_bind = client.post(
+                f"/api/v1/workbench/products/{product_id}/images",
+                headers=headers,
+                json={**bind_body, "enterprise_id": str(outsider_enterprise_id)},
+            )
+            assert outsider_bind.status_code == 404, outsider_bind.text
 
             _set_scan_state("quarantined", "infected")
             quarantined_bind = client.post(
@@ -513,6 +566,15 @@ def test_clean_application_asset_can_be_bound_and_served_as_product_image(monkey
                     text("DELETE FROM enterprise WHERE id = :id"),
                     {"id": enterprise_id},
                 )
+                if outsider_enterprise_id is not None:
+                    connection.execute(
+                        text("DELETE FROM enterprise_membership WHERE enterprise_id = :id"),
+                        {"id": outsider_enterprise_id},
+                    )
+                    connection.execute(
+                        text("DELETE FROM enterprise WHERE id = :id"),
+                        {"id": outsider_enterprise_id},
+                    )
         if stored:
             storage.delete(storage_key)
         engine.dispose()

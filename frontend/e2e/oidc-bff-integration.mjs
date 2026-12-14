@@ -8,12 +8,15 @@ import { createServer } from "node:http";
 import { spawn, execFileSync } from "node:child_process";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const BASE = process.env.NOMI_TEST_FRONTEND_URL || "http://127.0.0.1:3000";
@@ -53,6 +56,219 @@ async function waitFor(fn, label, timeoutMs = 30000) {
     await sleep(200);
   }
   throw new Error(`Timed out waiting for ${label}: ${String(last)}`);
+}
+
+function parseDatabaseUrl(value, label) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(`${label} cannot be parsed; refusing to run fixture SQL`);
+  }
+  if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") {
+    throw new Error(`${label} scheme ${url.protocol} is not PostgreSQL; refusing to run fixture SQL`);
+  }
+  const database = decodeURIComponent(url.pathname.replace(/^\//, ""));
+  if (!/^nomi_[a-z0-9_]*_(test|e2e)$/.test(database)) {
+    throw new Error(`${label} database ${database} is not a nomi_*_test/nomi_*_e2e disposable database`);
+  }
+  const host = url.hostname.toLowerCase();
+  const allowlist = (process.env.NOMI_TEST_DATABASE_HOST_ALLOWLIST || "")
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean);
+  if (!["localhost", "127.0.0.1", "::1", "[::1]"].includes(host) && !allowlist.includes(host)) {
+    throw new Error(`${label} host ${host} is not local and is not in NOMI_TEST_DATABASE_HOST_ALLOWLIST`);
+  }
+  return { url, database, host, username: decodeURIComponent(url.username) };
+}
+
+let verifiedDockerTarget = null;
+
+function verifyDockerDatabaseIdentity(container, database, username) {
+  const key = `${container}|${database}|${username}`;
+  if (verifiedDockerTarget === key) return;
+  let inspected;
+  try {
+    inspected = execFileSync(
+      "docker",
+      ["inspect", "--format", "{{.State.Running}}|{{range .Config.Env}}{{println .}}{{end}}", container],
+      { encoding: "utf8" },
+    );
+  } catch (error) {
+    throw new Error(`Could not inspect Docker container ${container}: ${error?.message || error}`);
+  }
+  const separator = inspected.indexOf("|");
+  const running = separator >= 0 ? inspected.slice(0, separator).trim() : "";
+  const envBlock = separator >= 0 ? inspected.slice(separator + 1) : "";
+  if (running !== "true") {
+    throw new Error(`Docker container ${container} is not running; refusing to run fixture SQL`);
+  }
+  const env = {};
+  for (const line of envBlock.split(/\r?\n/)) {
+    const index = line.indexOf("=");
+    if (index > 0) env[line.slice(0, index)] = line.slice(index + 1);
+  }
+  if (env.POSTGRES_USER !== username) {
+    throw new Error(
+      `Docker container ${container} does not own user ${username}; refusing to run fixture SQL`,
+    );
+  }
+  let identity;
+  try {
+    identity = execFileSync(
+      "docker",
+      ["exec", "-i", container, "psql", "-U", username, "-d", database, "-X", "-qAt", "-c",
+        "SELECT current_database() || '|' || current_user"],
+      { encoding: "utf8" },
+    ).trim();
+  } catch (error) {
+    throw new Error(`Could not verify the database identity in ${container}: ${error?.message || error}`);
+  }
+  if (identity !== `${database}|${username}`) {
+    throw new Error(`Docker container ${container} resolved ${identity}, expected ${database}|${username}`);
+  }
+  verifiedDockerTarget = key;
+}
+
+function requireDisposableDatabase() {
+  const urlValue = process.env.PSQL_URL?.trim();
+  const container = process.env.PSQL_DOCKER_CONTAINER?.trim();
+  const disposable = process.env.NOMI_TEST_DATABASE_DISPOSABLE?.trim().toLowerCase();
+  const appUrlValue = process.env.NOMI_TEST_DATABASE_URL?.trim();
+  if (!disposable) {
+    throw new Error("NOMI_TEST_DATABASE_DISPOSABLE is required; refusing to touch an unverified database");
+  }
+  if (!appUrlValue) {
+    throw new Error("NOMI_TEST_DATABASE_URL is required so the fixture can prove the expected database identity");
+  }
+  if (!urlValue && !container) {
+    throw new Error("PSQL_URL or PSQL_DOCKER_CONTAINER is required for browser fixture seeding");
+  }
+  const expected = parseDatabaseUrl(appUrlValue, "NOMI_TEST_DATABASE_URL");
+  if (disposable !== expected.database) {
+    throw new Error("NOMI_TEST_DATABASE_DISPOSABLE must equal the NOMI_TEST_DATABASE_URL database name");
+  }
+
+  if (urlValue) {
+    const actual = parseDatabaseUrl(urlValue, "PSQL_URL");
+    if (
+      actual.url.protocol !== expected.url.protocol ||
+      actual.host !== expected.host ||
+      (actual.url.port || "5432") !== (expected.url.port || "5432") ||
+      actual.database !== expected.database ||
+      actual.username !== expected.username
+    ) {
+      throw new Error(
+        "PSQL_URL must match NOMI_TEST_DATABASE_URL scheme/host/port/database/user exactly",
+      );
+    }
+    return { database: expected.database, host: expected.host };
+  }
+
+  if (!/e2e|test/i.test(container)) {
+    throw new Error(`PSQL_DOCKER_CONTAINER ${container} is not a dedicated test/e2e container`);
+  }
+  const containerDatabase = (process.env.PSQL_DOCKER_DB || "").trim().toLowerCase();
+  if (containerDatabase !== expected.database) {
+    throw new Error("PSQL_DOCKER_DB must equal the NOMI_TEST_DATABASE_URL database name");
+  }
+  verifyDockerDatabaseIdentity(container, expected.database, expected.username);
+  return { database: expected.database, host: "docker" };
+}
+
+function runPsql(sql, execOptions = {}) {
+  requireDisposableDatabase();
+  if (process.env.PSQL_URL?.trim()) {
+    return execFileSync("psql", [process.env.PSQL_URL, "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", sql], execOptions);
+  }
+  const database = process.env.PSQL_DOCKER_DB || process.env.NOMI_TEST_DATABASE_DISPOSABLE;
+  return execFileSync(
+    "docker",
+    [
+      "exec", "-i", process.env.PSQL_DOCKER_CONTAINER,
+      "psql",
+      "-U", process.env.PSQL_DOCKER_USER || "gnb",
+      "-d", database,
+      "-X", "-qAt", "-v", "ON_ERROR_STOP=1",
+      "-c", sql,
+    ],
+    execOptions,
+  );
+}
+
+function realPathForGuard(value, label) {
+  const absolute = resolve(value);
+  try {
+    if (existsSync(absolute)) return realpathSync(absolute);
+    const parent = dirname(absolute);
+    if (!existsSync(parent)) {
+      throw new Error(`parent directory ${parent} does not exist`);
+    }
+    return join(realpathSync(parent), basename(absolute));
+  } catch (error) {
+    throw new Error(`${label} cannot be resolved to a real path: ${error?.message || error}`);
+  }
+}
+
+const STORAGE_RUN_DIR_PREFIX = "nomi-test-storage-";
+const STORAGE_RUN_MARKER = ".nomi-test-run-token";
+const STORAGE_TOKEN_RE = /^[0-9a-f]{32,128}$/;
+
+function requireIsolatedStorage() {
+  const rootValue = process.env.NOMI_TEST_STORAGE_ROOT?.trim();
+  const marker = process.env.NOMI_TEST_STORAGE_DISPOSABLE?.trim().toLowerCase();
+  const configured = process.env.PRIVATE_STORAGE_ROOT?.trim();
+  const token = process.env.NOMI_TEST_STORAGE_RUN_TOKEN?.trim().toLowerCase();
+  if (!rootValue || !["1", "true", "yes", "on"].includes(marker)) {
+    throw new Error("NOMI_TEST_STORAGE_ROOT and NOMI_TEST_STORAGE_DISPOSABLE=1 are required for the browser upload fixture");
+  }
+  if (!configured) {
+    throw new Error("PRIVATE_STORAGE_ROOT must be set so the E2E can prove the backend uses the disposable storage root");
+  }
+  const root = realPathForGuard(rootValue, "NOMI_TEST_STORAGE_ROOT");
+  const appRoot = realPathForGuard(configured, "PRIVATE_STORAGE_ROOT");
+  if (root !== appRoot) {
+    throw new Error("NOMI_TEST_STORAGE_ROOT must equal PRIVATE_STORAGE_ROOT");
+  }
+  const normalised = root.replace(/\\/g, "/").toLowerCase();
+  if (normalised.endsWith("var/private-uploads")) {
+    throw new Error("the repository default var/private-uploads is not disposable test storage");
+  }
+  const tempRoot = realpathSync(tmpdir());
+  if (root === tempRoot || !root.startsWith(tempRoot + sep)) {
+    throw new Error(
+      `test storage root ${root} must be a unique directory under the system temporary directory ${tempRoot}; ` +
+      "persistent paths are rejected even when their name contains a test marker",
+    );
+  }
+  if (!token || !STORAGE_TOKEN_RE.test(token)) {
+    throw new Error(
+      "NOMI_TEST_STORAGE_RUN_TOKEN must hold a per-run random hex token (at least 32 characters); " +
+      "a shared or caller-supplied directory cannot prove it belongs to this run",
+    );
+  }
+  if (!basename(root).startsWith(STORAGE_RUN_DIR_PREFIX)) {
+    throw new Error(
+      `test storage root ${root} must be created by this run with the '${STORAGE_RUN_DIR_PREFIX}' prefix ` +
+      "(e.g. mkdtemp); fixed or shared paths are rejected",
+    );
+  }
+  let markerToken;
+  try {
+    markerToken = readFileSync(join(root, STORAGE_RUN_MARKER), "utf8").trim().toLowerCase();
+  } catch (error) {
+    throw new Error(
+      `test storage root ${root} has no readable ${STORAGE_RUN_MARKER} written when the run created it; ` +
+      `an existing or shared temporary directory is not a disposable run root (${error?.message || error})`,
+    );
+  }
+  if (markerToken !== token) {
+    throw new Error(
+      `test storage root ${root} belongs to a different run (${STORAGE_RUN_MARKER} does not match ` +
+      "NOMI_TEST_STORAGE_RUN_TOKEN); concurrent runs must not share a root",
+    );
+  }
 }
 
 const { privateKey, publicKey } = generateKeyPairSync("rsa", {
@@ -256,7 +472,7 @@ class CDP {
 
 
 function seedBrowserEnterprise(accountId) {
-  assert(process.env.PSQL_URL, "PSQL_URL is required for isolated browser product seeding");
+  assert(process.env.PSQL_URL || process.env.PSQL_DOCKER_CONTAINER, "PSQL_URL or PSQL_DOCKER_CONTAINER is required for isolated browser product seeding");
   assert(/^[0-9a-f-]{36}$/i.test(accountId), "Unexpected account UUID for browser seed");
   const suffix = randomBytes(5).toString("hex");
   const sql = `
@@ -265,13 +481,39 @@ function seedBrowserEnterprise(accountId) {
       v_enterprise_id uuid;
       v_outsider_enterprise_id uuid;
       v_outsider_owner_id uuid;
+      v_outsider_owner_membership_id uuid;
+      v_third_enterprise_id uuid;
       v_factory_id uuid;
       v_facility_id uuid;
+      v_inbound_conversation_id uuid;
+      v_third_conversation_id uuid;
+      v_application_id uuid;
+      v_outsider_application_id uuid;
+      v_file_asset_id uuid;
+      v_file_version_id uuid;
+      v_file_storage_key text;
+      v_restricted_file_asset_id uuid;
+      v_restricted_file_version_id uuid;
+      v_restricted_file_storage_key text;
     BEGIN
       CREATE TEMP TABLE browser_fixture_result (
         enterprise_id uuid,
         factory_id uuid,
-        outsider_enterprise_id uuid
+        outsider_enterprise_id uuid,
+        outsider_owner_id uuid,
+        outsider_owner_membership_id uuid,
+        inbound_conversation_id uuid,
+        third_enterprise_id uuid,
+        third_conversation_id uuid,
+        outsider_name text,
+        application_id uuid,
+        outsider_application_id uuid,
+        file_asset_id uuid,
+        file_version_id uuid,
+        file_storage_key text,
+        restricted_file_asset_id uuid,
+        restricted_file_version_id uuid,
+        restricted_file_storage_key text
       );
 
       INSERT INTO enterprise (legal_name, country_code)
@@ -301,13 +543,24 @@ function seedBrowserEnterprise(accountId) {
 
       INSERT INTO enterprise_membership
         (user_account_id, enterprise_id, membership_role, membership_status, joined_at)
-      VALUES (v_outsider_owner_id, v_outsider_enterprise_id, 'owner', 'active', now());
+      VALUES (v_outsider_owner_id, v_outsider_enterprise_id, 'owner', 'active', now())
+      RETURNING id INTO v_outsider_owner_membership_id;
 
       -- The authenticated browser account is a viewer in the second tenant;
       -- a separate fixture owner preserves the active-owner invariant.
       INSERT INTO enterprise_membership
         (user_account_id, enterprise_id, membership_role, membership_status, joined_at)
       VALUES ('${accountId}'::uuid, v_outsider_enterprise_id, 'viewer', 'active', now());
+
+      -- A third tenant used only for a non-participant conversation. The browser
+      -- account is deliberately not a member here.
+      INSERT INTO enterprise (legal_name, country_code)
+      VALUES ('NOMI Browser E2E Third ${suffix}', 'CN')
+      RETURNING id INTO v_third_enterprise_id;
+
+      INSERT INTO enterprise_membership
+        (user_account_id, enterprise_id, membership_role, membership_status, joined_at)
+      VALUES (v_outsider_owner_id, v_third_enterprise_id, 'owner', 'active', now());
 
       INSERT INTO factory_profile (profile_name)
       VALUES ('NOMI Browser E2E Factory ${suffix}')
@@ -323,23 +576,180 @@ function seedBrowserEnterprise(accountId) {
       INSERT INTO factory_profile_facility (factory_profile_id, facility_id, relation_type)
       VALUES (v_factory_id, v_facility_id, 'production_site');
 
+      -- The second tenant is deliberately platform-visible so the browser can
+      -- find/bookmark it and address a real conversation to it.
+      INSERT INTO enterprise_directory_profile
+        (enterprise_id, visibility_scope, searchable_fields, updated_by_account_id)
+      VALUES
+        (v_outsider_enterprise_id, 'platform', '["name","location"]'::jsonb, v_outsider_owner_id);
+
+      -- Seed one inbound, unread business conversation so the browser can
+      -- exercise inbox -> read -> accept -> relationship without fabricating UI state.
+      INSERT INTO platform_conversation
+        (conversation_type, subject, initiator_account_id,
+         initiator_enterprise_id, initiator_membership_id, recipient_enterprise_id)
+      VALUES
+        ('purchase_inquiry', 'Browser inbound inquiry ${suffix}',
+         v_outsider_owner_id, v_outsider_enterprise_id,
+         v_outsider_owner_membership_id, v_enterprise_id)
+      RETURNING id INTO v_inbound_conversation_id;
+
+      INSERT INTO platform_message
+        (conversation_id, sender_kind, sender_account_id,
+         sender_enterprise_id, sender_membership_id, message_type, body)
+      VALUES
+        (v_inbound_conversation_id, 'user', v_outsider_owner_id,
+         v_outsider_enterprise_id, v_outsider_owner_membership_id,
+         'purchase_inquiry', 'Please quote the browser fixture product.');
+
+      INSERT INTO platform_conversation
+        (conversation_type, subject, initiator_account_id,
+         initiator_enterprise_id, initiator_membership_id, recipient_enterprise_id)
+      VALUES
+        ('sourcing_request', 'Browser third-party inquiry ${suffix}',
+         v_outsider_owner_id, v_outsider_enterprise_id,
+         v_outsider_owner_membership_id, v_third_enterprise_id)
+      RETURNING id INTO v_third_conversation_id;
+
+      -- Product image upload reuses the supplier-application attachment scan
+      -- pipeline. Keep a draft application scoped to this enterprise so the
+      -- browser can create a real upload intent.
+      INSERT INTO supplier_application
+        (applicant_account_id, application_kind, enterprise_id, status)
+      VALUES
+        ('${accountId}'::uuid, 'new_supplier', v_enterprise_id, 'draft')
+      RETURNING id INTO v_application_id;
+
+      INSERT INTO supplier_application
+        (applicant_account_id, application_kind, enterprise_id, status)
+      VALUES
+        (v_outsider_owner_id, 'new_supplier', v_outsider_enterprise_id, 'draft')
+      RETURNING id INTO v_outsider_application_id;
+
+      -- Seed one clean enterprise file through the same attachment pipeline the
+      -- file center reads. The bytes are written below into the isolated
+      -- storage root before the browser starts; no scan state is fabricated.
+      v_file_storage_key := 'browser-e2e-files/' || gen_random_uuid()::text || '.txt';
+      INSERT INTO file_asset
+        (storage_key, original_name, mime_type, byte_size, sha256,
+         uploaded_by_account_id, ownership_scope, visibility)
+      VALUES
+        (v_file_storage_key, 'NOMI Browser E2E File ${suffix}.txt', 'text/plain',
+         octet_length('browser-e2e-file'), repeat('a', 64),
+         '${accountId}'::uuid, 'enterprise_owned', 'private')
+      RETURNING id INTO v_file_asset_id;
+
+      INSERT INTO file_asset_version
+        (file_asset_id, version_no, storage_key, sha256, byte_size)
+      VALUES
+        (v_file_asset_id, 1, v_file_storage_key, repeat('a', 64),
+         octet_length('browser-e2e-file'))
+      RETURNING id INTO v_file_version_id;
+
+      INSERT INTO supplier_application_attachment
+        (application_id, step_code, storage_key, file_name, mime_type,
+         file_size_bytes, uploaded_by_account_id, file_asset_id,
+         file_asset_version_id, attachment_category, attachment_status,
+         declared_mime_type, detected_mime_type, sha256, scan_status,
+         verified_at)
+      VALUES
+        (v_application_id, 'site_media', v_file_storage_key,
+         'NOMI Browser E2E File ${suffix}.txt', 'text/plain',
+         octet_length('browser-e2e-file'), '${accountId}'::uuid,
+         v_file_asset_id, v_file_version_id, 'evidence', 'available',
+         'text/plain', 'text/plain', repeat('a', 64), 'clean', now());
+
+      -- A restricted file owned by the second tenant: the browser is a viewer
+      -- there and must not see or download it.
+      v_restricted_file_storage_key := 'browser-e2e-files/' || gen_random_uuid()::text || '.txt';
+      INSERT INTO file_asset
+        (storage_key, original_name, mime_type, byte_size, sha256,
+         uploaded_by_account_id, ownership_scope, visibility)
+      VALUES
+        (v_restricted_file_storage_key, 'NOMI Browser E2E Restricted ${suffix}.txt',
+         'text/plain', octet_length('restricted-file'), repeat('b', 64),
+         v_outsider_owner_id, 'enterprise_owned', 'restricted')
+      RETURNING id INTO v_restricted_file_asset_id;
+
+      INSERT INTO file_asset_version
+        (file_asset_id, version_no, storage_key, sha256, byte_size)
+      VALUES
+        (v_restricted_file_asset_id, 1, v_restricted_file_storage_key,
+         repeat('b', 64), octet_length('restricted-file'))
+      RETURNING id INTO v_restricted_file_version_id;
+
+      INSERT INTO supplier_application_attachment
+        (application_id, step_code, storage_key, file_name, mime_type,
+         file_size_bytes, uploaded_by_account_id, file_asset_id,
+         file_asset_version_id, attachment_category, attachment_status,
+         declared_mime_type, detected_mime_type, sha256, scan_status,
+         verified_at)
+      VALUES
+        (v_outsider_application_id, 'site_media', v_restricted_file_storage_key,
+         'NOMI Browser E2E Restricted ${suffix}.txt', 'text/plain',
+         octet_length('restricted-file'), v_outsider_owner_id,
+         v_restricted_file_asset_id, v_restricted_file_version_id,
+         'evidence', 'available', 'text/plain', 'text/plain',
+         repeat('b', 64), 'clean', now());
+
       INSERT INTO browser_fixture_result
-      VALUES (v_enterprise_id, v_factory_id, v_outsider_enterprise_id);
+      VALUES (
+        v_enterprise_id,
+        v_factory_id,
+        v_outsider_enterprise_id,
+        v_outsider_owner_id,
+        v_outsider_owner_membership_id,
+        v_inbound_conversation_id,
+        v_third_enterprise_id,
+        v_third_conversation_id,
+        'NOMI Browser E2E Outsider ${suffix}',
+        v_application_id,
+        v_outsider_application_id,
+        v_file_asset_id,
+        v_file_version_id,
+        v_file_storage_key,
+        v_restricted_file_asset_id,
+        v_restricted_file_version_id,
+        v_restricted_file_storage_key
+      );
     END
     $fixture$;
 
     SELECT json_build_object(
       'enterprise_id', enterprise_id::text,
       'factory_id', factory_id::text,
-      'outsider_enterprise_id', outsider_enterprise_id::text
+      'outsider_enterprise_id', outsider_enterprise_id::text,
+      'outsider_owner_id', outsider_owner_id::text,
+      'outsider_owner_membership_id', outsider_owner_membership_id::text,
+      'inbound_conversation_id', inbound_conversation_id::text,
+      'third_enterprise_id', third_enterprise_id::text,
+      'third_conversation_id', third_conversation_id::text,
+      'outsider_name', outsider_name,
+      'application_id', application_id::text,
+      'outsider_application_id', outsider_application_id::text,
+      'file_asset_id', file_asset_id::text,
+      'file_version_id', file_version_id::text,
+      'file_storage_key', file_storage_key,
+      'restricted_file_asset_id', restricted_file_asset_id::text,
+      'restricted_file_version_id', restricted_file_version_id::text,
+      'restricted_file_storage_key', restricted_file_storage_key
     )::text
     FROM browser_fixture_result;
   `; 
-  const output = execFileSync("psql", [process.env.PSQL_URL, "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", sql], {
+  const output = runPsql(sql, {
     env: process.env, encoding: "utf8"
   }).trim();
   assert(output, "PostgreSQL browser fixture seeding returned no row");
   return JSON.parse(output);
+}
+
+function writeBrowserStorageFixture(key, contents) {
+  const root = process.env.PRIVATE_STORAGE_ROOT?.trim();
+  assert(root, "PRIVATE_STORAGE_ROOT is required to write browser file fixtures");
+  const target = join(root, ...key.split("/"));
+  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+  writeFileSync(target, contents, { mode: 0o600 });
+  return target;
 }
 
 async function clickButtonText(cdp, text, scope) {
@@ -352,13 +762,44 @@ async function clickButtonText(cdp, text, scope) {
   }
 }
 
+async function closeVisibleModal(cdp, title) {
+  const expression = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.getClientRects().length > 0 && item.innerText.includes(" + JSON.stringify(title) + ")); const button = modal?.querySelector('.ant-modal-close'); if (!button) return false; button.click(); return true; })()";
+  assert(await cdp.evaluate(expression), "Could not close modal: " + title);
+  await waitFor(async () => cdp.evaluate("!Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.getClientRects().length > 0 && item.innerText.includes(" + JSON.stringify(title) + "))"), "modal closed: " + title);
+}
+
 async function fillInput(cdp, selector, value) {
   const expression = "(() => { const el = document.querySelector(" + JSON.stringify(selector) + "); if (!el) return false; const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set; if (!setter) return false; setter.call(el, " + JSON.stringify(value) + "); el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); el.blur(); return true; })()";
   assert(await cdp.evaluate(expression), "Could not fill input: " + selector);
 }
 
-async function chooseSelectOption(cdp, fieldLabel, optionText) {
-  const openExpression = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.getClientRects().length > 0 && item.innerText.includes('新建产品档案')); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes(" + JSON.stringify(fieldLabel) + ")); const select = field?.querySelector('.ant-select:not(.ant-select-disabled)'); if (!select) return false; const target = select.querySelector('.ant-select-content') || select; target.dispatchEvent(new MouseEvent('mousedown', {bubbles:true, cancelable:true, view:window})); target.click(); return true; })()";
+async function clickButtonInRow(cdp, rowText, buttonText) {
+  const expression = "(() => { const rows = Array.from(document.querySelectorAll('.ant-table-row')).filter((item) => item.getClientRects().length > 0 && item.innerText.includes(" + JSON.stringify(rowText) + ")); const row = rows.find((item) => Array.from(item.querySelectorAll('button')).some((button) => button.innerText.replace(/\\s+/g, '').includes(" + JSON.stringify(buttonText) + "))); if (!row) return false; const button = Array.from(row.querySelectorAll('button')).find((item) => item.innerText.replace(/\\s+/g, '').includes(" + JSON.stringify(buttonText) + ")); if (!button) return false; button.click(); return true; })()";
+  assert(await cdp.evaluate(expression), "Could not click " + buttonText + " in row " + rowText);
+}
+
+async function browserFetch(cdp, path, init = {}) {
+  const expression = "(async () => { const r = await fetch(" + JSON.stringify(path) + ", " + JSON.stringify({ cache: "no-store", ...init }) + "); let body = null; try { body = await r.json(); } catch {} return { status: r.status, body }; })()";
+  return cdp.evaluate(expression);
+}
+
+async function clickListRow(cdp, text) {
+  const expression = "(() => { const item = Array.from(document.querySelectorAll('.ant-list-item')).find((row) => row.getClientRects().length > 0 && row.innerText.includes(" + JSON.stringify(text) + ")); if (!item) return false; item.click(); return true; })()";
+  assert(await cdp.evaluate(expression), "Could not open list row: " + text);
+}
+
+async function clickText(cdp, text, scope = "document") {
+  const expression = "(() => { const visible = (item) => item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden'; const root = " + (scope === "document" ? "document" : "document.querySelector(" + JSON.stringify(scope) + ")") + "; if (!root) return false; const candidates = Array.from(root.querySelectorAll('button, .ant-segmented-item-label, .ant-list-item, .ant-table-row, a, div')); const target = candidates.find((item) => visible(item) && item.innerText.trim() === " + JSON.stringify(text) + "); if (!target) return false; target.click(); return true; })()";
+  assert(await cdp.evaluate(expression), "Could not click text: " + text);
+}
+
+async function fillInviteField(cdp, modalTitle, label, value, selector = "input") {
+  const expression = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.getClientRects().length > 0 && item.innerText.includes(" + JSON.stringify(modalTitle) + ")); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes(" + JSON.stringify(label) + ")); const el = field?.querySelector(" + JSON.stringify(selector) + "); if (!el) return false; const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set; if (!setter) return false; setter.call(el, " + JSON.stringify(value) + "); el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return true; })()";
+  assert(await cdp.evaluate(expression), "Could not fill " + label + " in " + modalTitle);
+}
+
+async function chooseSelectOption(cdp, fieldLabel, optionText, modalTitle = "新建产品档案") {
+  const openExpression = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.getClientRects().length > 0 && item.innerText.includes(" + JSON.stringify(modalTitle) + ")); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes(" + JSON.stringify(fieldLabel) + ")); const select = field?.querySelector('.ant-select:not(.ant-select-disabled)'); if (!select) return false; const target = select.querySelector('.ant-select-content') || select; target.dispatchEvent(new MouseEvent('mousedown', {bubbles:true, cancelable:true, view:window})); target.click(); return true; })()";
   const opened = await cdp.evaluate(openExpression);
   if (!opened) {
     const diagnostic = await cdp.evaluate("(() => { const modals = Array.from(document.querySelectorAll('.ant-modal')).map((item) => ({visible: item.getClientRects().length > 0, text: item.innerText.slice(0, 500), fields: Array.from(item.querySelectorAll('.invite-field')).map((field) => ({text: field.innerText, hasSelect: Boolean(field.querySelector('.ant-select-selector')), html: field.outerHTML.slice(0, 1200)}))})); return modals; })()");
@@ -374,14 +815,202 @@ async function chooseSelectOption(cdp, fieldLabel, optionText) {
   assert(chosen, "Could not select option " + optionText);
 }
 
+function sqlLiteral(value) {
+  return "'" + String(value).replace(/'/g, "''") + "'";
+}
+
+function psqlJson(sql) {
+  assert(process.env.PSQL_URL || process.env.PSQL_DOCKER_CONTAINER, "PSQL_URL or PSQL_DOCKER_CONTAINER is required for isolated browser fixture access");
+  const output = runPsql(sql, {
+    env: process.env,
+    encoding: "utf8",
+  }).trim();
+  assert(output, "PostgreSQL fixture query returned no row");
+  return JSON.parse(output);
+}
+
+function latestAttachment(applicationId, filename) {
+  return psqlJson(`
+    SELECT json_build_object(
+      'attachment_id', a.id::text,
+      'file_asset_id', a.file_asset_id::text,
+      'file_asset_version_id', a.file_asset_version_id::text,
+      'attachment_status', a.attachment_status,
+      'scan_status', a.scan_status,
+      'sha256', a.sha256
+    )::text
+    FROM supplier_application_attachment a
+    WHERE a.application_id = ${sqlLiteral(applicationId)}::uuid
+      AND a.file_name = ${sqlLiteral(filename)}
+      AND a.deleted_at IS NULL
+    ORDER BY a.created_at DESC, a.id DESC
+    LIMIT 1;
+  `);
+}
+
+/**
+ * Explicit CI-only scanner fixture. The production scanner writes these same
+ * columns after inspecting the stored object; this helper never fakes a
+ * production scan result outside the disposable browser database.
+ */
+function setAttachmentState(attachmentId, attachmentStatus, scanStatus) {
+  runPsql(
+    `UPDATE supplier_application_attachment
+     SET attachment_status = ${sqlLiteral(attachmentStatus)},
+         scan_status = ${sqlLiteral(scanStatus)},
+         verified_at = CASE WHEN ${sqlLiteral(scanStatus)} = 'clean' THEN now() ELSE NULL END
+     WHERE id = ${sqlLiteral(attachmentId)}::uuid;`,
+    { env: process.env, encoding: "utf8" },
+  );
+}
+
+async function setFileInput(cdp, selector, filePath) {
+  await cdp.send("DOM.enable");
+  const { root } = await cdp.send("DOM.getDocument", { depth: -1 });
+  const { nodeId } = await cdp.send("DOM.querySelector", { nodeId: root.nodeId, selector });
+  assert(nodeId, "File input not found: " + selector);
+  await cdp.send("DOM.setFileInputFiles", { files: [filePath], nodeId });
+}
+
+/** Best-effort cleanup of fixture-owned rows; the CI database itself is disposable. */
+function cleanupBrowserFixture(fixture) {
+  if (!fixture || (!process.env.PSQL_URL && !process.env.PSQL_DOCKER_CONTAINER)) return;
+  const {
+    enterprise_id: enterpriseId,
+    outsider_enterprise_id: outsiderId,
+    outsider_owner_id: outsiderOwnerId,
+    third_enterprise_id: thirdId,
+    factory_id: factoryId,
+    application_id: applicationId,
+    outsider_application_id: outsiderApplicationId,
+  } = fixture;
+  const sql = `
+    DO $cleanup$
+    DECLARE
+      v_asset_ids uuid[];
+      v_facility_ids uuid[];
+    BEGIN
+      PERFORM set_config('lock_timeout', '5s', true);
+      SELECT array_agg(file_asset_id) INTO v_asset_ids
+      FROM supplier_application_attachment
+      WHERE application_id IN (
+        ${sqlLiteral(applicationId)}::uuid,
+        ${sqlLiteral(outsiderApplicationId)}::uuid
+      );
+
+      DELETE FROM product_image WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid;
+      DELETE FROM file_asset_relation
+      WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM supplier_attachment_upload_intent
+      WHERE application_id IN (
+        ${sqlLiteral(applicationId)}::uuid,
+        ${sqlLiteral(outsiderApplicationId)}::uuid
+      );
+      DELETE FROM supplier_application_attachment
+      WHERE application_id IN (
+        ${sqlLiteral(applicationId)}::uuid,
+        ${sqlLiteral(outsiderApplicationId)}::uuid
+      );
+
+      IF v_asset_ids IS NOT NULL THEN
+        DELETE FROM file_asset_version WHERE file_asset_id = ANY(v_asset_ids);
+        DELETE FROM file_asset WHERE id = ANY(v_asset_ids);
+      END IF;
+
+      DELETE FROM supplier_application
+      WHERE id IN (
+        ${sqlLiteral(applicationId)}::uuid,
+        ${sqlLiteral(outsiderApplicationId)}::uuid
+      );
+      DELETE FROM product_variant_specification WHERE variant_id IN (SELECT id FROM product_variant WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid));
+      DELETE FROM product_attribute_value WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM product_price_tier WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM product_moq WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM product_variant WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM product_model WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM product_material WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM product_factory_relation WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM product_gnb_category WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM product_enterprise_category WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid;
+      DELETE FROM enterprise_factory_relation
+      WHERE enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid);
+      SELECT array_agg(facility_id) INTO v_facility_ids
+      FROM factory_profile_facility
+      WHERE factory_profile_id = ${sqlLiteral(factoryId)}::uuid;
+      DELETE FROM factory_profile_facility WHERE factory_profile_id = ${sqlLiteral(factoryId)}::uuid;
+      IF v_facility_ids IS NOT NULL THEN
+        DELETE FROM facility WHERE id = ANY(v_facility_ids);
+      END IF;
+      DELETE FROM factory_profile WHERE id = ${sqlLiteral(factoryId)}::uuid;
+      DELETE FROM enterprise_cooperation_relationship
+      WHERE initiator_enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid)
+         OR recipient_enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid, ${sqlLiteral(thirdId)}::uuid);
+      DELETE FROM platform_conversation_read_state
+      WHERE conversation_id IN (
+        SELECT id FROM platform_conversation
+        WHERE initiator_enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid)
+           OR recipient_enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid, ${sqlLiteral(thirdId)}::uuid)
+      );
+      DELETE FROM platform_message
+      WHERE conversation_id IN (
+        SELECT id FROM platform_conversation
+        WHERE initiator_enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid)
+           OR recipient_enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid, ${sqlLiteral(thirdId)}::uuid)
+      );
+      DELETE FROM platform_conversation_participant
+      WHERE conversation_id IN (
+        SELECT id FROM platform_conversation
+        WHERE initiator_enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid)
+           OR recipient_enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid, ${sqlLiteral(thirdId)}::uuid)
+      );
+      DELETE FROM platform_conversation
+      WHERE initiator_enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid)
+         OR recipient_enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid, ${sqlLiteral(thirdId)}::uuid);
+      DELETE FROM enterprise_partner_bookmark
+      WHERE owner_enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid, ${sqlLiteral(thirdId)}::uuid)
+         OR target_enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid, ${sqlLiteral(thirdId)}::uuid);
+      DELETE FROM enterprise_directory_profile
+      WHERE enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid, ${sqlLiteral(thirdId)}::uuid);
+      DELETE FROM enterprise_product_category
+      WHERE enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid, ${sqlLiteral(thirdId)}::uuid);
+      DELETE FROM enterprise_membership
+      WHERE enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid, ${sqlLiteral(thirdId)}::uuid);
+      DELETE FROM user_account
+      WHERE id = ${sqlLiteral(outsiderOwnerId)}::uuid
+        AND identity_provider = 'nomi_browser_fixture';
+      DELETE FROM enterprise
+      WHERE id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid, ${sqlLiteral(thirdId)}::uuid);
+    END
+    $cleanup$;
+  `;
+  try {
+    runPsql(sql, {
+      env: process.env,
+      encoding: "utf8",
+    });
+  } catch (error) {
+    throw new Error("Browser fixture cleanup failed; refusing to report PASS: " + (error?.message || error));
+  }
+}
+
 async function main() {
   assert(chromePath, `Chrome/Chromium not found; candidates: ${chromeCandidates.join(", ")}`);
+  requireDisposableDatabase();
+  requireIsolatedStorage();
   await new Promise((resolve, reject) => {
     issuerServer.once("error", reject);
     issuerServer.listen(OIDC_PORT, "127.0.0.1", resolve);
   });
 
   const profile = mkdtempSync(join(tmpdir(), "nomi-oidc-browser-"));
+  const fixtureDir = mkdtempSync(join(tmpdir(), "nomi-oidc-fixtures-"));
+  const imageFixturePath = join(fixtureDir, "browser-product.png");
+  const imageFixtureBytes = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z5ZkAAAAASUVORK5CYII=",
+    "base64",
+  );
+  writeFileSync(imageFixturePath, imageFixtureBytes);
   const chrome = spawn(chromePath, [
     "--headless=new",
     "--no-sandbox",
@@ -395,6 +1024,8 @@ async function main() {
   ], { stdio: "ignore", detached: true });
 
   let cdp;
+  let seeded = null;
+  const fixtureStoragePaths = [];
   try {
     const portFile = join(profile, "DevToolsActivePort");
     const devtoolsPort = await waitFor(() => {
@@ -473,10 +1104,10 @@ async function main() {
 
     // Exercise the real no-membership/no-invitation entry point before seeding
     // any enterprise. Opening the enrollment route must not create membership.
-    const identityDiagnostics = execFileSync("psql", [
-      process.env.PSQL_URL, "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c",
-      "SELECT json_build_object('accounts', (SELECT json_agg(json_build_object('identity_provider', identity_provider, 'subject_id', subject_id, 'email', email)) FROM user_account WHERE lower(email) = lower('" + TEST_EMAIL + "')), 'platform_assignments', (SELECT count(*) FROM user_platform_role WHERE user_account_id IN (SELECT id FROM user_account WHERE lower(email) = lower('" + TEST_EMAIL + "'))))::text"
-    ], { env: process.env, encoding: "utf8" }).trim();
+    const identityDiagnostics = runPsql(
+      "SELECT json_build_object('accounts', (SELECT json_agg(json_build_object('identity_provider', identity_provider, 'subject_id', subject_id, 'email', email)) FROM user_account WHERE lower(email) = lower('" + TEST_EMAIL + "')), 'platform_assignments', (SELECT count(*) FROM user_platform_role WHERE user_account_id IN (SELECT id FROM user_account WHERE lower(email) = lower('" + TEST_EMAIL + "'))))::text",
+      { env: process.env, encoding: "utf8" },
+    ).trim();
     console.log("[browser] identity authorization fixture", identityDiagnostics);
     try {
       await waitFor(async () => cdp.evaluate(
@@ -499,7 +1130,11 @@ async function main() {
     await cdp.evaluate("window.location.assign('/workbench')");
     await waitFor(async () => cdp.evaluate("window.location.pathname === '/workbench'"), "return to empty workbench");
 
-    const seeded = seedBrowserEnterprise(session.body.account.id);
+    seeded = seedBrowserEnterprise(session.body.account.id);
+    fixtureStoragePaths.push(
+      writeBrowserStorageFixture(seeded.file_storage_key, "browser-e2e-file"),
+      writeBrowserStorageFixture(seeded.restricted_file_storage_key, "restricted-file"),
+    );
     const refreshedOrganizations = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/organizations', {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
     assert(refreshedOrganizations.status === 200, "Could not refresh organizations after isolated fixture seeding");
     assert(refreshedOrganizations.body.items.some((item) => item.enterprise_id === seeded.enterprise_id), "Seeded enterprise was not visible through organizations BFF");
@@ -568,9 +1203,100 @@ async function main() {
     const updatedProductName = productName + " Updated";
     const setUpdatedName = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.innerText.includes('编辑产品基本资料')); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes('产品名称')); const input = field?.querySelector('input'); if (!input) return false; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, " + JSON.stringify(updatedProductName) + "); input.dispatchEvent(new Event('input',{bubbles:true})); input.dispatchEvent(new Event('change',{bubbles:true})); return true; })()";
     assert(await cdp.evaluate(setUpdatedName), "Product edit name field was not available");
+    await cdp.evaluate("(() => { window.__nomiMutations = []; const original = window.fetch; window.fetch = async (...args) => { const response = await original(...args); const method = String(args[1]?.method || 'GET').toUpperCase(); if (method !== 'GET') { let body = null; try { body = await response.clone().text(); } catch {} window.__nomiMutations.push({url: String(args[0]), method, status: response.status, requestBody: typeof args[1]?.body === 'string' ? args[1].body : null, body}); } return response; }; return true; })()");
     await clickButtonText(cdp, "保存", ".ant-modal");
+    // Regression: an uncategorized product (allowed at creation) must still be
+    // editable. The old gate required a NOMI/custom category here and silently
+    // refused to send the update, leaving the modal open forever.
+    await waitFor(async () => cdp.evaluate("!Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('编辑产品基本资料') && item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden')"), "edit product modal closed after save");
+    const productUpdateRequest = await cdp.evaluate("window.__nomiMutations.find((item) => item.method === 'PUT' && item.url.includes('/api/backend/workbench/products/" + product.product_id + "'))");
+    assert(productUpdateRequest?.status === 200, "Product basics PUT was not sent successfully: " + JSON.stringify(productUpdateRequest));
+    const productUpdatePayload = JSON.parse(productUpdateRequest.requestBody || "{}");
+    assert(productUpdatePayload.enterprise_id === seeded.enterprise_id, "Product basics PUT used the wrong enterprise scope: " + JSON.stringify(productUpdatePayload));
+    assert(productUpdatePayload.product_name === updatedProductName, "Product basics PUT request body did not contain the updated name");
+    assert(JSON.parse(productUpdateRequest.body).product_name === updatedProductName, "Product basics PUT response did not contain the updated name");
     const updatedDetail = await waitFor(async () => cdp.evaluate("(async () => { const r = await fetch(" + JSON.stringify(detailUrl) + ", {cache:'no-store'}); if (!r.ok) return null; const body = await r.json(); return body.product_name === " + JSON.stringify(updatedProductName) + " ? body : null; })()"), "updated product persisted");
     assert(updatedDetail.models?.[0]?.variants?.[0]?.specifications?.[0]?.attribute_value === "10", "Product update unexpectedly lost model specifications");
+
+    // --- Product image: real browser upload -> scan gate -> bind -> read back ---
+    const imageFilename = "browser-product.png";
+    await clickButtonText(cdp, "上传图片", ".ant-drawer");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('上传产品图片') && item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden')"), "product image modal");
+    // The application options load asynchronously; the select is disabled until
+    // the fetch resolves, so wait for it to become actionable before opening it.
+    await waitFor(async () => cdp.evaluate("(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.getClientRects().length > 0 && item.innerText.includes('上传产品图片')); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes('关联供应商申请')); const select = field?.querySelector('.ant-select'); return Boolean(select && !select.classList.contains('ant-select-disabled')); })()"), "image application options loaded");
+    await chooseSelectOption(cdp, "关联供应商申请", seeded.application_id.slice(0, 8), "上传产品图片");
+    await setFileInput(cdp, ".ant-modal input[type=file]", imageFixturePath);
+    await clickButtonText(cdp, "上传并绑定", ".ant-modal");
+    await waitFor(async () => cdp.evaluate("document.body.innerText.includes('等待安全扫描')"), "pending image binding rejected");
+    const pendingAttachment = latestAttachment(seeded.application_id, imageFilename);
+    assert(pendingAttachment.scan_status === "pending", "Uploaded image should start in pending scan state");
+    console.log("[browser] image upload created pending scan attachment", pendingAttachment.attachment_id);
+
+    const imageBindUrl = "/api/backend/workbench/products/" + product.product_id + "/images";
+    const bindImage = (assetId, versionId) => cdp.evaluate(
+      "(async () => { const r = await fetch(" + JSON.stringify(imageBindUrl) + ", {method:'POST', headers:{'Content-Type':'application/json'}, cache:'no-store', body: JSON.stringify({enterprise_id:" + JSON.stringify(seeded.enterprise_id) + ", file_asset_id:" + JSON.stringify(assetId) + ", file_asset_version_id:" + JSON.stringify(versionId) + ", caption:'Browser product image', sort_order:0, is_primary:true})}); let body=null; try { body = await r.json(); } catch {} return {status:r.status, body}; })()"
+    );
+
+    const pendingBind = await bindImage(pendingAttachment.file_asset_id, pendingAttachment.file_asset_version_id);
+    assert(pendingBind.status === 409 && /awaiting the security scan/.test(String(pendingBind.body?.detail)), "Pending image binding was not rejected: " + JSON.stringify(pendingBind));
+
+    setAttachmentState(pendingAttachment.attachment_id, "quarantined", "infected");
+    const infectedBind = await bindImage(pendingAttachment.file_asset_id, pendingAttachment.file_asset_version_id);
+    assert(infectedBind.status === 409 && /quarantined/.test(String(infectedBind.body?.detail)), "Infected image binding was not rejected: " + JSON.stringify(infectedBind));
+
+    setAttachmentState(pendingAttachment.attachment_id, "pending_validation", "error");
+    const errorBind = await bindImage(pendingAttachment.file_asset_id, pendingAttachment.file_asset_version_id);
+    assert(errorBind.status === 409 && /could not be confirmed/.test(String(errorBind.body?.detail)), "Unknown scan state binding was not rejected: " + JSON.stringify(errorBind));
+
+    setAttachmentState(pendingAttachment.attachment_id, "rejected", "clean");
+    const rejectedBind = await bindImage(pendingAttachment.file_asset_id, pendingAttachment.file_asset_version_id);
+    assert(rejectedBind.status === 409 && /rejected by security validation/.test(String(rejectedBind.body?.detail)), "Rejected image binding was not rejected: " + JSON.stringify(rejectedBind));
+
+    setAttachmentState(pendingAttachment.attachment_id, "available", "clean");
+    const boundImage = await bindImage(pendingAttachment.file_asset_id, pendingAttachment.file_asset_version_id);
+    assert(boundImage.status === 201 && boundImage.body?.image_id, "Clean image could not be bound: " + JSON.stringify(boundImage));
+    const imageId = boundImage.body.image_id;
+    const duplicateImageBind = await bindImage(pendingAttachment.file_asset_id, pendingAttachment.file_asset_version_id);
+    assert(duplicateImageBind.status === 409, "Duplicate image binding was not rejected: " + JSON.stringify(duplicateImageBind));
+
+    const boundImages = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products/" + product.product_id + "/images?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.enterprise_id) + "), {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
+    assert(boundImages.status === 200, "Bound image list returned " + boundImages.status);
+    const listedImage = boundImages.body.items.find((item) => item.image_id === imageId);
+    assert(listedImage && listedImage.file_asset_id === pendingAttachment.file_asset_id, "Bound image missing from product image list: " + JSON.stringify(boundImages.body.items));
+    assert(listedImage.file_asset_version_id === pendingAttachment.file_asset_version_id, "Bound image version mismatch");
+
+    const imageContent = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products/" + product.product_id + "/images/" + imageId + "/content?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.enterprise_id) + "), {cache:'no-store'}); const bytes = await r.arrayBuffer(); return {status:r.status, contentType:r.headers.get('content-type'), bytes:bytes.byteLength}; })()");
+    assert(imageContent.status === 200, "Bound image content returned " + imageContent.status);
+    assert(imageContent.contentType === "image/png", "Unexpected image content type: " + imageContent.contentType);
+    assert(imageContent.bytes === imageFixtureBytes.length, "Image content size mismatch");
+
+    const dbImageState = psqlJson(`
+      SELECT json_build_object(
+        'image_count', count(*),
+        'relation_count', (SELECT count(*) FROM file_asset_relation WHERE product_id = ${sqlLiteral(product.product_id)}::uuid AND file_asset_id = ${sqlLiteral(pendingAttachment.file_asset_id)}::uuid AND relation_type = 'product_image'),
+        'scan_status', max(a.scan_status)
+      )::text
+      FROM product_image pi
+      JOIN supplier_application_attachment a ON a.file_asset_id = pi.file_asset_id AND a.file_asset_version_id = pi.file_asset_version_id
+      WHERE pi.id = ${sqlLiteral(imageId)}::uuid AND pi.product_id = ${sqlLiteral(product.product_id)}::uuid;
+    `);
+    assert(Number(dbImageState.image_count) === 1, "PostgreSQL product_image row missing");
+    assert(Number(dbImageState.relation_count) === 1, "PostgreSQL file_asset_relation missing");
+    assert(dbImageState.scan_status === "clean", "Bound image is not backed by a clean scan");
+
+    const outsiderImageBind = await cdp.evaluate("(async () => { const r = await fetch(" + JSON.stringify(imageBindUrl) + ", {method:'POST', headers:{'Content-Type':'application/json'}, cache:'no-store', body: JSON.stringify({enterprise_id:" + JSON.stringify(seeded.outsider_enterprise_id) + ", file_asset_id:" + JSON.stringify(pendingAttachment.file_asset_id) + ", file_asset_version_id:" + JSON.stringify(pendingAttachment.file_asset_version_id) + "})}); return {status:r.status}; })()");
+    assert([403, 404].includes(outsiderImageBind.status), "Cross-enterprise image bind was not denied, got " + outsiderImageBind.status);
+    const outsiderImageContent = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products/" + product.product_id + "/images/" + imageId + "/content?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + "), {cache:'no-store'}); return {status:r.status}; })()");
+    assert([403, 404].includes(outsiderImageContent.status), "Cross-enterprise image read was not denied, got " + outsiderImageContent.status);
+
+    await closeVisibleModal(cdp, "上传产品图片");
+    await cdp.evaluate("window.location.reload()");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('产品中心')"), "product center after image bind");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes(" + JSON.stringify(updatedProductName) + "))"), "updated product row");
+    await cdp.evaluate("(() => { const row = Array.from(document.querySelectorAll('.ant-table-row')).find((item) => item.innerText.includes(" + JSON.stringify(updatedProductName) + ")); row.click(); })()");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-drawer img')).some((img) => img.complete && img.naturalWidth > 0 && img.src.includes(" + JSON.stringify(imageId) + "))"), "product image rendered in detail drawer");
+    console.log("[browser] product image upload, scan gate, bind, content and cross-tenant denial passed");
 
     const outsiderList = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + "), {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
     assert(outsiderList.status === 200, "Authorized second-tenant list returned " + outsiderList.status);
@@ -578,6 +1304,196 @@ async function main() {
     const outsiderDetail = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products/" + product.product_id + "?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + "), {cache:'no-store'}); return {status:r.status}; })()");
     assert(outsiderDetail.status === 404, "Cross-enterprise product detail should be hidden, got " + outsiderDetail.status);
     console.log("[browser] product UI CRUD, model/variant/spec persistence and cross-enterprise denial passed");
+
+    // --- File center: authorized list/detail/download and tenant denial ---
+    await cdp.evaluate("window.location.assign('/workbench/files')");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('文件中心')"), "file center page");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes('NOMI Browser E2E File'))"), "seeded file row");
+    assert(await cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes('NOMI Browser E2E Restricted')) === false"), "Restricted partner file leaked into owner list");
+    await cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).find((row) => row.innerText.includes('NOMI Browser E2E File'))?.click(); true");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-drawer')).some((item) => item.innerText.includes('NOMI Browser E2E File') && item.innerText.includes('扫描通过'))"), "file detail with clean scan status");
+    const cleanDownload = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/files/" + seeded.file_asset_id + "/content?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.enterprise_id) + ")); return {status:r.status, text: await r.text(), contentType: r.headers.get('content-type')}; })()");
+    assert(cleanDownload.status === 200, "Clean file download failed: " + JSON.stringify(cleanDownload));
+    assert(cleanDownload.text === "browser-e2e-file", "Clean file content did not round-trip");
+    const crossTenantFile = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/files/" + seeded.file_asset_id + "/content?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.enterprise_id) + ")); return r.status; })()");
+    assert(crossTenantFile === 200, "Owner could not read its own file through the BFF");
+    const wrongTenantFile = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/files/" + seeded.file_asset_id + "/content?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + ")); return r.status; })()");
+    assert(wrongTenantFile === 404, "Cross-tenant file ID was not hidden: " + wrongTenantFile);
+    const restrictedFile = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/files/" + seeded.restricted_file_asset_id + "/content?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + ")); return r.status; })()");
+    assert(restrictedFile === 403, "Viewer read a restricted file: " + restrictedFile);
+    const restrictedSearch = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/global-search?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + ") + '&q=Restricted&entity_type=file', {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
+    assert(restrictedSearch.status === 200, "Viewer internal search failed: " + JSON.stringify(restrictedSearch));
+    assert(!restrictedSearch.body.items.some((item) => item.name.includes('Restricted')), "Restricted file leaked into viewer search");
+    await cdp.evaluate("document.querySelector('.ant-drawer-close')?.click(); true");
+    console.log("[browser] file center list, detail, clean download and cross-tenant/viewer denial passed");
+
+    // --- Internal global search -> real detail navigation ---
+    await cdp.evaluate("window.location.assign('/workbench/search')");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('工作台搜索')"), "workbench search page");
+    await fillInput(cdp, ".search-toolbar input", "NOMI Browser E2E Factory");
+    await clickButtonText(cdp, "搜索");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes('NOMI Browser E2E Factory'))"), "internal factory search result");
+    await clickButtonInRow(cdp, "NOMI Browser E2E Factory", "打开");
+    await waitFor(async () => cdp.evaluate("window.location.pathname === '/workbench/factories' && Array.from(document.querySelectorAll('.ant-drawer')).some((item) => item.innerText.includes('NOMI Browser E2E Factory'))"), "factory detail opened from search");
+    await cdp.evaluate("document.querySelector('.ant-drawer-close')?.click(); true");
+    await cdp.evaluate("window.location.assign('/workbench/search')");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('工作台搜索')"), "workbench search page again");
+    await fillInput(cdp, ".search-toolbar input", "NOMI Browser E2E File");
+    await clickButtonText(cdp, "搜索");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes('NOMI Browser E2E File'))"), "internal file search result");
+    await clickButtonInRow(cdp, "NOMI Browser E2E File", "打开");
+    await waitFor(async () => cdp.evaluate("window.location.pathname === '/workbench/files' && Array.from(document.querySelectorAll('.ant-drawer')).some((item) => item.innerText.includes('NOMI Browser E2E File'))"), "file detail opened from search");
+    await cdp.evaluate("document.querySelector('.ant-drawer-close')?.click(); true");
+    console.log("[browser] internal global search opened real factory and file details");
+
+    // --- Customer/partner bookmark + real persisted business inbox ---
+    const outsiderName = seeded.outsider_name;
+    const outboundSubject = "Browser outbound inquiry " + RUN_SUFFIX.slice(0, 8);
+    const outboundBody = "Please share the current product catalog.";
+    const replyBody = "Browser reply " + RUN_SUFFIX.slice(0, 8);
+
+    const crossTenantConversation = await browserFetch(
+      cdp,
+      "/api/backend/workbench/messages/" + seeded.third_conversation_id + "?enterprise_id=" + encodeURIComponent(seeded.enterprise_id),
+    );
+    assert(crossTenantConversation.status === 404, "Non-participant conversation was readable: " + JSON.stringify(crossTenantConversation));
+
+    await cdp.evaluate("window.location.assign('/workbench/search')");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('工作台搜索')"), "enterprise search page");
+    await cdp.evaluate("(() => { const tab = Array.from(document.querySelectorAll('.ant-tabs-tab')).find((item) => item.innerText.includes('平台企业')); if (tab) tab.click(); return Boolean(tab); })()");
+    await fillInput(cdp, ".search-toolbar input", outsiderName);
+    await clickButtonText(cdp, "搜索");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes(" + JSON.stringify(outsiderName) + "))"), "directory search result");
+    await clickButtonInRow(cdp, outsiderName, "收藏企业");
+    await waitFor(async () => cdp.evaluate("document.body.innerText.includes('已加入合作伙伴收藏')"), "partner bookmark created");
+
+    await cdp.evaluate("window.location.assign('/workbench/partners')");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('客户与合作伙伴')"), "partners page");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes(" + JSON.stringify(outsiderName) + "))"), "bookmarked partner row");
+
+    await clickButtonInRow(cdp, outsiderName, "编辑备注");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('编辑伙伴备注'))"), "partner note modal");
+    const partnerNote = "Browser partner note " + RUN_SUFFIX.slice(0, 6);
+    await fillInviteField(cdp, "编辑伙伴备注", "仅当前企业成员可见", partnerNote, "textarea");
+    await clickButtonText(cdp, "保存备注", ".ant-modal");
+    await waitFor(async () => cdp.evaluate("document.body.innerText.includes('伙伴备注已保存')"), "partner note saved");
+    const partnersAfterNote = await browserFetch(cdp, "/api/backend/workbench/partners?enterprise_id=" + encodeURIComponent(seeded.enterprise_id));
+    assert(partnersAfterNote.status === 200, "Partner list failed after note update");
+    assert(partnersAfterNote.body.items.some((item) => item.note === partnerNote), "Partner note was not persisted");
+
+    await cdp.evaluate("window.location.assign('/workbench/search')");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('工作台搜索')"), "internal search after partner bookmark");
+    await fillInput(cdp, ".search-toolbar input", outsiderName);
+    await clickButtonText(cdp, "搜索");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes(" + JSON.stringify(outsiderName) + ") && row.innerText.includes('客户/伙伴'))"), "internal partner search result");
+    await cdp.evaluate("window.location.assign('/workbench/partners')");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('客户与合作伙伴')"), "partners page after search");
+
+    await fillInput(cdp, ".search-toolbar input", outsiderName);
+    await clickButtonText(cdp, "筛选");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes(" + JSON.stringify(outsiderName) + "))"), "filtered partner row");
+
+    await clickButtonInRow(cdp, outsiderName, "发起消息");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('发起合作消息'))"), "compose message modal");
+    await fillInviteField(cdp, "发起合作消息", "主题", outboundSubject);
+    await fillInviteField(cdp, "发起合作消息", "内容", outboundBody, "textarea");
+    await clickButtonText(cdp, "发送", ".ant-modal");
+    await waitFor(async () => cdp.evaluate("document.body.innerText.includes('合作消息已发送')"), "outbound conversation created");
+
+    const sentList = await browserFetch(
+      cdp,
+      "/api/backend/workbench/messages?enterprise_id=" + encodeURIComponent(seeded.enterprise_id) + "&box=sent&limit=50",
+    );
+    assert(sentList.status === 200, "Sent conversation list failed");
+    const outbound = sentList.body.items.find((item) => item.subject === outboundSubject);
+    assert(outbound?.id, "Outbound conversation missing from sent list: " + JSON.stringify(sentList.body.items));
+
+    await cdp.evaluate("window.location.assign('/workbench/messages')");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('合作消息')"), "messages page");
+    await clickText(cdp, "已发送");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-list-item')).some((row) => row.innerText.includes(" + JSON.stringify(outboundSubject) + "))"), "sent conversation row");
+    await clickListRow(cdp, outboundSubject);
+    await waitFor(async () => cdp.evaluate("Boolean(document.querySelector('.ant-drawer textarea')) && document.querySelector('.ant-drawer').innerText.includes(" + JSON.stringify(outboundBody) + ")"), "sent conversation drawer");
+    await fillInput(cdp, ".ant-drawer textarea", replyBody);
+    await clickButtonText(cdp, "发送回复", ".ant-drawer");
+    await waitFor(async () => {
+      const detail = await browserFetch(
+        cdp,
+        "/api/backend/workbench/messages/" + outbound.id + "?enterprise_id=" + encodeURIComponent(seeded.enterprise_id),
+      );
+      return detail.status === 200 && detail.body.messages.some((message) => message.body === replyBody);
+    }, "reply persisted");
+
+    await cdp.evaluate("window.location.reload()");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('合作消息')"), "messages page after reload");
+    await clickText(cdp, "已发送");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-list-item')).some((row) => row.innerText.includes(" + JSON.stringify(outboundSubject) + "))"), "sent conversation after reload");
+    await clickListRow(cdp, outboundSubject);
+    await waitFor(async () => cdp.evaluate("document.querySelector('.ant-drawer')?.innerText.includes(" + JSON.stringify(replyBody) + ")"), "reply rendered after reload");
+
+    await cdp.evaluate("window.location.reload()");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('合作消息')"), "inbox after reload");
+    const inboxBeforeRead = await browserFetch(
+      cdp,
+      "/api/backend/workbench/messages?enterprise_id=" + encodeURIComponent(seeded.enterprise_id) + "&box=inbox&limit=50",
+    );
+    const inbound = inboxBeforeRead.body.items.find((item) => item.id === seeded.inbound_conversation_id);
+    assert(inbound?.unread === true, "Seeded inbound conversation was not unread");
+    await clickListRow(cdp, "Browser inbound inquiry");
+    await waitFor(async () => cdp.evaluate("document.querySelector('.ant-drawer')?.innerText.includes('Please quote the browser fixture product.') && document.querySelector('.ant-drawer')?.innerText.includes('接受请求')"), "inbound conversation drawer");
+    await clickButtonText(cdp, "接受请求", ".ant-drawer");
+    await waitFor(async () => {
+      const detail = await browserFetch(
+        cdp,
+        "/api/backend/workbench/messages/" + seeded.inbound_conversation_id + "?enterprise_id=" + encodeURIComponent(seeded.enterprise_id),
+      );
+      return detail.status === 200 && detail.body.status === "accepted";
+    }, "inbound conversation accepted");
+
+    await cdp.evaluate("window.location.assign('/workbench/partners')");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('客户与合作伙伴')"), "partners page after accept");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes(" + JSON.stringify(outsiderName) + ") && row.innerText.includes('进行中'))"), "active cooperation relationship");
+    await clickButtonInRow(cdp, outsiderName, "结束合作");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('结束合作关系'))"), "end relationship modal");
+    await fillInviteField(cdp, "结束合作关系", "结束原因", "Browser acceptance pilot ended", "textarea");
+    await clickButtonText(cdp, "确认结束", ".ant-modal");
+    await waitFor(async () => cdp.evaluate("document.body.innerText.includes('合作关系已结束')"), "relationship ended");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes(" + JSON.stringify(outsiderName) + ") && row.innerText.includes('已结束'))"), "ended relationship row");
+    const endedPartners = await browserFetch(
+      cdp,
+      "/api/backend/workbench/partners?enterprise_id=" + encodeURIComponent(seeded.enterprise_id) + "&include_ended=true",
+    );
+    assert(endedPartners.body.relationships.some((item) => item.relationship_status === "ended"), "Ended relationship was not persisted");
+
+    // Viewer in the second tenant may read the conversation but may not write.
+    await cdp.evaluate("sessionStorage.setItem('nomi:selected-enterprise', " + JSON.stringify(seeded.outsider_enterprise_id) + "); window.location.assign('/workbench/messages');");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('只读身份')"), "viewer read-only message page");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-list-item')).some((row) => row.innerText.includes(" + JSON.stringify(outboundSubject) + "))"), "viewer inbox conversation");
+    await clickListRow(cdp, outboundSubject);
+    await waitFor(async () => cdp.evaluate("document.querySelector('.ant-drawer')?.innerText.includes(" + JSON.stringify(outboundBody) + ")"), "viewer conversation drawer");
+    const viewerWriteControls = await cdp.evaluate("Array.from(document.querySelectorAll('button')).filter((item) => item.getClientRects().length > 0 && /发送回复|接受请求|拒绝请求/.test(item.innerText)).length");
+    assert(viewerWriteControls === 0, "Viewer saw write controls");
+    const viewerReply = await browserFetch(
+      cdp,
+      "/api/backend/workbench/messages/" + outbound.id + "/replies",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enterprise_id: seeded.outsider_enterprise_id, body: "Viewer must not write" }),
+      },
+    );
+    assert(viewerReply.status === 403, "Viewer reply was not denied: " + JSON.stringify(viewerReply));
+    const viewerDecision = await browserFetch(
+      cdp,
+      "/api/backend/workbench/messages/" + outbound.id + "/decision",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enterprise_id: seeded.outsider_enterprise_id, decision: "accept" }),
+      },
+    );
+    assert(viewerDecision.status === 403, "Viewer decision was not denied: " + JSON.stringify(viewerDecision));
+    console.log("[browser] partner bookmark/note, compose, inbox read/accept, relationship end and viewer denial passed");
 
     const cookies = await cdp.send("Network.getAllCookies");
     const accessCookie = cookies.cookies.find((cookie) => cookie.name === "nomi_access_token");
@@ -602,6 +1518,15 @@ async function main() {
         "browser persists and reads back model, variant and specification data",
         "browser updates product basics without losing saved model specifications",
         "cross-enterprise product list and detail requests are denied",
+        "file center lists, opens and downloads only clean authorized files",
+        "cross-tenant file IDs and viewer access to restricted files are denied",
+        "internal global search opens real factory, file and partner details",
+        "browser finds and bookmarks a partner and persists a private note",
+        "browser composes a real conversation, replies and reads the reply back after reload",
+        "browser reads and accepts an inbound request, creating a cooperation relationship",
+        "browser ends the cooperation relationship and reads the ended state back",
+        "viewer sees no write controls and is denied by reply/decision APIs",
+        "non-participant conversation detail is hidden across tenants",
       ],
       accountEmail: session.body.account.email,
       organizationCount: organizations.body.items.length,
@@ -626,6 +1551,19 @@ async function main() {
       rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
     } catch (cleanupError) {
       console.warn("Browser profile cleanup warning:", cleanupError?.message || cleanupError);
+    }
+    try {
+      rmSync(fixtureDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
+    } catch (cleanupError) {
+      console.warn("Browser fixture cleanup warning:", cleanupError?.message || cleanupError);
+    }
+    cleanupBrowserFixture(seeded);
+    for (const storagePath of fixtureStoragePaths) {
+      try {
+        rmSync(storagePath, { force: true });
+      } catch (cleanupError) {
+        console.warn("Browser storage fixture cleanup warning:", cleanupError?.message || cleanupError);
+      }
     }
   }
 }

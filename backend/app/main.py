@@ -48,6 +48,7 @@ from app.api.workbench_product_taxonomy import (
     products_router as workbench_product_taxonomy_products_router,
 )
 from app.api.workbench_products import router as workbench_products_router
+from app.api.workbench_search import router as workbench_search_router
 from app.core.config import get_settings
 from app.db.session import dispose_engine
 
@@ -106,6 +107,7 @@ def create_app() -> FastAPI:
     app.include_router(workbench_factory_profile_router, prefix=settings.api_v1_prefix)
     app.include_router(workbench_factory_maintenance_router, prefix=settings.api_v1_prefix)
     app.include_router(workbench_files_router, prefix=settings.api_v1_prefix)
+    app.include_router(workbench_search_router, prefix=settings.api_v1_prefix)
     app.include_router(workbench_group_productions_router, prefix=settings.api_v1_prefix)
     app.include_router(workbench_members_router, prefix=settings.api_v1_prefix)
     return app

@@ -345,6 +345,13 @@ export default function FactoriesPage() {
     }
   }
 
+  useEffect(() => {
+    if (!selectedEnterpriseId) return;
+    const factoryId = new URLSearchParams(window.location.search).get("factory_id");
+    if (factoryId) void openFactory(factoryId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedEnterpriseId]);
+
   const current = state.enterpriseId === selectedEnterpriseId;
   const items = current ? state.items : [];
   const loading = Boolean(selectedEnterpriseId && !current);

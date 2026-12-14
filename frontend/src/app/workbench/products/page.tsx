@@ -529,10 +529,8 @@ export default function ProductsPage() {
       message.warning("产品名称不能为空");
       return;
     }
-    if (!editCategoryCode && !editCategory.trim()) {
-      message.warning("请选择 NOMI 主分类，或保留企业自定义分类");
-      return;
-    }
+    // 产品创建允许「未设置分类」，后续补充；编辑基本资料必须同样允许。
+    // 否则未分类产品会被永久卡在编辑入口，连产品名称/材质都无法更新。
     if (editCategoryCode && !canPersistCategory(taxonomy.source)) {
       message.warning(categoryPersistBlockReason(taxonomy.source));
       return;
@@ -1145,6 +1143,13 @@ export default function ProductsPage() {
       );
     }
   }
+
+  useEffect(() => {
+    if (!selectedEnterpriseId) return;
+    const productId = new URLSearchParams(window.location.search).get("product_id");
+    if (productId) void openProduct(productId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedEnterpriseId]);
 
   const detailMatches = detailState.enterpriseId === selectedEnterpriseId
     && detailState.enterpriseId === selectedProductEnterpriseId

@@ -2,7 +2,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -172,8 +172,13 @@ async def _get_enterprise_asset(
             SELECT fa.id::text AS file_asset_id, fa.original_name,
                    fa.mime_type, fa.byte_size, fa.sha256, fa.visibility,
                    fa.created_at, fa.archived_at,
-                   ({DIRECT_FILE_OWNER_SQL}) AS is_owner
+                   ({DIRECT_FILE_OWNER_SQL}) AS is_owner,
+                   CASE WHEN ({DIRECT_FILE_OWNER_SQL})
+                        THEN COALESCE(ua.display_name, ua.email)
+                        ELSE NULL
+                   END AS uploaded_by
             FROM file_asset fa
+            LEFT JOIN user_account ua ON ua.id = fa.uploaded_by_account_id
             WHERE fa.id = :asset_id
               AND fa.ownership_scope = 'enterprise_owned'
               AND fa.archived_at IS NULL
@@ -354,37 +359,105 @@ async def list_enterprise_files(
     enterprise_id: UUID,
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    q: Annotated[str | None, Query(max_length=160)] = None,
+    scan_status: Annotated[
+        Literal["not_scanned", "pending", "clean", "infected", "error", "unknown"] | None,
+        Query(),
+    ] = None,
+    attachment_status: Annotated[
+        Literal[
+            "pending_validation",
+            "available",
+            "quarantined",
+            "rejected",
+            "deleted",
+            "legacy_unverified",
+        ]
+        | None,
+        Query(),
+    ] = None,
+    visibility: Annotated[
+        Literal["private", "shared", "restricted"] | None, Query()
+    ] = None,
+    sort: Annotated[Literal["created_at", "original_name", "byte_size"], Query()] = "created_at",
+    order: Annotated[Literal["asc", "desc"], Query()] = "desc",
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> dict[str, Any]:
     role = await _membership_role(session, account["id"], enterprise_id)
+    sort_sql = {
+        "created_at": "fa.created_at",
+        "original_name": "lower(COALESCE(fa.original_name, ''))",
+        "byte_size": "fa.byte_size",
+    }[sort]
+    order_sql = "ASC" if order == "asc" else "DESC"
+    params = {
+        "enterprise_id": enterprise_id,
+        "is_manager": role in {"owner", "admin"},
+        "like": f"%{q.strip()}%" if q and q.strip() else None,
+        "scan_status": scan_status,
+        "attachment_status": attachment_status,
+        "visibility": visibility,
+        "limit": limit,
+        "offset": offset,
+    }
+    scope = f"""
+        FROM file_asset fa
+        LEFT JOIN user_account ua ON ua.id = fa.uploaded_by_account_id
+        LEFT JOIN LATERAL (
+            SELECT a.attachment_status, a.scan_status
+            FROM supplier_application_attachment a
+            WHERE a.file_asset_id = fa.id
+              AND a.deleted_at IS NULL
+            ORDER BY a.created_at DESC, a.id DESC
+            LIMIT 1
+        ) latest ON TRUE
+        WHERE fa.ownership_scope = 'enterprise_owned'
+          AND fa.archived_at IS NULL
+          AND (:is_manager OR fa.visibility <> 'restricted')
+          AND (
+              ({DIRECT_FILE_OWNER_SQL})
+              OR ({SHARED_FILE_READER_SQL})
+          )
+          AND (
+              CAST(:like AS text) IS NULL
+              OR COALESCE(fa.original_name, '') ILIKE CAST(:like AS text)
+          )
+          AND (CAST(:scan_status AS text) IS NULL
+               OR latest.scan_status = CAST(:scan_status AS text))
+          AND (CAST(:attachment_status AS text) IS NULL
+               OR latest.attachment_status = CAST(:attachment_status AS text))
+          AND (CAST(:visibility AS text) IS NULL
+               OR fa.visibility = CAST(:visibility AS text))
+    """
+    total = (await session.execute(text(f"SELECT count(*) {scope}"), params)).scalar_one()
     result = await session.execute(
         text(
             f"""
             SELECT fa.id::text AS file_asset_id, fa.original_name, fa.mime_type,
                    fa.byte_size, fa.sha256, fa.visibility, fa.created_at,
+                   ({DIRECT_FILE_OWNER_SQL}) AS is_owner,
+                   CASE WHEN ({DIRECT_FILE_OWNER_SQL})
+                        THEN COALESCE(ua.display_name, ua.email)
+                        ELSE NULL
+                   END AS uploaded_by,
                    (SELECT count(*) FROM file_asset_version v WHERE v.file_asset_id = fa.id)
                        AS version_count,
-                   (SELECT a.attachment_status
-                    FROM supplier_application_attachment a
-                    WHERE a.file_asset_id = fa.id
-                    ORDER BY a.created_at DESC LIMIT 1) AS attachment_status,
-                   (SELECT a.scan_status
-                    FROM supplier_application_attachment a
-                    WHERE a.file_asset_id = fa.id
-                    ORDER BY a.created_at DESC LIMIT 1) AS scan_status
-            FROM file_asset fa
-            WHERE fa.ownership_scope = 'enterprise_owned'
-              AND fa.archived_at IS NULL
-              AND (:is_manager OR fa.visibility <> 'restricted')
-              AND (
-                  ({DIRECT_FILE_OWNER_SQL})
-                  OR ({SHARED_FILE_READER_SQL})
-              )
-            ORDER BY fa.created_at DESC, fa.id
+                   latest.attachment_status,
+                   latest.scan_status
+            {scope}
+            ORDER BY {sort_sql} {order_sql}, fa.id
+            LIMIT :limit OFFSET :offset
             """
         ),
-        {"enterprise_id": enterprise_id, "is_manager": role in {"owner", "admin"}},
+        params,
     )
-    return {"items": [dict(row) for row in result.mappings().all()]}
+    return {
+        "items": [dict(row) for row in result.mappings().all()],
+        "total": int(total),
+        "limit": limit,
+        "offset": offset,
+    }
 
 
 @router.get("/{asset_id}")
@@ -448,9 +521,15 @@ async def get_enterprise_file(
             SELECT r.id::text AS relation_id, r.relation_type,
                    r.enterprise_id::text AS enterprise_id,
                    r.factory_profile_id::text AS factory_profile_id,
-                   r.product_id::text AS product_id, r.created_at
+                   r.product_id::text AS product_id, r.created_at,
+                   re.legal_name AS enterprise_name,
+                   rfp.profile_name AS factory_name,
+                   rp.product_name AS product_name
             FROM file_asset_relation r
             JOIN file_asset fa ON fa.id = r.file_asset_id
+            LEFT JOIN enterprise re ON re.id = r.enterprise_id
+            LEFT JOIN factory_profile rfp ON rfp.id = r.factory_profile_id
+            LEFT JOIN product rp ON rp.id = r.product_id
             WHERE r.file_asset_id = :asset_id
               AND (
                   :is_owner
