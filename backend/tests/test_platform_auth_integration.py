@@ -1609,17 +1609,22 @@ def test_integrated_migration_graph_and_platform_permissions() -> None:
                 "supplier_application.decide",
             } <= permissions
             assert "platform_access.manage" not in permissions
-            audit_grants = connection.execute(
+            role_exists = connection.execute(
                 text(
-                    """
-                    SELECT has_table_privilege('nomi_runtime', 'platform_audit_event', 'UPDATE')
-                        OR has_table_privilege('nomi_runtime', 'platform_audit_event', 'DELETE')
-                    """
+                    "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'nomi_runtime')"
                 )
-            ).scalar_one_or_none()
+            ).scalar_one()
             # The runtime role exists only in deployment/test provisioning;
             # when present, it must not be able to mutate the audit table.
-            if audit_grants is not None:
+            if role_exists:
+                audit_grants = connection.execute(
+                    text(
+                        """
+                        SELECT has_table_privilege('nomi_runtime', 'platform_audit_event', 'UPDATE')
+                            OR has_table_privilege('nomi_runtime', 'platform_audit_event', 'DELETE')
+                        """
+                    )
+                ).scalar_one()
                 assert audit_grants is False
     finally:
         engine.dispose()
