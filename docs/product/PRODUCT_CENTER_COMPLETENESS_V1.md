@@ -10,11 +10,11 @@
 | 能力 | 后端 | 前端 | 验证 | 状态 |
 |---|---|---|---|---|
 | 产品创建（名称、材质、品牌、描述、工厂、生产关系） | `POST /workbench/products` | 新建产品弹窗 | Chromium E2E + API 回读 | PASS |
-| 产品基本资料编辑（含未分类产品） | `PUT /workbench/products/{id}` | 编辑基本资料弹窗 | Chromium E2E（本 PR 修复；待 CI 复验） | PASS（待 CI） |
+| 产品基本资料编辑（含未分类产品） | `PUT /workbench/products/{id}` | 编辑基本资料弹窗 | Chromium E2E + PUT 请求/响应断言 | PASS |
 | 型号 / 规格组合 / 参数 | `PUT /workbench/products/{id}/structure` | 编辑型号与规格弹窗 | Chromium E2E + API 回读 | PASS |
 | MOQ | `PUT /workbench/products/{id}/commercial-terms` | 编辑 MOQ 与价格弹窗 | 后端 API 测试；浏览器未覆盖 | PARTIAL |
 | 价格阶梯 / 披露范围 | `PUT /workbench/products/{id}/commercial-terms` | 同上 | 后端 API 测试；浏览器未覆盖 | PARTIAL |
-| 产品图片上传 / 扫描 / 绑定 / 读取 / 主图 / 排序 / 删除 | `workbench_product_media.py` | 产品详情图片区 | Chromium E2E + PostgreSQL 回读（本 PR；待 CI 复验） | PASS（待 CI） |
+| 产品图片上传 / 扫描 / 绑定 / 读取 / 主图 / 排序 / 删除 | `workbench_product_media.py` | 产品详情图片区 | Chromium E2E + PostgreSQL 回读 | PASS |
 | 企业切换与 Owner/Editor/Viewer 写权限 | membership + `_require_writer` | `canWrite` | Viewer 绑定 403；跨企业 403/404（本 PR） | PASS |
 | 跨企业产品/资产隔离 | enterprise scope + 复合外键 | enterprise_id 由当前上下文传入 | Chromium E2E + API 回归 | PASS |
 | 空数据 / 加载 / 错误 / 保存成功状态 | — | 列表、详情、弹窗 | 代码审查；E2E 覆盖保存/错误路径 | PARTIAL |
@@ -62,3 +62,11 @@ npm run lint
 # real browser (CI)
 node frontend/e2e/oidc-bff-integration.mjs
 ```
+
+## 5. 验证记录（2026-12-14）
+
+- OIDC Browser Integration run `49211100369`：SUCCESS。真实 Chromium 完成 OIDC → BFF → FastAPI → PostgreSQL、产品创建、型号/规格、基本资料 PUT 200、图片上传 pending 拒绝、quarantined/error/rejected 拒绝、clean 绑定、图片列表/内容/数据库回读、跨企业拒绝。
+- Backend CI run `49210532735`：SUCCESS。
+- Frontend CI run `49210532824`：SUCCESS。
+- 本地：`npm test` 73 passed；`tsc --noEmit`、`eslint .` 通过；`ruff check app tests` 通过；`test_workbench_product_media.py` 4 passed。
+- 所有验证均使用隔离测试数据库；未执行生产迁移、部署或 PR 合并。

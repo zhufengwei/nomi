@@ -431,6 +431,7 @@ function cleanupBrowserFixture(fixture) {
     DO $cleanup$
     DECLARE
       v_asset_ids uuid[];
+      v_facility_ids uuid[];
     BEGIN
       SELECT array_agg(file_asset_id) INTO v_asset_ids
       FROM supplier_application_attachment
@@ -450,12 +451,26 @@ function cleanupBrowserFixture(fixture) {
       END IF;
 
       DELETE FROM supplier_application WHERE id = ${sqlLiteral(applicationId)}::uuid;
-      DELETE FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid CASCADE;
+      DELETE FROM product_variant_specification WHERE variant_id IN (SELECT id FROM product_variant WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid));
+      DELETE FROM product_attribute_value WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM product_price_tier WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM product_moq WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM product_variant WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM product_model WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM product_material WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM product_factory_relation WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM product_gnb_category WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM product_enterprise_category WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid;
       DELETE FROM enterprise_factory_relation
       WHERE enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid);
-      DELETE FROM facility
-      WHERE id IN (SELECT facility_id FROM factory_profile_facility WHERE factory_profile_id = ${sqlLiteral(factoryId)}::uuid);
+      SELECT array_agg(facility_id) INTO v_facility_ids
+      FROM factory_profile_facility
+      WHERE factory_profile_id = ${sqlLiteral(factoryId)}::uuid;
       DELETE FROM factory_profile_facility WHERE factory_profile_id = ${sqlLiteral(factoryId)}::uuid;
+      IF v_facility_ids IS NOT NULL THEN
+        DELETE FROM facility WHERE id = ANY(v_facility_ids);
+      END IF;
       DELETE FROM factory_profile WHERE id = ${sqlLiteral(factoryId)}::uuid;
       DELETE FROM enterprise_membership
       WHERE enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid);
