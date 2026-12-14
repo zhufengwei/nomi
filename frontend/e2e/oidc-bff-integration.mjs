@@ -432,9 +432,20 @@ async function main() {
 
     // Exercise the real no-membership/no-invitation entry point before seeding
     // any enterprise. Opening the enrollment route must not create membership.
-    await waitFor(async () => cdp.evaluate(
-      "Array.from(document.querySelectorAll('button')).some((item) => item.getClientRects().length > 0 && item.innerText.trim() === '申请企业入驻')"
-    ), "self-service enterprise enrollment entry");
+    const identityDiagnostics = execFileSync("psql", [
+      process.env.PSQL_URL, "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c",
+      "SELECT json_build_object('accounts', (SELECT json_agg(json_build_object('identity_provider', identity_provider, 'subject_id', subject_id, 'email', email)) FROM user_account WHERE lower(email) = lower('" + TEST_EMAIL + "')), 'platform_assignments', (SELECT count(*) FROM user_platform_role WHERE user_account_id IN (SELECT id FROM user_account WHERE lower(email) = lower('" + TEST_EMAIL + "'))))::text"
+    ], { env: process.env, encoding: "utf8" }).trim();
+    console.log("[browser] identity authorization fixture", identityDiagnostics);
+    try {
+      await waitFor(async () => cdp.evaluate(
+        "Array.from(document.querySelectorAll('button')).some((item) => item.getClientRects().length > 0 && item.innerText.trim() === '申请企业入驻')"
+      ), "self-service enterprise enrollment entry");
+    } catch (error) {
+      const diagnostic = await cdp.evaluate("({url: window.location.href, text: document.body.innerText, buttons: Array.from(document.querySelectorAll('button')).filter((item) => item.getClientRects().length > 0).map((item) => item.innerText.trim())})");
+      console.error("[browser] enrollment entry diagnostic", JSON.stringify(diagnostic));
+      throw error;
+    }
     await clickButtonText(cdp, "申请企业入驻");
     await waitFor(async () => cdp.evaluate(
       "window.location.pathname === '/enroll' && document.body.innerText.includes('供应商入库申请')"
