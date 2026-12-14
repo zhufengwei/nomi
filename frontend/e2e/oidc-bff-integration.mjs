@@ -433,6 +433,7 @@ function cleanupBrowserFixture(fixture) {
       v_asset_ids uuid[];
       v_facility_ids uuid[];
     BEGIN
+      PERFORM set_config('lock_timeout', '5s', true);
       SELECT array_agg(file_asset_id) INTO v_asset_ids
       FROM supplier_application_attachment
       WHERE application_id = ${sqlLiteral(applicationId)}::uuid;
@@ -739,6 +740,8 @@ async function main() {
     const boundImage = await bindImage(pendingAttachment.file_asset_id, pendingAttachment.file_asset_version_id);
     assert(boundImage.status === 201 && boundImage.body?.image_id, "Clean image could not be bound: " + JSON.stringify(boundImage));
     const imageId = boundImage.body.image_id;
+    const duplicateImageBind = await bindImage(pendingAttachment.file_asset_id, pendingAttachment.file_asset_version_id);
+    assert(duplicateImageBind.status === 409, "Duplicate image binding was not rejected: " + JSON.stringify(duplicateImageBind));
 
     const boundImages = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products/" + product.product_id + "/images?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.enterprise_id) + "), {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
     assert(boundImages.status === 200, "Bound image list returned " + boundImages.status);

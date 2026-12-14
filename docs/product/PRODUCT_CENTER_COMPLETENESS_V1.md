@@ -31,7 +31,7 @@
 - 现象：新建产品允许“未设置分类”，但编辑基本资料保存时要求必须选择 NOMI 主分类或保留企业自定义分类；未分类产品点击保存只弹 warning，`PUT` 从未发出，弹窗不关闭。
 - 根因位置：`frontend/src/app/workbench/products/page.tsx::saveProductBasics` 的前置分类拦截。
 - 修复：删除该拦截；保留“选择 NOMI 分类但 taxonomy 数据源不可持久化”的独立检查。
-- 回归：Chromium E2E 断言编辑弹窗关闭、认证 API 回读新名称，且型号/规格/参数未丢失。
+- 回归：Chromium E2E 断言编辑弹窗关闭、真实 `PUT` 请求 200（含 `enterprise_id` 与更新后的产品名）、认证 API 回读新名称，且型号/规格/参数未丢失。
 
 ### 2.2 产品图片浏览器闭环缺失
 
@@ -65,7 +65,8 @@ node frontend/e2e/oidc-bff-integration.mjs
 
 ## 5. 验证记录（2026-12-14）
 
-- OIDC Browser Integration run `49211100369`：SUCCESS。真实 Chromium 完成 OIDC → BFF → FastAPI → PostgreSQL、产品创建、型号/规格、基本资料 PUT 200、图片上传 pending 拒绝、quarantined/error/rejected 拒绝、clean 绑定、图片列表/内容/数据库回读、跨企业拒绝。
+- OIDC Browser Integration run `49211372866`：SUCCESS。真实 Chromium 完成 OIDC → BFF → FastAPI → PostgreSQL、产品创建、型号/规格、基本资料 PUT 200、图片上传 pending 拒绝、quarantined/error/rejected 拒绝、clean 绑定、重复绑定 409、图片列表/内容/数据库回读、跨企业拒绝，fixture 清理无告警。
+- 前置 OIDC Browser Integration run `49211100369`：SUCCESS（同一场景首次全链路通过）。
 - Backend CI run `49210532735`：SUCCESS。
 - Frontend CI run `49210532824`：SUCCESS。
 - 本地：`npm test` 73 passed；`tsc --noEmit`、`eslint .` 通过；`ruff check app tests` 通过；`test_workbench_product_media.py` 4 passed。
