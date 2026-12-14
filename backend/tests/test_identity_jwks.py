@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -125,6 +126,13 @@ def test_auth_me_uses_real_ephemeral_jwks_signature_issuer_and_audience() -> Non
             audience=f"{audience}-wrong",
             subject=subject,
         )
+        concurrent_token = make_signed_token(
+            signing_key,
+            kid=kid,
+            issuer=issuer,
+            audience=audience,
+            subject=concurrent_subject,
+        )
 
         try:
             with TestClient(app) as client:
@@ -150,6 +158,18 @@ def test_auth_me_uses_real_ephemeral_jwks_signature_issuer_and_audience() -> Non
                     headers={"Authorization": f"Bearer {valid_token}"},
                 )
 
+                barrier = threading.Barrier(8)
+
+                def request_same_identity(_index: int):
+                    barrier.wait(timeout=5)
+                    return client.get(
+                        "/api/v1/auth/me",
+                        headers={"Authorization": f"Bearer {concurrent_token}"},
+                    )
+
+                with ThreadPoolExecutor(max_workers=8) as executor:
+                    concurrent_responses = list(executor.map(request_same_identity, range(8)))
+
             assert missing.status_code == 401
             assert forged.status_code == 401
             assert issuer_mismatch.status_code == 401
@@ -159,6 +179,11 @@ def test_auth_me_uses_real_ephemeral_jwks_signature_issuer_and_audience() -> Non
             assert accepted.json()["id"] == repeated.json()["id"]
             assert accepted.json()["email"] == f"{subject}@example.test"
             assert accepted.json()["account_status"] == "active"
+            assert all(response.status_code == 200 for response in concurrent_responses), [
+                response.text for response in concurrent_responses if response.status_code != 200
+            ]
+            concurrent_account_ids = {response.json()["id"] for response in concurrent_responses}
+            assert len(concurrent_account_ids) == 1
         finally:
             app.dependency_overrides.clear()
             engine = create_engine(settings.database_url.replace("+asyncpg", "+psycopg"))
@@ -167,9 +192,14 @@ def test_auth_me_uses_real_ephemeral_jwks_signature_issuer_and_audience() -> Non
                     connection.execute(
                         text(
                             "DELETE FROM user_account "
-                            "WHERE identity_provider = :provider_id AND subject_id = :subject"
+                            "WHERE identity_provider = :provider_id "
+                            "AND subject_id IN (:subject, :concurrent_subject)"
                         ),
-                        {"provider_id": provider_id, "subject": subject},
+                        {
+                            "provider_id": provider_id,
+                            "subject": subject,
+                            "concurrent_subject": concurrent_subject,
+                        },
                     )
             finally:
                 engine.dispose()
