@@ -1,34 +1,28 @@
-"""Verify the taxonomy downgrade guard on a disposable PostgreSQL database."""
-
-import os
 import subprocess
 import sys
 from pathlib import Path
 from uuid import uuid4
 
+import db_guard
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 
 from app.core.config import get_settings
 
 
-def test_taxonomy_downgrade_is_allowed_only_without_declaration_data() -> None:
+def test_taxonomy_downgrade_is_allowed_only_without_declaration_data(admin_database_url) -> None:
     settings = get_settings()
     url = make_url(settings.database_url.replace("+asyncpg", "+psycopg"))
-    admin_engine = create_engine(url.set(database="postgres"), isolation_level="AUTOCOMMIT")
+    admin_engine = create_engine(admin_database_url, isolation_level="AUTOCOMMIT")
     database_name = f"nomi_taxonomy_downgrade_{uuid4().hex}"
-    temporary_url = url.set(database=database_name)
+    temporary_url = db_guard.authorize_subprocess_database_url(url.set(database=database_name))
     backend_root = Path(__file__).resolve().parents[1]
-    environment = {
-        **os.environ,
-        "DATABASE_URL": temporary_url.render_as_string(hide_password=False),
-    }
 
     def run_alembic(*arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+        return db_guard.run_db_subprocess(
             [sys.executable, "-m", "alembic", *arguments],
+            url=temporary_url,
             cwd=backend_root,
-            env=environment,
             capture_output=True,
             text=True,
             check=False,

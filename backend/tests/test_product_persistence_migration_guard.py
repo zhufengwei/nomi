@@ -1,12 +1,12 @@
 """Verify the product persistence downgrade guard on a disposable PostgreSQL database."""
 
-import os
 import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
 from uuid import uuid4
 
+import db_guard
 from sqlalchemy import Connection, create_engine, text
 from sqlalchemy.engine import make_url
 
@@ -89,24 +89,22 @@ def _seed_product_attribute_value(connection: Connection) -> None:
 
 
 def _exercise_product_guard(
-    seed: Callable[[Connection], None], protected_table: str
+    admin_url,
+    seed: Callable[[Connection], None],
+    protected_table: str,
 ) -> None:
     settings = get_settings()
     url = make_url(settings.database_url.replace("+asyncpg", "+psycopg"))
-    admin_engine = create_engine(url.set(database="postgres"), isolation_level="AUTOCOMMIT")
+    admin_engine = create_engine(admin_url, isolation_level="AUTOCOMMIT")
     database_name = f"nomi_product_guard_{uuid4().hex}"
-    temporary_url = url.set(database=database_name)
+    temporary_url = db_guard.authorize_subprocess_database_url(url.set(database=database_name))
     backend_root = Path(__file__).resolve().parents[1]
-    environment = {
-        **os.environ,
-        "DATABASE_URL": temporary_url.render_as_string(hide_password=False),
-    }
 
     def run_alembic(*arguments: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+        return db_guard.run_db_subprocess(
             [sys.executable, "-m", "alembic", *arguments],
+            url=temporary_url,
             cwd=backend_root,
-            env=environment,
             capture_output=True,
             text=True,
             check=False,
@@ -172,11 +170,11 @@ def _exercise_product_guard(
         admin_engine.dispose()
 
 
-def test_product_material_rows_block_downgrade() -> None:
-    _exercise_product_guard(_seed_product_material, "product_material")
+def test_product_material_rows_block_downgrade(admin_database_url) -> None:
+    _exercise_product_guard(admin_database_url, _seed_product_material, "product_material")
 
 
-def test_product_attribute_value_rows_block_downgrade() -> None:
+def test_product_attribute_value_rows_block_downgrade(admin_database_url) -> None:
     _exercise_product_guard(
-        _seed_product_attribute_value, "product_attribute_value"
+        admin_database_url, _seed_product_attribute_value, "product_attribute_value"
     )
