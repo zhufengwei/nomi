@@ -61,6 +61,7 @@ const attachmentScanLabels: Record<string, string> = {
   unknown: "扫描状态未知",
 };
 const attachmentStatusLabels: Record<string, string> = {
+  pending_validation: "待处理",
   available: "可用",
   quarantined: "隔离中",
   rejected: "不可用",
