@@ -4,6 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.platform_access import router as platform_access_router
+from app.api.platform_admin import router as platform_admin_router
 from app.api.platform_supplier_applications import router as platform_supplier_applications_router
 from app.api.platform_supplier_attachments import router as platform_supplier_attachments_router
 from app.api.routes import router
@@ -42,6 +43,7 @@ def create_app() -> FastAPI:
     app.include_router(supplier_attachments_router, prefix=settings.api_v1_prefix)
     app.include_router(scanner_callbacks_router, prefix=settings.api_v1_prefix)
     app.include_router(platform_access_router, prefix=settings.api_v1_prefix)
+    app.include_router(platform_admin_router, prefix=settings.api_v1_prefix)
     app.include_router(platform_supplier_applications_router, prefix=settings.api_v1_prefix)
     app.include_router(platform_supplier_attachments_router, prefix=settings.api_v1_prefix)
     app.include_router(workbench_router, prefix=settings.api_v1_prefix)

@@ -21,6 +21,7 @@ out/
 dist/
 build/
 coverage/
+*.tsbuildinfo
 
 # Local data and uploads
 data/
@@ -28,6 +29,10 @@ uploads/
 storage/
 *.sqlite
 *.db
+
+# Frontend E2E artifacts
+frontend/e2e/artifacts/
+frontend/e2e/last-report.json
 
 # Editors and OS
 .DS_Store

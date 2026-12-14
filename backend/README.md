@@ -48,6 +48,7 @@ The current chain is:
 11. `0011_product_factory_workbench` — product and factory workbench extensions.
 12. `0012_cooperation_relationships` — accepted enterprise cooperation relationships.
 13. `0013_group_production` — group-production collaboration records.
+14. `0014_platform_admin_console` — platform console role/permissions (no account is granted).
 
 For an existing database, do not run the initial bootstrap SQL manually or blindly stamp a revision. Inspect the actual schema and Alembic state first, then prepare a reviewed forward migration.
 
@@ -57,6 +58,7 @@ For an existing database, do not run the initial bootstrap SQL manually or blind
 - Supplier applications: create/list/read drafts, save six data steps, submit immutable revisions and read revision history.
 - Supplier attachments: create one-time upload intents, upload allowed PDF/JPEG/PNG files, list metadata and request authorized downloads.
 - Platform review: review queue, revision detail, attachment list/download and review transitions.
+- Platform console: overview, enterprise/user administration, review center, factory/product/file read views, audit query and read-only system configuration under `/api/v1/platform/admin/*`.
 - Platform access: manage narrowly scoped platform role assignments.
 - Factory workbench: enterprise directory/search, factory records, product records, internal messages and group production.
 
