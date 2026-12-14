@@ -80,7 +80,7 @@ node frontend/e2e/oidc-bff-integration.mjs
 - 只允许 `nomi_*_test` 一次性数据库、本机/显式 allowlist host，且 `DATABASE_URL` 必须与测试 URL 的 host/port/database/user 一致。
 - 维护库 `postgres` 与临时数据库只能通过 `admin_database_url` fixture 能力创建；迁移子进程通过 `run_db_subprocess` 校验后启动。
 - 负向测试覆盖：生产样式 URL、默认 `gnb` 库、未知 host、缺失 opt-in、URL 不一致、绕过 `create_engine`、驱动直连与子进程环境篡改（`test_db_guard.py`、`test_db_guard_phase_b.py`）。
-- `NOMI_TEST_STORAGE_ROOT` + `NOMI_TEST_STORAGE_DISPOSABLE=1` 必须与 `settings.private_storage_root` 完全一致；只接受系统临时目录下的唯一目录，拒绝仓库默认 `var/private-uploads`、任何非临时路径（即使目录名含 `.test-`/`test-storage`）以及指向持久化目录的 symlink（`test_storage_guard.py`）。
+- `NOMI_TEST_STORAGE_ROOT` + `NOMI_TEST_STORAGE_DISPOSABLE=1` 必须与 `settings.private_storage_root` 完全一致；只接受本次运行用 `mktemp -d`/`tempfile.mkdtemp` 创建、以 `nomi-test-storage-` 开头且位于系统临时目录下的唯一目录，并且目录内 `.nomi-test-run-token` 必须等于 `NOMI_TEST_STORAGE_RUN_TOKEN`。拒绝仓库默认 `var/private-uploads`、任何非临时路径（即使目录名含 `.test-`/`test-storage`）、已存在/共享的临时目录、其他运行的目录以及指向持久化目录的 symlink（`test_storage_guard.py`）。
 - 浏览器 E2E 要求 `NOMI_TEST_DATABASE_URL` 必填，并与 `PSQL_URL`/Docker 容器实际数据库身份严格一致；storage 使用与 Python 相同的临时目录规则。fixture 清理失败会直接使 E2E 失败，不再 warning 后继续 PASS。
 
 本机示例（一次性数据库 `nomi_guard_test` / `nomi_oidc_e2e`）：
@@ -91,6 +91,8 @@ export NOMI_TEST_DATABASE_URL="$DATABASE_URL"
 export NOMI_TEST_DATABASE_DISPOSABLE=nomi_guard_test
 export PRIVATE_STORAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/nomi-test-storage-XXXXXX")"
 export NOMI_TEST_STORAGE_ROOT="$PRIVATE_STORAGE_ROOT"
+export NOMI_TEST_STORAGE_RUN_TOKEN="$(python -c 'import secrets; print(secrets.token_hex(16))')"
+printf '%s' "$NOMI_TEST_STORAGE_RUN_TOKEN" > "$PRIVATE_STORAGE_ROOT/.nomi-test-run-token"
 export NOMI_TEST_STORAGE_DISPOSABLE=1
 pytest -q
 ```

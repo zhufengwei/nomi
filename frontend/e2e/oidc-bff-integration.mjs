@@ -209,10 +209,15 @@ function realPathForGuard(value, label) {
   }
 }
 
+const STORAGE_RUN_DIR_PREFIX = "nomi-test-storage-";
+const STORAGE_RUN_MARKER = ".nomi-test-run-token";
+const STORAGE_TOKEN_RE = /^[0-9a-f]{32,128}$/;
+
 function requireIsolatedStorage() {
   const rootValue = process.env.NOMI_TEST_STORAGE_ROOT?.trim();
   const marker = process.env.NOMI_TEST_STORAGE_DISPOSABLE?.trim().toLowerCase();
   const configured = process.env.PRIVATE_STORAGE_ROOT?.trim();
+  const token = process.env.NOMI_TEST_STORAGE_RUN_TOKEN?.trim().toLowerCase();
   if (!rootValue || !["1", "true", "yes", "on"].includes(marker)) {
     throw new Error("NOMI_TEST_STORAGE_ROOT and NOMI_TEST_STORAGE_DISPOSABLE=1 are required for the browser upload fixture");
   }
@@ -233,6 +238,33 @@ function requireIsolatedStorage() {
     throw new Error(
       `test storage root ${root} must be a unique directory under the system temporary directory ${tempRoot}; ` +
       "persistent paths are rejected even when their name contains a test marker",
+    );
+  }
+  if (!token || !STORAGE_TOKEN_RE.test(token)) {
+    throw new Error(
+      "NOMI_TEST_STORAGE_RUN_TOKEN must hold a per-run random hex token (at least 32 characters); " +
+      "a shared or caller-supplied directory cannot prove it belongs to this run",
+    );
+  }
+  if (!basename(root).startsWith(STORAGE_RUN_DIR_PREFIX)) {
+    throw new Error(
+      `test storage root ${root} must be created by this run with the '${STORAGE_RUN_DIR_PREFIX}' prefix ` +
+      "(e.g. mkdtemp); fixed or shared paths are rejected",
+    );
+  }
+  let markerToken;
+  try {
+    markerToken = readFileSync(join(root, STORAGE_RUN_MARKER), "utf8").trim().toLowerCase();
+  } catch (error) {
+    throw new Error(
+      `test storage root ${root} has no readable ${STORAGE_RUN_MARKER} written when the run created it; ` +
+      `an existing or shared temporary directory is not a disposable run root (${error?.message || error})`,
+    );
+  }
+  if (markerToken !== token) {
+    throw new Error(
+      `test storage root ${root} belongs to a different run (${STORAGE_RUN_MARKER} does not match ` +
+      "NOMI_TEST_STORAGE_RUN_TOKEN); concurrent runs must not share a root",
     );
   }
 }

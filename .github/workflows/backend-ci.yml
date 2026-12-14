@@ -85,12 +85,20 @@ jobs:
             END IF;
           END $$;
           SQL
+      - name: Create per-run disposable storage root
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d "${RUNNER_TEMP}/nomi-test-storage-XXXXXXXX")"
+          token="$(python -c 'import secrets; print(secrets.token_hex(16))')"
+          printf '%s' "$token" > "${root}/.nomi-test-run-token"
+          {
+            echo "TMPDIR=${RUNNER_TEMP}"
+            echo "PRIVATE_STORAGE_ROOT=${root}"
+            echo "NOMI_TEST_STORAGE_ROOT=${root}"
+            echo "NOMI_TEST_STORAGE_RUN_TOKEN=${token}"
+            echo "NOMI_TEST_STORAGE_DISPOSABLE=1"
+          } >> "${GITHUB_ENV}"
       - name: Run API tests
-        env:
-          TMPDIR: ${{ runner.temp }}
-          PRIVATE_STORAGE_ROOT: ${{ runner.temp }}/nomi-backend-storage
-          NOMI_TEST_STORAGE_ROOT: ${{ runner.temp }}/nomi-backend-storage
-          NOMI_TEST_STORAGE_DISPOSABLE: "1"
         run: pytest -q
       - name: Lint
         run: ruff check app tests alembic

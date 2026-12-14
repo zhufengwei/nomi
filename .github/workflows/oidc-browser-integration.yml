@@ -42,9 +42,6 @@ jobs:
       API_DATABASE_URL: postgresql+asyncpg://nomi_e2e:nomi_e2e_only@127.0.0.1:5432/nomi_oidc_e2e
       NOMI_TEST_DATABASE_URL: postgresql://nomi_e2e:nomi_e2e_only@127.0.0.1:5432/nomi_oidc_e2e
       NOMI_TEST_DATABASE_DISPOSABLE: nomi_oidc_e2e
-      PRIVATE_STORAGE_ROOT: /tmp/nomi-oidc-storage
-      NOMI_TEST_STORAGE_ROOT: /tmp/nomi-oidc-storage
-      NOMI_TEST_STORAGE_DISPOSABLE: "1"
       OIDC_TEST_ISSUER: http://127.0.0.1:19090/issuer
       OIDC_TEST_AUDIENCE: nomi-browser-e2e-client
       OIDC_TEST_JWKS_URL: http://127.0.0.1:19090/.well-known/jwks.json
@@ -63,6 +60,18 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - uses: browser-actions/setup-chrome@v1
         id: chrome
+      - name: Create per-run disposable storage root
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d "/tmp/nomi-test-storage-XXXXXXXX")"
+          token="$(node -e 'process.stdout.write(require("node:crypto").randomBytes(16).toString("hex"))')"
+          printf '%s' "$token" > "${root}/.nomi-test-run-token"
+          {
+            echo "PRIVATE_STORAGE_ROOT=${root}"
+            echo "NOMI_TEST_STORAGE_ROOT=${root}"
+            echo "NOMI_TEST_STORAGE_RUN_TOKEN=${token}"
+            echo "NOMI_TEST_STORAGE_DISPOSABLE=1"
+          } >> "${GITHUB_ENV}"
       - name: Install backend
         working-directory: backend
         run: |
