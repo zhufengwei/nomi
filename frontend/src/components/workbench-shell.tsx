@@ -129,6 +129,12 @@ function NoOrganizationPanel() {
             )}
           />
         )}
+        <Divider />
+        <Typography.Title level={5}>还没有企业邀请？</Typography.Title>
+        <Typography.Paragraph type="secondary">
+          你也可以自行提交企业入驻申请，填写企业与工厂资料并提交相关证明。申请审核通过后，再按企业成员权限进入工作台。
+        </Typography.Paragraph>
+        <Button type="primary" block onClick={() => router.push("/enroll")}>申请企业入驻</Button>
         <Button type="text" onClick={() => void handleLogout()}>退出登录</Button>
       </section>
     </div>
