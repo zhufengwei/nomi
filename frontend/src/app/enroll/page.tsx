@@ -51,6 +51,20 @@ interface Attachment {
   scan_status: string;
   created_at: string;
 }
+
+const attachmentScanLabels: Record<string, string> = {
+  pending: "安全扫描中",
+  not_scanned: "等待扫描",
+  clean: "扫描通过",
+  infected: "发现安全风险",
+  error: "扫描异常",
+  unknown: "扫描状态未知",
+};
+const attachmentStatusLabels: Record<string, string> = {
+  available: "可用",
+  quarantined: "隔离中",
+  rejected: "不可用",
+};
 interface Revision {
   id: string;
   revision_no: number;
@@ -763,7 +777,10 @@ export default function EnrollmentPage() {
                     />
                   </section>
                   <div className="attachment-toolbar">
-                    <div><Typography.Title level={5}>本步骤附件</Typography.Title><Typography.Text type="secondary">PDF、JPEG、PNG，最大 20 MB；上传后须扫描 clean 才可下载。</Typography.Text></div>
+                    <div>
+                      <Typography.Title level={5}>本步骤附件</Typography.Title>
+                      <Typography.Text type="secondary">支持 PDF、JPG、PNG，单个文件最大 20 MB；暂不支持视频。上传后先进行安全扫描，扫描通过且文件可用后才能下载。</Typography.Text>
+                    </div>
                     {editable && <Space><input className="file-input" type="file" accept=".pdf,image/jpeg,image/png" onChange={(event) => setSelectedFile(event.target.files?.[0] || null)} /><Button disabled={!selectedFile} loading={uploading} onClick={() => void uploadAttachment()}>上传附件</Button></Space>}
                   </div>
                   <List
@@ -775,7 +792,7 @@ export default function EnrollmentPage() {
                         <a key="download" href={`/api/backend/supplier-applications/${selectedId}/attachments/${attachment.id}/download`}>下载</a>,
                       ] : []}>
                         <List.Item.Meta
-                          title={<Space><strong>{attachment.file_name}</strong><Tag color={attachment.scan_status === "clean" ? "success" : "default"}>{attachment.scan_status}</Tag></Space>}
+                          title={<Space><strong>{attachment.file_name}</strong><Tag color={attachment.scan_status === "clean" ? "success" : ["infected", "error"].includes(attachment.scan_status) ? "error" : "processing"}>{attachmentScanLabels[attachment.scan_status] || attachmentScanLabels.unknown}</Tag><Tag>{attachmentStatusLabels[attachment.attachment_status] || "状态处理中"}</Tag></Space>}
                           description={`${attachment.detected_mime_type} · ${(attachment.file_size_bytes / 1024).toFixed(1)} KB · ${new Date(attachment.created_at).toLocaleString()}`}
                         />
                       </List.Item>
