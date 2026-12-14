@@ -511,12 +511,14 @@ async function main() {
     await fillInput(cdp, ".ant-modal input[placeholder=\"单位\"]", "mm");
     await clickButtonText(cdp, "保存型号与规格", ".ant-modal");
     try {
-      await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-message-notice-content')).some((item) => item.innerText.includes('型号与规格已保存'))"), "model structure save success notification");
+      // Ant Design's success toast is transient and may disappear before the
+      // next CDP round-trip. Treat the editor closing as the UI transition;
+      // the authenticated API read-back below is the persistence assertion.
+      await waitFor(async () => cdp.evaluate("!Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('编辑型号与规格') && item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden')"), "model editor visibly closed");
     } catch (error) {
       const diagnostic = await cdp.evaluate("(() => { const visible = (item) => item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden'; const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.innerText.includes('编辑型号与规格') && visible(item)); return { bodyText: document.body.innerText.slice(-5000), messages: Array.from(document.querySelectorAll('.ant-message-notice-content')).filter(visible).map((item) => item.innerText), alerts: Array.from(document.querySelectorAll('.ant-alert')).filter(visible).map((item) => item.innerText), modalText: modal?.innerText || null, buttons: Array.from(modal?.querySelectorAll('button') || []).filter(visible).map((item) => ({text:item.innerText, disabled:item.disabled, loading:item.className.includes('loading')})) }; })()");
       throw new Error(error.message + "; model-save diagnostic=" + JSON.stringify(diagnostic));
     }
-    await waitFor(async () => cdp.evaluate("!Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('编辑型号与规格') && item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden')"), "model editor visibly closed");
     const detailUrl = "/api/backend/workbench/products/" + product.product_id + "?enterprise_id=" + encodeURIComponent(seeded.enterprise_id);
     const savedStructure = await cdp.evaluate("(async () => { const r = await fetch(" + JSON.stringify(detailUrl) + ", {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
     assert(savedStructure.status === 200, "Saved product detail could not be read back");
