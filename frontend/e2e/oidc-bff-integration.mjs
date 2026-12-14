@@ -5,7 +5,7 @@ import {
   sign as signBytes,
 } from "node:crypto";
 import { createServer } from "node:http";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
@@ -225,6 +225,47 @@ class CDP {
   }
 }
 
+
+function seedBrowserEnterprise(accountId) {
+  assert(process.env.PSQL_URL, "PSQL_URL is required for isolated browser product seeding");
+  assert(/^[0-9a-f-]{36}$/i.test(accountId), "Unexpected account UUID for browser seed");
+  const suffix = randomBytes(5).toString("hex");
+  const sql = [
+    "WITH enterprise_row AS (INSERT INTO enterprise (legal_name, country_code) VALUES ('NOMI Browser E2E " + suffix + "', 'CN') RETURNING id),",
+    "outsider_enterprise AS (INSERT INTO enterprise (legal_name, country_code) VALUES ('NOMI Browser E2E Outsider " + suffix + "', 'CN') RETURNING id),",
+    "membership AS (INSERT INTO enterprise_membership (user_account_id, enterprise_id, membership_role, membership_status, joined_at) SELECT '" + accountId + "'::uuid, id, 'owner', 'active', now() FROM enterprise_row RETURNING enterprise_id),",
+    "factory_row AS (INSERT INTO factory_profile (profile_name) VALUES ('NOMI Browser E2E Factory " + suffix + "') RETURNING id),",
+    "facility_row AS (INSERT INTO facility (facility_name, facility_kind, country_code, city, address_line) VALUES ('NOMI Browser E2E Site " + suffix + "', 'factory', 'CN', 'Huzhou', 'Isolated CI Road') RETURNING id),",
+    "enterprise_factory AS (INSERT INTO enterprise_factory_relation (enterprise_id, factory_profile_id, relation_type) SELECT enterprise_row.id, factory_row.id, 'owner' FROM enterprise_row, factory_row RETURNING id),",
+    "factory_facility AS (INSERT INTO factory_profile_facility (factory_profile_id, facility_id, relation_type) SELECT factory_row.id, facility_row.id, 'production_site' FROM factory_row, facility_row RETURNING factory_profile_id)",
+    "SELECT json_build_object('enterprise_id', enterprise_row.id::text, 'factory_id', factory_row.id::text, 'outsider_enterprise_id', outsider_enterprise.id::text)::text FROM enterprise_row, factory_row, outsider_enterprise, membership, enterprise_factory, factory_facility;"
+  ].join(" ");
+  const output = execFileSync("psql", ["-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", sql], {
+    env: process.env, encoding: "utf8"
+  }).trim();
+  assert(output, "PostgreSQL browser fixture seeding returned no row");
+  return JSON.parse(output);
+}
+
+async function clickButtonText(cdp, text, scope) {
+  const selector = scope || "document";
+  const root = selector === "document" ? "document" : "document.querySelector(" + JSON.stringify(selector) + ")";
+  const expression = "(() => { const root = " + root + "; if (!root) return false; const button = Array.from(root.querySelectorAll('button')).find((item) => item.innerText.trim().includes(" + JSON.stringify(text) + ")); if (!button) return false; button.click(); return true; })()";
+  assert(await cdp.evaluate(expression), "Could not find button: " + text);
+}
+
+async function fillInput(cdp, selector, value) {
+  const expression = "(() => { const el = document.querySelector(" + JSON.stringify(selector) + "); if (!el) return false; const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set; if (!setter) return false; setter.call(el, " + JSON.stringify(value) + "); el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); el.blur(); return true; })()";
+  assert(await cdp.evaluate(expression), "Could not fill input: " + selector);
+}
+
+async function chooseSelectOption(cdp, fieldLabel, optionText) {
+  const openExpression = "(() => { const field = Array.from(document.querySelectorAll('.ant-modal .invite-field')).find((item) => item.innerText.includes(" + JSON.stringify(fieldLabel) + ")); const selector = field?.querySelector('.ant-select-selector'); if (!selector) return false; selector.click(); return true; })()";
+  assert(await cdp.evaluate(openExpression), "Could not open select for " + fieldLabel);
+  const chosen = await waitFor(async () => cdp.evaluate("(() => { const option = Array.from(document.querySelectorAll('.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option')).find((item) => item.innerText.includes(" + JSON.stringify(optionText) + ")); if (!option) return false; option.click(); return true; })()"), "select option " + optionText, 10000);
+  assert(chosen, "Could not select option " + optionText);
+}
+
 async function main() {
   assert(chromePath, `Chrome/Chromium not found; candidates: ${chromeCandidates.join(", ")}`);
   await new Promise((resolve, reject) => {
@@ -321,6 +362,69 @@ async function main() {
     assert(Array.isArray(organizations.body.items), "Organizations response has no items array");
     console.log("[browser] BFF proxy returned organizations from FastAPI");
 
+
+    const seeded = seedBrowserEnterprise(session.body.account.id);
+    const refreshedOrganizations = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/organizations', {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
+    assert(refreshedOrganizations.status === 200, "Could not refresh organizations after isolated fixture seeding");
+    assert(refreshedOrganizations.body.items.some((item) => item.enterprise_id === seeded.enterprise_id), "Seeded enterprise was not visible through organizations BFF");
+    await cdp.evaluate("sessionStorage.setItem('nomi:selected-enterprise', " + JSON.stringify(seeded.enterprise_id) + "); window.location.assign('/workbench/products');");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('产品中心')"), "product center page");
+    await waitFor(async () => cdp.evaluate("document.body.innerText.includes('NOMI Browser E2E Factory')"), "seeded factory option");
+
+    await clickButtonText(cdp, "新建产品");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('新建产品档案'))"), "new product modal");
+    const productName = "NOMI Browser Product " + randomBytes(4).toString("hex");
+    const setCreateName = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.innerText.includes('新建产品档案')); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes('产品名称')); const input = field?.querySelector('input'); if (!input) return false; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, " + JSON.stringify(productName) + "); input.dispatchEvent(new Event('input',{bubbles:true})); input.dispatchEvent(new Event('change',{bubbles:true})); return true; })()";
+    assert(await cdp.evaluate(setCreateName), "Product name field was not available");
+    await chooseSelectOption(cdp, "实际生产工厂", "NOMI Browser E2E Factory");
+    await chooseSelectOption(cdp, "产品生产关系", "企业自行生产");
+    await clickButtonText(cdp, "创建产品", ".ant-modal");
+    await waitFor(async () => cdp.evaluate("document.body.innerText.includes(" + JSON.stringify(productName) + ")"), "created product detail");
+
+    const productList = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.enterprise_id) + "), {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
+    assert(productList.status === 200, "Product list returned " + productList.status);
+    const product = productList.body.items.find((item) => item.product_name === productName);
+    assert(product?.product_id, "Created product was not persisted in product list");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-drawer')).some((item) => item.innerText.includes('编辑型号与规格'))"), "product detail actions");
+    await clickButtonText(cdp, "编辑型号与规格", ".ant-drawer");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('编辑型号与规格'))"), "model editor");
+    await clickButtonText(cdp, "添加型号", ".ant-modal");
+    await waitFor(async () => cdp.evaluate("document.querySelectorAll('.ant-modal .model-editor').length === 1"), "new model draft");
+    await fillInput(cdp, ".ant-modal .model-editor input:nth-of-type(1)", "BROWSER-MODEL-01");
+    await fillInput(cdp, ".ant-modal .model-editor input:nth-of-type(2)", "Browser Model");
+    await clickButtonText(cdp, "添加规格组合", ".ant-modal");
+    await waitFor(async () => cdp.evaluate("document.querySelectorAll('.ant-modal .variant-editor').length === 1"), "new variant draft");
+    await fillInput(cdp, ".ant-modal .variant-editor input:nth-of-type(1)", "BROWSER-VARIANT-10");
+    await fillInput(cdp, ".ant-modal .variant-editor input:nth-of-type(2)", "10 mm");
+    await clickButtonText(cdp, "添加参数", ".ant-modal");
+    await waitFor(async () => cdp.evaluate("document.querySelector('.ant-modal input[placeholder=\"参数名称\"]') !== null"), "specification row");
+    await fillInput(cdp, ".ant-modal input[placeholder=\"参数名称\"]", "Inner diameter");
+    await fillInput(cdp, ".ant-modal input[placeholder=\"参数值\"]", "10");
+    await fillInput(cdp, ".ant-modal input[placeholder=\"单位\"]", "mm");
+    await clickButtonText(cdp, "保存型号与规格", ".ant-modal");
+    await waitFor(async () => cdp.evaluate("!Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('编辑型号与规格'))"), "model structure save");
+    const detailUrl = "/api/backend/workbench/products/" + product.product_id + "?enterprise_id=" + encodeURIComponent(seeded.enterprise_id);
+    const savedStructure = await cdp.evaluate("(async () => { const r = await fetch(" + JSON.stringify(detailUrl) + ", {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
+    assert(savedStructure.status === 200, "Saved product detail could not be read back");
+    assert(savedStructure.body.models?.[0]?.model_code === "BROWSER-MODEL-01", "Model code was not persisted");
+    assert(savedStructure.body.models?.[0]?.variants?.[0]?.variant_code === "BROWSER-VARIANT-10", "Variant code was not persisted");
+    assert(savedStructure.body.models?.[0]?.variants?.[0]?.specifications?.[0]?.attribute_value === "10", "Variant specification was not persisted");
+
+    await clickButtonText(cdp, "编辑基本资料", ".ant-drawer");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('编辑产品基本资料'))"), "edit product modal");
+    const updatedProductName = productName + " Updated";
+    const setUpdatedName = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.innerText.includes('编辑产品基本资料')); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes('产品名称')); const input = field?.querySelector('input'); if (!input) return false; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, " + JSON.stringify(updatedProductName) + "); input.dispatchEvent(new Event('input',{bubbles:true})); input.dispatchEvent(new Event('change',{bubbles:true})); return true; })()";
+    assert(await cdp.evaluate(setUpdatedName), "Product edit name field was not available");
+    await clickButtonText(cdp, "保存", ".ant-modal");
+    const updatedDetail = await waitFor(async () => cdp.evaluate("(async () => { const r = await fetch(" + JSON.stringify(detailUrl) + ", {cache:'no-store'}); if (!r.ok) return null; const body = await r.json(); return body.product_name === " + JSON.stringify(updatedProductName) + " ? body : null; })()"), "updated product persisted");
+    assert(updatedDetail.models?.[0]?.variants?.[0]?.specifications?.[0]?.attribute_value === "10", "Product update unexpectedly lost model specifications");
+
+    const outsiderList = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + "), {cache:'no-store'}); return {status:r.status}; })()");
+    assert(outsiderList.status === 403, "Cross-enterprise list should be denied, got " + outsiderList.status);
+    const outsiderDetail = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products/" + product.product_id + "?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + "), {cache:'no-store'}); return {status:r.status}; })()");
+    assert(outsiderDetail.status === 404, "Cross-enterprise product detail should be hidden, got " + outsiderDetail.status);
+    console.log("[browser] product UI CRUD, model/variant/spec persistence and cross-enterprise denial passed");
+
     const cookies = await cdp.send("Network.getAllCookies");
     const tokenCookie = cookies.cookies.find((cookie) => cookie.name === "nomi_id_token");
     assert(tokenCookie?.httpOnly === true, "ID token cookie is not HttpOnly");
@@ -337,6 +441,10 @@ async function main() {
         "Next.js callback stores HttpOnly Secure SameSite=Lax ID-token cookie",
         "BFF session validates identity through FastAPI JWKS and PostgreSQL",
         "BFF proxy forwards authenticated request to FastAPI organizations endpoint",
+        "browser creates a product linked to an explicitly selected producing factory and production relation",
+        "browser persists and reads back model, variant and specification data",
+        "browser updates product basics without losing saved model specifications",
+        "cross-enterprise product list and detail requests are denied",
       ],
       accountEmail: session.body.account.email,
       organizationCount: organizations.body.items.length,
