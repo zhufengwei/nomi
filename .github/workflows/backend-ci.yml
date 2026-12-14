@@ -87,6 +87,7 @@ jobs:
           SQL
       - name: Run API tests
         env:
+          TMPDIR: ${{ runner.temp }}
           PRIVATE_STORAGE_ROOT: ${{ runner.temp }}/nomi-backend-storage
           NOMI_TEST_STORAGE_ROOT: ${{ runner.temp }}/nomi-backend-storage
           NOMI_TEST_STORAGE_DISPOSABLE: "1"
