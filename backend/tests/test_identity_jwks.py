@@ -85,6 +85,7 @@ def test_auth_me_uses_real_ephemeral_jwks_signature_issuer_and_audience() -> Non
     audience = f"nomi-api-{uuid4().hex}"
     provider_id = f"nomi_jwks_ci_{uuid4().hex}"
     subject = f"jwks-ci-{uuid4().hex}"
+    concurrent_subject = f"jwks-concurrent-ci-{uuid4().hex}"
 
     with local_jwks_server(signing_key.public_key(), kid) as jwks_url:
         settings = Settings(
