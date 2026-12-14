@@ -515,6 +515,12 @@ async function main() {
     const productName = "NOMI Browser Product " + randomBytes(4).toString("hex");
     const setCreateName = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.innerText.includes('新建产品档案')); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes('产品名称')); const input = field?.querySelector('input'); if (!input) return false; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, " + JSON.stringify(productName) + "); input.dispatchEvent(new Event('input',{bubbles:true})); input.dispatchEvent(new Event('change',{bubbles:true})); return true; })()";
     assert(await cdp.evaluate(setCreateName), "Product name field was not available");
+    // Give the product an enterprise custom category so the later "edit basics"
+    // step is a real save instead of hitting the base build's category gate
+    // (the product catalogue must not be edited without any category).
+    const categoryName = "NOMI Browser Category " + productName.slice(-8);
+    const setCreateCategory = "(() => { const input = document.querySelector('#create-category-legacy'); if (!input) return false; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, " + JSON.stringify(categoryName) + "); input.dispatchEvent(new Event('input',{bubbles:true})); input.dispatchEvent(new Event('change',{bubbles:true})); return true; })()";
+    assert(await cdp.evaluate(setCreateCategory), "Enterprise custom category field was not available");
     await chooseSelectOption(cdp, "实际生产工厂", "NOMI Browser E2E Factory");
     await chooseSelectOption(cdp, "产品生产关系", "企业自行生产");
     await clickButtonText(cdp, "创建产品", ".ant-modal");
@@ -602,13 +608,19 @@ async function main() {
     }, null, 2));
   } finally {
     cdp?.close();
+    // The group signal reaches Chrome's helper processes on POSIX (CI); Windows
+    // has no process groups, so it needs the direct kill or Chrome outlives the
+    // test and keeps Node's event loop alive.
     try { process.kill(-chrome.pid, "SIGTERM"); } catch {}
+    try { chrome.kill(); } catch {}
     issuerServer.close();
+    issuerServer.closeAllConnections?.();
     await Promise.race([
       new Promise((resolve) => chrome.once("exit", resolve)),
       sleep(5000),
     ]);
     try { process.kill(-chrome.pid, "SIGKILL"); } catch {}
+    try { chrome.kill("SIGKILL"); } catch {}
     await sleep(300);
     try {
       rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
