@@ -78,6 +78,19 @@ node scripts/configure-logto-dev-experience.mjs --revert
 
 > 该脚本直接更新隔离容器里的 Logto 1.40.1 租户表，因为控制台没有 CLI/API bootstrap，本环境也没有保存管理员凭据。它只应作用于一次性开发租户；其他环境请在控制台 **Sign-in experience** 中做同样的修改。
 
+## 界面品牌（与 NOMI 工作台一致）
+
+Logto 托管的登录/注册页默认是 Logto 紫色主题。执行 `node scripts/configure-logto-dev-experience.mjs --branding`（默认 apply 也会执行）会写入 NOMI 视觉：
+
+- 主色 `#24496d`、深色主色 `#4f7ba8`，关闭 Logto 深色模式；
+- 页面背景 `#f4f6f8`、2px 直角、与工作台一致的中文字体栈；
+- 默认语言 `zh-CN`（浏览器自动检测）；
+- Logo 默认读取 `frontend/public/nomi-logo.svg` 并以 data URI 写入租户配置，不依赖额外静态服务；可用 `LOGTO_BRAND_LOGO_URL` 指向真实 CDN 地址。
+
+可覆盖变量：`LOGTO_BRAND_LOGO_URL`、`LOGTO_BRAND_LOGO_FILE`、`LOGTO_BRAND_PRIMARY_COLOR`、`LOGTO_BRAND_DARK_PRIMARY_COLOR`、`LOGTO_BRAND_LANGUAGE`、`LOGTO_BRAND_CUSTOM_CSS`。
+
+限制：Logto OSS 版不能隐藏页面底部 “Powered by Logto” 标识（隐藏品牌属付费能力）；生产环境应使用自定义域名 + TLS，并把 Logo 指向正式托管的资源。
+
 ## NOMI 侧环境变量（仅名称）
 
 后端：

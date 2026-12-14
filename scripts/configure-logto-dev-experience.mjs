@@ -24,12 +24,19 @@
  *   node scripts/configure-logto-dev-experience.mjs            # apply
  *   node scripts/configure-logto-dev-experience.mjs --show     # read only
  *   node scripts/configure-logto-dev-experience.mjs --revert   # restore defaults
+ *   node scripts/configure-logto-dev-experience.mjs --branding # NOMI branding only
  *   node scripts/configure-logto-dev-experience.mjs --frontend-origin=http://localhost:3102
  *     also registers that origin's callback/logout URLs on the SPA application
  *     (equivalent environment variable: LOGTO_DEV_FRONTEND_ORIGIN)
+ *
+ * Branding can be overridden with LOGTO_BRAND_LOGO_URL (default: the SVG in
+ * frontend/public/nomi-logo.svg embedded as a data URI),
+ * LOGTO_BRAND_PRIMARY_COLOR (default #24496d), LOGTO_BRAND_LANGUAGE (default
+ * zh-CN) and LOGTO_BRAND_CUSTOM_CSS.
  */
 
 import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 
 const CONTAINER = process.env.LOGTO_PG_CONTAINER || "nomi-logto-postgres";
 const DB_USER = process.env.LOGTO_DB_USER || "logto";
@@ -43,6 +50,41 @@ const FRONTEND_ORIGIN = (
   || process.argv.find((argument) => argument.startsWith("--frontend-origin="))?.split("=")[1]
   || ""
 ).replace(/\/$/, "");
+
+// Visual identity applied to the Logto-hosted sign-in/registration pages so
+// they match the NOMI workbench (navy primary, light flat panels). The logo
+// defaults to the repository SVG embedded as a data URI, which avoids depending
+// on a separately served (and CORS-visible) asset; LOGTO_BRAND_LOGO_URL can
+// point at a real hosted logo instead.
+const LOGO_FILE = process.env.LOGTO_BRAND_LOGO_FILE
+  || new URL("../frontend/public/nomi-logo.svg", import.meta.url);
+
+function resolveLogoUrl() {
+  if (process.env.LOGTO_BRAND_LOGO_URL) return process.env.LOGTO_BRAND_LOGO_URL;
+  try {
+    if (existsSync(LOGO_FILE)) {
+      const svg = readFileSync(LOGO_FILE);
+      return `data:image/svg+xml;base64,${svg.toString("base64")}`;
+    }
+  } catch {
+    // Fall through to the hosted default below.
+  }
+  return "http://localhost:3100/nomi-logo.svg";
+}
+
+const BRANDING = {
+  logoUrl: resolveLogoUrl(),
+  darkLogoUrl: process.env.LOGTO_BRAND_DARK_LOGO_URL || "",
+  primaryColor: process.env.LOGTO_BRAND_PRIMARY_COLOR || "#24496d",
+  darkPrimaryColor: process.env.LOGTO_BRAND_DARK_PRIMARY_COLOR || "#4f7ba8",
+  language: process.env.LOGTO_BRAND_LANGUAGE || "zh-CN",
+  customCss: process.env.LOGTO_BRAND_CUSTOM_CSS ?? [
+    "body { background-color: #f4f6f8 !important; }",
+    "body, #app { font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", sans-serif !important; }",
+    "#app * { border-radius: 2px !important; }",
+    "#app input, #app button { border-radius: 2px !important; }",
+  ].join("\n"),
+};
 
 const MODE_EMAIL_VERIFICATION = {
   signUp: JSON.stringify({
@@ -139,6 +181,32 @@ function ensureFrontendOrigin() {
   console.log(`[configure-logto-dev] registered frontend origin ${FRONTEND_ORIGIN}`);
 }
 
+function applyBranding() {
+  const branding = JSON.stringify({
+    logoUrl: BRANDING.logoUrl,
+    ...(BRANDING.darkLogoUrl ? { darkLogoUrl: BRANDING.darkLogoUrl } : {}),
+  });
+  const color = JSON.stringify({
+    primaryColor: BRANDING.primaryColor,
+    darkPrimaryColor: BRANDING.darkPrimaryColor,
+    isDarkModeEnabled: false,
+  });
+  const languageInfo = JSON.stringify({ autoDetect: true, fallbackLanguage: BRANDING.language });
+  const css = BRANDING.customCss.replaceAll("'", "''");
+  psql(
+    `UPDATE sign_in_experiences
+        SET branding = '${branding}'::jsonb,
+            color = '${color}'::jsonb,
+            language_info = '${languageInfo}'::jsonb,
+            custom_css = '${css}'
+      WHERE tenant_id = '${TENANT_ID}'
+      RETURNING tenant_id`,
+  );
+  console.log(
+    `[configure-logto-dev] applied NOMI branding (${BRANDING.primaryColor}, ${BRANDING.language}, logo ${BRANDING.logoUrl})`,
+  );
+}
+
 const arg = process.argv[2] || "";
 if (process.env.NODE_ENV === "production") {
   console.error("[configure-logto-dev] refusing to run with NODE_ENV=production");
@@ -151,9 +219,13 @@ try {
   } else if (arg === "--revert") {
     update(MODE_USERNAME_ONLY);
     show();
+  } else if (arg === "--branding") {
+    applyBranding();
+    show();
   } else if (arg === "" || arg === "--email-verification" || arg.startsWith("--frontend-origin=")) {
     update(MODE_EMAIL_VERIFICATION);
     ensureFrontendOrigin();
+    applyBranding();
     show();
   } else {
     console.error(`Unknown option: ${arg}`);
