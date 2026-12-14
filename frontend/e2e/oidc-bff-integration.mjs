@@ -10,11 +10,12 @@ import {
   existsSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const BASE = process.env.NOMI_TEST_FRONTEND_URL || "http://127.0.0.1:3000";
@@ -55,74 +56,123 @@ async function waitFor(fn, label, timeoutMs = 30000) {
   throw new Error(`Timed out waiting for ${label}: ${String(last)}`);
 }
 
+function parseDatabaseUrl(value, label) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error(`${label} cannot be parsed; refusing to run fixture SQL`);
+  }
+  if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") {
+    throw new Error(`${label} scheme ${url.protocol} is not PostgreSQL; refusing to run fixture SQL`);
+  }
+  const database = decodeURIComponent(url.pathname.replace(/^\//, ""));
+  if (!/^nomi_[a-z0-9_]*_(test|e2e)$/.test(database)) {
+    throw new Error(`${label} database ${database} is not a nomi_*_test/nomi_*_e2e disposable database`);
+  }
+  const host = url.hostname.toLowerCase();
+  const allowlist = (process.env.NOMI_TEST_DATABASE_HOST_ALLOWLIST || "")
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean);
+  if (!["localhost", "127.0.0.1", "::1", "[::1]"].includes(host) && !allowlist.includes(host)) {
+    throw new Error(`${label} host ${host} is not local and is not in NOMI_TEST_DATABASE_HOST_ALLOWLIST`);
+  }
+  return { url, database, host, username: decodeURIComponent(url.username) };
+}
+
+let verifiedDockerTarget = null;
+
+function verifyDockerDatabaseIdentity(container, database, username) {
+  const key = `${container}|${database}|${username}`;
+  if (verifiedDockerTarget === key) return;
+  let inspected;
+  try {
+    inspected = execFileSync(
+      "docker",
+      ["inspect", "--format", "{{.State.Running}}|{{range .Config.Env}}{{println .}}{{end}}", container],
+      { encoding: "utf8" },
+    );
+  } catch (error) {
+    throw new Error(`Could not inspect Docker container ${container}: ${error?.message || error}`);
+  }
+  const separator = inspected.indexOf("|");
+  const running = separator >= 0 ? inspected.slice(0, separator).trim() : "";
+  const envBlock = separator >= 0 ? inspected.slice(separator + 1) : "";
+  if (running !== "true") {
+    throw new Error(`Docker container ${container} is not running; refusing to run fixture SQL`);
+  }
+  const env = {};
+  for (const line of envBlock.split(/\r?\n/)) {
+    const index = line.indexOf("=");
+    if (index > 0) env[line.slice(0, index)] = line.slice(index + 1);
+  }
+  if (env.POSTGRES_USER !== username) {
+    throw new Error(
+      `Docker container ${container} does not own user ${username}; refusing to run fixture SQL`,
+    );
+  }
+  let identity;
+  try {
+    identity = execFileSync(
+      "docker",
+      ["exec", "-i", container, "psql", "-U", username, "-d", database, "-X", "-qAt", "-c",
+        "SELECT current_database() || '|' || current_user"],
+      { encoding: "utf8" },
+    ).trim();
+  } catch (error) {
+    throw new Error(`Could not verify the database identity in ${container}: ${error?.message || error}`);
+  }
+  if (identity !== `${database}|${username}`) {
+    throw new Error(`Docker container ${container} resolved ${identity}, expected ${database}|${username}`);
+  }
+  verifiedDockerTarget = key;
+}
+
 function requireDisposableDatabase() {
   const urlValue = process.env.PSQL_URL?.trim();
   const container = process.env.PSQL_DOCKER_CONTAINER?.trim();
   const disposable = process.env.NOMI_TEST_DATABASE_DISPOSABLE?.trim().toLowerCase();
+  const appUrlValue = process.env.NOMI_TEST_DATABASE_URL?.trim();
   if (!disposable) {
     throw new Error("NOMI_TEST_DATABASE_DISPOSABLE is required; refusing to touch an unverified database");
+  }
+  if (!appUrlValue) {
+    throw new Error("NOMI_TEST_DATABASE_URL is required so the fixture can prove the expected database identity");
   }
   if (!urlValue && !container) {
     throw new Error("PSQL_URL or PSQL_DOCKER_CONTAINER is required for browser fixture seeding");
   }
+  const expected = parseDatabaseUrl(appUrlValue, "NOMI_TEST_DATABASE_URL");
+  if (disposable !== expected.database) {
+    throw new Error("NOMI_TEST_DATABASE_DISPOSABLE must equal the NOMI_TEST_DATABASE_URL database name");
+  }
 
   if (urlValue) {
-    let url;
-    try {
-      url = new URL(urlValue);
-    } catch {
-      throw new Error("PSQL_URL cannot be parsed; refusing to run fixture SQL");
+    const actual = parseDatabaseUrl(urlValue, "PSQL_URL");
+    if (
+      actual.url.protocol !== expected.url.protocol ||
+      actual.host !== expected.host ||
+      (actual.url.port || "5432") !== (expected.url.port || "5432") ||
+      actual.database !== expected.database ||
+      actual.username !== expected.username
+    ) {
+      throw new Error(
+        "PSQL_URL must match NOMI_TEST_DATABASE_URL scheme/host/port/database/user exactly",
+      );
     }
-    if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") {
-      throw new Error(`PSQL_URL scheme ${url.protocol} is not PostgreSQL; refusing to run fixture SQL`);
-    }
-    const database = decodeURIComponent(url.pathname.replace(/^\//, ""));
-    if (!/^nomi_[a-z0-9_]*_(test|e2e)$/.test(database)) {
-      throw new Error(`PSQL_URL database ${database} is not a nomi_*_test/nomi_*_e2e disposable database`);
-    }
-    if (disposable !== database) {
-      throw new Error("NOMI_TEST_DATABASE_DISPOSABLE must equal the PSQL_URL database name");
-    }
-    const host = url.hostname.toLowerCase();
-    const allowlist = (process.env.NOMI_TEST_DATABASE_HOST_ALLOWLIST || "")
-      .split(",")
-      .map((entry) => entry.trim().toLowerCase())
-      .filter(Boolean);
-    if (!["localhost", "127.0.0.1", "::1", "[::1]"].includes(host) && !allowlist.includes(host)) {
-      throw new Error(`PSQL_URL host ${host} is not local and is not in NOMI_TEST_DATABASE_HOST_ALLOWLIST`);
-    }
-    const appUrlValue = (process.env.NOMI_TEST_DATABASE_URL || "").trim();
-    if (appUrlValue) {
-      let appUrl;
-      try {
-        appUrl = new URL(appUrlValue);
-      } catch {
-        throw new Error("NOMI_TEST_DATABASE_URL cannot be parsed; refusing to run fixture SQL");
-      }
-      const appDatabase = decodeURIComponent(appUrl.pathname.replace(/^\//, ""));
-      if (
-        appUrl.hostname.toLowerCase() !== host ||
-        (appUrl.port || "5432") !== (url.port || "5432") ||
-        appDatabase !== database ||
-        decodeURIComponent(appUrl.username) !== decodeURIComponent(url.username)
-      ) {
-        throw new Error("NOMI_TEST_DATABASE_URL must point at the same host/port/database/user as PSQL_URL");
-      }
-    }
-    return { database, host };
+    return { database: expected.database, host: expected.host };
   }
 
-  const containerDatabase = (process.env.PSQL_DOCKER_DB || "gnb").trim().toLowerCase();
-  if (!/e2e|test/.test(container)) {
+  if (!/e2e|test/i.test(container)) {
     throw new Error(`PSQL_DOCKER_CONTAINER ${container} is not a dedicated test/e2e container`);
   }
-  if (!/^nomi_[a-z0-9_]*_(test|e2e)$/.test(containerDatabase)) {
-    throw new Error(`PSQL_DOCKER_DB ${containerDatabase} is not a nomi_*_test/nomi_*_e2e disposable database`);
+  const containerDatabase = (process.env.PSQL_DOCKER_DB || "").trim().toLowerCase();
+  if (containerDatabase !== expected.database) {
+    throw new Error("PSQL_DOCKER_DB must equal the NOMI_TEST_DATABASE_URL database name");
   }
-  if (disposable !== containerDatabase) {
-    throw new Error("NOMI_TEST_DATABASE_DISPOSABLE must equal PSQL_DOCKER_DB");
-  }
-  return { database: containerDatabase, host: "docker" };
+  verifyDockerDatabaseIdentity(container, expected.database, expected.username);
+  return { database: expected.database, host: "docker" };
 }
 
 function runPsql(sql, execOptions = {}) {
@@ -145,6 +195,20 @@ function runPsql(sql, execOptions = {}) {
   );
 }
 
+function realPathForGuard(value, label) {
+  const absolute = resolve(value);
+  try {
+    if (existsSync(absolute)) return realpathSync(absolute);
+    const parent = dirname(absolute);
+    if (!existsSync(parent)) {
+      throw new Error(`parent directory ${parent} does not exist`);
+    }
+    return join(realpathSync(parent), basename(absolute));
+  } catch (error) {
+    throw new Error(`${label} cannot be resolved to a real path: ${error?.message || error}`);
+  }
+}
+
 function requireIsolatedStorage() {
   const rootValue = process.env.NOMI_TEST_STORAGE_ROOT?.trim();
   const marker = process.env.NOMI_TEST_STORAGE_DISPOSABLE?.trim().toLowerCase();
@@ -155,20 +219,21 @@ function requireIsolatedStorage() {
   if (!configured) {
     throw new Error("PRIVATE_STORAGE_ROOT must be set so the E2E can prove the backend uses the disposable storage root");
   }
-  const root = resolve(rootValue);
-  if (root !== resolve(configured)) {
+  const root = realPathForGuard(rootValue, "NOMI_TEST_STORAGE_ROOT");
+  const appRoot = realPathForGuard(configured, "PRIVATE_STORAGE_ROOT");
+  if (root !== appRoot) {
     throw new Error("NOMI_TEST_STORAGE_ROOT must equal PRIVATE_STORAGE_ROOT");
   }
   const normalised = root.replace(/\\/g, "/").toLowerCase();
   if (normalised.endsWith("var/private-uploads")) {
     throw new Error("the repository default var/private-uploads is not disposable test storage");
   }
-  const tempRoot = resolve(tmpdir()).replace(/\\/g, "/").toLowerCase();
-  const underTemp = normalised === tempRoot || normalised.startsWith(tempRoot + "/");
-  const name = basename(root).toLowerCase();
-  const marked = name.includes(".test-") || name.startsWith("nomi-test-") || name.includes("test-storage");
-  if (!underTemp && !marked) {
-    throw new Error("test storage root must be under the system temp directory or carry a test marker");
+  const tempRoot = realpathSync(tmpdir());
+  if (root === tempRoot || !root.startsWith(tempRoot + sep)) {
+    throw new Error(
+      `test storage root ${root} must be a unique directory under the system temporary directory ${tempRoot}; ` +
+      "persistent paths are rejected even when their name contains a test marker",
+    );
   }
 }
 
