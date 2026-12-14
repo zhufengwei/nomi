@@ -338,8 +338,13 @@ async function clickButtonText(cdp, text, scope) {
   }
 }
 
-async function fillInput(cdp, selector, value) {
-  const expression = "(() => { const el = document.querySelector(" + JSON.stringify(selector) + "); if (!el) return false; const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set; if (!setter) return false; setter.call(el, " + JSON.stringify(value) + "); el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); el.blur(); return true; })()";
+async function closeVisibleModal(cdp, title) {
+  const expression = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.getClientRects().length > 0 && item.innerText.includes(" + JSON.stringify(title) + ")); const button = modal?.querySelector('.ant-modal-close'); if (!button) return false; button.click(); return true; })()";
+  assert(await cdp.evaluate(expression), "Could not close modal: " + title);
+  await waitFor(async () => cdp.evaluate("!Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.getClientRects().length > 0 && item.innerText.includes(" + JSON.stringify(title) + "))"), "modal closed: " + title);
+}
+
+async function fillInput(cdp, selector, value) {  const expression = "(() => { const el = document.querySelector(" + JSON.stringify(selector) + "); if (!el) return false; const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set; if (!setter) return false; setter.call(el, " + JSON.stringify(value) + "); el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); el.blur(); return true; })()";
   assert(await cdp.evaluate(expression), "Could not fill input: " + selector);
 }
 
@@ -417,6 +422,57 @@ async function setFileInput(cdp, selector, filePath) {
   await cdp.send("DOM.setFileInputFiles", { files: [filePath], nodeId });
 }
 
+/** Best-effort cleanup of fixture-owned rows; the CI database itself is disposable. */
+function cleanupBrowserFixture(fixture) {
+  if (!fixture || !process.env.PSQL_URL) return;
+  const { enterprise_id: enterpriseId, outsider_enterprise_id: outsiderId, factory_id: factoryId, application_id: applicationId } = fixture;
+  const sql = `
+    DO $cleanup$
+    DECLARE
+      v_asset_ids uuid[];
+    BEGIN
+      SELECT array_agg(file_asset_id) INTO v_asset_ids
+      FROM supplier_application_attachment
+      WHERE application_id = ${sqlLiteral(applicationId)}::uuid;
+
+      DELETE FROM product_image WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid;
+      DELETE FROM file_asset_relation
+      WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      DELETE FROM supplier_attachment_upload_intent
+      WHERE application_id = ${sqlLiteral(applicationId)}::uuid;
+      DELETE FROM supplier_application_attachment
+      WHERE application_id = ${sqlLiteral(applicationId)}::uuid;
+
+      IF v_asset_ids IS NOT NULL THEN
+        DELETE FROM file_asset_version WHERE file_asset_id = ANY(v_asset_ids);
+        DELETE FROM file_asset WHERE id = ANY(v_asset_ids);
+      END IF;
+
+      DELETE FROM supplier_application WHERE id = ${sqlLiteral(applicationId)}::uuid;
+      DELETE FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid;
+      DELETE FROM enterprise_factory_relation
+      WHERE enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid);
+      DELETE FROM facility
+      WHERE id IN (SELECT facility_id FROM factory_profile_facility WHERE factory_profile_id = ${sqlLiteral(factoryId)}::uuid);
+      DELETE FROM factory_profile_facility WHERE factory_profile_id = ${sqlLiteral(factoryId)}::uuid;
+      DELETE FROM factory_profile WHERE id = ${sqlLiteral(factoryId)}::uuid;
+      DELETE FROM enterprise_membership
+      WHERE enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid);
+      DELETE FROM enterprise
+      WHERE id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid);
+    END
+    $cleanup$;
+  `;
+  try {
+    execFileSync("psql", [process.env.PSQL_URL, "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", sql], {
+      env: process.env,
+      encoding: "utf8",
+    });
+  } catch (error) {
+    console.warn("Browser fixture cleanup warning:", error?.message || error);
+  }
+}
+
 async function main() {
   assert(chromePath, `Chrome/Chromium not found; candidates: ${chromeCandidates.join(", ")}`);
   await new Promise((resolve, reject) => {
@@ -445,6 +501,7 @@ async function main() {
   ], { stdio: "ignore", detached: true });
 
   let cdp;
+  let seeded = null;
   try {
     const portFile = join(profile, "DevToolsActivePort");
     const devtoolsPort = await waitFor(() => {
@@ -549,7 +606,7 @@ async function main() {
     await cdp.evaluate("window.location.assign('/workbench')");
     await waitFor(async () => cdp.evaluate("window.location.pathname === '/workbench'"), "return to empty workbench");
 
-    const seeded = seedBrowserEnterprise(session.body.account.id);
+    seeded = seedBrowserEnterprise(session.body.account.id);
     const refreshedOrganizations = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/organizations', {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
     assert(refreshedOrganizations.status === 200, "Could not refresh organizations after isolated fixture seeding");
     assert(refreshedOrganizations.body.items.some((item) => item.enterprise_id === seeded.enterprise_id), "Seeded enterprise was not visible through organizations BFF");
@@ -612,11 +669,15 @@ async function main() {
     const updatedProductName = productName + " Updated";
     const setUpdatedName = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.innerText.includes('编辑产品基本资料')); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes('产品名称')); const input = field?.querySelector('input'); if (!input) return false; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, " + JSON.stringify(updatedProductName) + "); input.dispatchEvent(new Event('input',{bubbles:true})); input.dispatchEvent(new Event('change',{bubbles:true})); return true; })()";
     assert(await cdp.evaluate(setUpdatedName), "Product edit name field was not available");
+    await cdp.evaluate("(() => { window.__nomiMutations = []; const original = window.fetch; window.fetch = async (...args) => { const response = await original(...args); const method = String(args[1]?.method || 'GET').toUpperCase(); if (method !== 'GET') { let body = null; try { body = await response.clone().text(); } catch {} window.__nomiMutations.push({url: String(args[0]), method, status: response.status, body}); } return response; }; return true; })()");
     await clickButtonText(cdp, "保存", ".ant-modal");
     // Regression: an uncategorized product (allowed at creation) must still be
     // editable. The old gate required a NOMI/custom category here and silently
     // refused to send the update, leaving the modal open forever.
     await waitFor(async () => cdp.evaluate("!Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('编辑产品基本资料') && item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden')"), "edit product modal closed after save");
+    const productUpdateRequest = await cdp.evaluate("window.__nomiMutations.find((item) => item.method === 'PUT' && item.url.includes('/api/backend/workbench/products/" + product.product_id + "'))");
+    assert(productUpdateRequest?.status === 200, "Product basics PUT was not sent successfully: " + JSON.stringify(productUpdateRequest));
+    assert(JSON.parse(productUpdateRequest.body).product_name === updatedProductName, "Product basics PUT response did not contain the updated name");
     const updatedDetail = await waitFor(async () => cdp.evaluate("(async () => { const r = await fetch(" + JSON.stringify(detailUrl) + ", {cache:'no-store'}); if (!r.ok) return null; const body = await r.json(); return body.product_name === " + JSON.stringify(updatedProductName) + " ? body : null; })()"), "updated product persisted");
     assert(updatedDetail.models?.[0]?.variants?.[0]?.specifications?.[0]?.attribute_value === "10", "Product update unexpectedly lost model specifications");
 
@@ -687,7 +748,7 @@ async function main() {
     const outsiderImageContent = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products/" + product.product_id + "/images/" + imageId + "/content?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + "), {cache:'no-store'}); return {status:r.status}; })()");
     assert([403, 404].includes(outsiderImageContent.status), "Cross-enterprise image read was not denied, got " + outsiderImageContent.status);
 
-    await clickButtonText(cdp, "取消", ".ant-modal");
+    await closeVisibleModal(cdp, "上传产品图片");
     await cdp.evaluate("window.location.reload()");
     await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('产品中心')"), "product center after image bind");
     await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes(" + JSON.stringify(updatedProductName) + "))"), "updated product row");
@@ -746,6 +807,7 @@ async function main() {
     } catch (cleanupError) {
       console.warn("Browser fixture cleanup warning:", cleanupError?.message || cleanupError);
     }
+    cleanupBrowserFixture(seeded);
   }
 }
 

@@ -1,0 +1,64 @@
+# NOMI 产品中心完整性盘点 V1
+
+- 基线：`integration/product-ui-contract-backend-20261213` @ `2d8063d`
+- 开发分支：`claude/product-center-closure-001`
+- 关联：Issue #7 `CLAUDE-NOMI-PRODUCT-CENTER-CLOSURE-001`、Draft PR #43
+- 口径：PASS 表示当前分支有实现与可执行验证；PARTIAL 表示有实现但验证/边界未闭环；BLOCKED 表示产品政策未决，未擅自实现。
+
+## 1. 能力矩阵
+
+| 能力 | 后端 | 前端 | 验证 | 状态 |
+|---|---|---|---|---|
+| 产品创建（名称、材质、品牌、描述、工厂、生产关系） | `POST /workbench/products` | 新建产品弹窗 | Chromium E2E + API 回读 | PASS |
+| 产品基本资料编辑（含未分类产品） | `PUT /workbench/products/{id}` | 编辑基本资料弹窗 | Chromium E2E（本 PR 修复；待 CI 复验） | PASS（待 CI） |
+| 型号 / 规格组合 / 参数 | `PUT /workbench/products/{id}/structure` | 编辑型号与规格弹窗 | Chromium E2E + API 回读 | PASS |
+| MOQ | `PUT /workbench/products/{id}/commercial-terms` | 编辑 MOQ 与价格弹窗 | 后端 API 测试；浏览器未覆盖 | PARTIAL |
+| 价格阶梯 / 披露范围 | `PUT /workbench/products/{id}/commercial-terms` | 同上 | 后端 API 测试；浏览器未覆盖 | PARTIAL |
+| 产品图片上传 / 扫描 / 绑定 / 读取 / 主图 / 排序 / 删除 | `workbench_product_media.py` | 产品详情图片区 | Chromium E2E + PostgreSQL 回读（本 PR；待 CI 复验） | PASS（待 CI） |
+| 企业切换与 Owner/Editor/Viewer 写权限 | membership + `_require_writer` | `canWrite` | Viewer 绑定 403；跨企业 403/404（本 PR） | PASS |
+| 跨企业产品/资产隔离 | enterprise scope + 复合外键 | enterprise_id 由当前上下文传入 | Chromium E2E + API 回归 | PASS |
+| 空数据 / 加载 / 错误 / 保存成功状态 | — | 列表、详情、弹窗 | 代码审查；E2E 覆盖保存/错误路径 | PARTIAL |
+| 中英文文案 | — | 中文为主 | 代码审查；无 i18n 框架 | PARTIAL |
+| 手机端布局 | — | 响应式样式 | 未做浏览器视口验收 | PARTIAL |
+| NOMI 分类与属性模板 | taxonomy API | 分类选择器 + 属性模板 | 前端单测；分类未发布 | BLOCKED（发布规则未决） |
+| 工艺路线持久化 | 未实现 | 明确标注暂不支持 | — | BLOCKED（产品政策未决） |
+| 独立企业文件中心上传 | 复用申请附件通道 | 弹窗已说明限制 | 本 PR 图片链路 | BLOCKED（后续统一文件中心） |
+
+## 2. 本 PR 修复的明确缺口
+
+### 2.1 未分类产品无法编辑基本资料
+
+- 现象：新建产品允许“未设置分类”，但编辑基本资料保存时要求必须选择 NOMI 主分类或保留企业自定义分类；未分类产品点击保存只弹 warning，`PUT` 从未发出，弹窗不关闭。
+- 根因位置：`frontend/src/app/workbench/products/page.tsx::saveProductBasics` 的前置分类拦截。
+- 修复：删除该拦截；保留“选择 NOMI 分类但 taxonomy 数据源不可持久化”的独立检查。
+- 回归：Chromium E2E 断言编辑弹窗关闭、认证 API 回读新名称，且型号/规格/参数未丢失。
+
+### 2.2 产品图片浏览器闭环缺失
+
+- 原状：媒体 API 已有单测，但没有真实 Chromium 上传/扫描/绑定/读取链路。
+- 本 PR 增加：同企业草稿申请 fixture、真实 PNG 上传、扫描状态门禁、clean 后绑定、列表/内容/数据库回读、跨企业拒绝。
+- 扫描状态仅由显式 CI scanner fixture 写入隔离测试库，不伪造生产扫描结果。
+
+## 3. 仍未闭环（不作为本 PR 擅自实现）
+
+1. **NOMI 分类发布规则**：当前 UI 明确提示分类尚未发布；发布/版本/审核规则属于产品政策，需负责人确认。
+2. **工艺路线持久化**：现有产品政策与后端均无明确字段/端点；记录为缺口，不自行设计数据库语义。
+3. **MOQ / 价格阶梯浏览器验收**：接口与前端已实现，但本 PR 的浏览器场景未覆盖；建议下一轮追加。
+4. **手机端/多视口验收**：需要明确目标视口与交互基线后补浏览器测试。
+5. **统一文件中心**：当前图片上传复用供应商申请附件；脱离申请的通用企业上传仍未实现。
+
+## 4. 验证命令
+
+```bash
+# backend
+ruff check app tests
+pytest tests/test_workbench_product_media.py -q
+
+# frontend
+npm test
+npx tsc --noEmit
+npm run lint
+
+# real browser (CI)
+node frontend/e2e/oidc-bff-integration.mjs
+```
