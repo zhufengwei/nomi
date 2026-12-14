@@ -8,6 +8,7 @@ import { createServer } from "node:http";
 import { spawn, execFileSync } from "node:child_process";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -460,6 +461,13 @@ function seedBrowserEnterprise(accountId) {
       v_inbound_conversation_id uuid;
       v_third_conversation_id uuid;
       v_application_id uuid;
+      v_outsider_application_id uuid;
+      v_file_asset_id uuid;
+      v_file_version_id uuid;
+      v_file_storage_key text;
+      v_restricted_file_asset_id uuid;
+      v_restricted_file_version_id uuid;
+      v_restricted_file_storage_key text;
     BEGIN
       CREATE TEMP TABLE browser_fixture_result (
         enterprise_id uuid,
@@ -471,7 +479,14 @@ function seedBrowserEnterprise(accountId) {
         third_enterprise_id uuid,
         third_conversation_id uuid,
         outsider_name text,
-        application_id uuid
+        application_id uuid,
+        outsider_application_id uuid,
+        file_asset_id uuid,
+        file_version_id uuid,
+        file_storage_key text,
+        restricted_file_asset_id uuid,
+        restricted_file_version_id uuid,
+        restricted_file_storage_key text
       );
 
       INSERT INTO enterprise (legal_name, country_code)
@@ -578,6 +593,78 @@ function seedBrowserEnterprise(accountId) {
         ('${accountId}'::uuid, 'new_supplier', v_enterprise_id, 'draft')
       RETURNING id INTO v_application_id;
 
+      INSERT INTO supplier_application
+        (applicant_account_id, application_kind, enterprise_id, status)
+      VALUES
+        (v_outsider_owner_id, 'new_supplier', v_outsider_enterprise_id, 'draft')
+      RETURNING id INTO v_outsider_application_id;
+
+      -- Seed one clean enterprise file through the same attachment pipeline the
+      -- file center reads. The bytes are written below into the isolated
+      -- storage root before the browser starts; no scan state is fabricated.
+      v_file_storage_key := 'browser-e2e-files/' || gen_random_uuid()::text || '.txt';
+      INSERT INTO file_asset
+        (storage_key, original_name, mime_type, byte_size, sha256,
+         uploaded_by_account_id, ownership_scope, visibility)
+      VALUES
+        (v_file_storage_key, 'NOMI Browser E2E File ${suffix}.txt', 'text/plain',
+         octet_length('browser-e2e-file'), repeat('a', 64),
+         '${accountId}'::uuid, 'enterprise_owned', 'private')
+      RETURNING id INTO v_file_asset_id;
+
+      INSERT INTO file_asset_version
+        (file_asset_id, version_no, storage_key, sha256, byte_size)
+      VALUES
+        (v_file_asset_id, 1, v_file_storage_key, repeat('a', 64),
+         octet_length('browser-e2e-file'))
+      RETURNING id INTO v_file_version_id;
+
+      INSERT INTO supplier_application_attachment
+        (application_id, step_code, storage_key, file_name, mime_type,
+         file_size_bytes, uploaded_by_account_id, file_asset_id,
+         file_asset_version_id, attachment_category, attachment_status,
+         declared_mime_type, detected_mime_type, sha256, scan_status,
+         verified_at)
+      VALUES
+        (v_application_id, 'site_media', v_file_storage_key,
+         'NOMI Browser E2E File ${suffix}.txt', 'text/plain',
+         octet_length('browser-e2e-file'), '${accountId}'::uuid,
+         v_file_asset_id, v_file_version_id, 'evidence', 'available',
+         'text/plain', 'text/plain', repeat('a', 64), 'clean', now());
+
+      -- A restricted file owned by the second tenant: the browser is a viewer
+      -- there and must not see or download it.
+      v_restricted_file_storage_key := 'browser-e2e-files/' || gen_random_uuid()::text || '.txt';
+      INSERT INTO file_asset
+        (storage_key, original_name, mime_type, byte_size, sha256,
+         uploaded_by_account_id, ownership_scope, visibility)
+      VALUES
+        (v_restricted_file_storage_key, 'NOMI Browser E2E Restricted ${suffix}.txt',
+         'text/plain', octet_length('restricted-file'), repeat('b', 64),
+         v_outsider_owner_id, 'enterprise_owned', 'restricted')
+      RETURNING id INTO v_restricted_file_asset_id;
+
+      INSERT INTO file_asset_version
+        (file_asset_id, version_no, storage_key, sha256, byte_size)
+      VALUES
+        (v_restricted_file_asset_id, 1, v_restricted_file_storage_key,
+         repeat('b', 64), octet_length('restricted-file'))
+      RETURNING id INTO v_restricted_file_version_id;
+
+      INSERT INTO supplier_application_attachment
+        (application_id, step_code, storage_key, file_name, mime_type,
+         file_size_bytes, uploaded_by_account_id, file_asset_id,
+         file_asset_version_id, attachment_category, attachment_status,
+         declared_mime_type, detected_mime_type, sha256, scan_status,
+         verified_at)
+      VALUES
+        (v_outsider_application_id, 'site_media', v_restricted_file_storage_key,
+         'NOMI Browser E2E Restricted ${suffix}.txt', 'text/plain',
+         octet_length('restricted-file'), v_outsider_owner_id,
+         v_restricted_file_asset_id, v_restricted_file_version_id,
+         'evidence', 'available', 'text/plain', 'text/plain',
+         repeat('b', 64), 'clean', now());
+
       INSERT INTO browser_fixture_result
       VALUES (
         v_enterprise_id,
@@ -589,7 +676,14 @@ function seedBrowserEnterprise(accountId) {
         v_third_enterprise_id,
         v_third_conversation_id,
         'NOMI Browser E2E Outsider ${suffix}',
-        v_application_id
+        v_application_id,
+        v_outsider_application_id,
+        v_file_asset_id,
+        v_file_version_id,
+        v_file_storage_key,
+        v_restricted_file_asset_id,
+        v_restricted_file_version_id,
+        v_restricted_file_storage_key
       );
     END
     $fixture$;
@@ -604,7 +698,14 @@ function seedBrowserEnterprise(accountId) {
       'third_enterprise_id', third_enterprise_id::text,
       'third_conversation_id', third_conversation_id::text,
       'outsider_name', outsider_name,
-      'application_id', application_id::text
+      'application_id', application_id::text,
+      'outsider_application_id', outsider_application_id::text,
+      'file_asset_id', file_asset_id::text,
+      'file_version_id', file_version_id::text,
+      'file_storage_key', file_storage_key,
+      'restricted_file_asset_id', restricted_file_asset_id::text,
+      'restricted_file_version_id', restricted_file_version_id::text,
+      'restricted_file_storage_key', restricted_file_storage_key
     )::text
     FROM browser_fixture_result;
   `; 
@@ -613,6 +714,15 @@ function seedBrowserEnterprise(accountId) {
   }).trim();
   assert(output, "PostgreSQL browser fixture seeding returned no row");
   return JSON.parse(output);
+}
+
+function writeBrowserStorageFixture(key, contents) {
+  const root = process.env.PRIVATE_STORAGE_ROOT?.trim();
+  assert(root, "PRIVATE_STORAGE_ROOT is required to write browser file fixtures");
+  const target = join(root, ...key.split("/"));
+  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+  writeFileSync(target, contents, { mode: 0o600 });
+  return target;
 }
 
 async function clickButtonText(cdp, text, scope) {
@@ -745,6 +855,7 @@ function cleanupBrowserFixture(fixture) {
     third_enterprise_id: thirdId,
     factory_id: factoryId,
     application_id: applicationId,
+    outsider_application_id: outsiderApplicationId,
   } = fixture;
   const sql = `
     DO $cleanup$
@@ -755,22 +866,35 @@ function cleanupBrowserFixture(fixture) {
       PERFORM set_config('lock_timeout', '5s', true);
       SELECT array_agg(file_asset_id) INTO v_asset_ids
       FROM supplier_application_attachment
-      WHERE application_id = ${sqlLiteral(applicationId)}::uuid;
+      WHERE application_id IN (
+        ${sqlLiteral(applicationId)}::uuid,
+        ${sqlLiteral(outsiderApplicationId)}::uuid
+      );
 
       DELETE FROM product_image WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid;
       DELETE FROM file_asset_relation
       WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
       DELETE FROM supplier_attachment_upload_intent
-      WHERE application_id = ${sqlLiteral(applicationId)}::uuid;
+      WHERE application_id IN (
+        ${sqlLiteral(applicationId)}::uuid,
+        ${sqlLiteral(outsiderApplicationId)}::uuid
+      );
       DELETE FROM supplier_application_attachment
-      WHERE application_id = ${sqlLiteral(applicationId)}::uuid;
+      WHERE application_id IN (
+        ${sqlLiteral(applicationId)}::uuid,
+        ${sqlLiteral(outsiderApplicationId)}::uuid
+      );
 
       IF v_asset_ids IS NOT NULL THEN
         DELETE FROM file_asset_version WHERE file_asset_id = ANY(v_asset_ids);
         DELETE FROM file_asset WHERE id = ANY(v_asset_ids);
       END IF;
 
-      DELETE FROM supplier_application WHERE id = ${sqlLiteral(applicationId)}::uuid;
+      DELETE FROM supplier_application
+      WHERE id IN (
+        ${sqlLiteral(applicationId)}::uuid,
+        ${sqlLiteral(outsiderApplicationId)}::uuid
+      );
       DELETE FROM product_variant_specification WHERE variant_id IN (SELECT id FROM product_variant WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid));
       DELETE FROM product_attribute_value WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
       DELETE FROM product_price_tier WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
@@ -872,6 +996,7 @@ async function main() {
 
   let cdp;
   let seeded = null;
+  const fixtureStoragePaths = [];
   try {
     const portFile = join(profile, "DevToolsActivePort");
     const devtoolsPort = await waitFor(() => {
@@ -977,6 +1102,10 @@ async function main() {
     await waitFor(async () => cdp.evaluate("window.location.pathname === '/workbench'"), "return to empty workbench");
 
     seeded = seedBrowserEnterprise(session.body.account.id);
+    fixtureStoragePaths.push(
+      writeBrowserStorageFixture(seeded.file_storage_key, "browser-e2e-file"),
+      writeBrowserStorageFixture(seeded.restricted_file_storage_key, "restricted-file"),
+    );
     const refreshedOrganizations = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/organizations', {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
     assert(refreshedOrganizations.status === 200, "Could not refresh organizations after isolated fixture seeding");
     assert(refreshedOrganizations.body.items.some((item) => item.enterprise_id === seeded.enterprise_id), "Seeded enterprise was not visible through organizations BFF");
@@ -1141,6 +1270,47 @@ async function main() {
     assert(outsiderDetail.status === 404, "Cross-enterprise product detail should be hidden, got " + outsiderDetail.status);
     console.log("[browser] product UI CRUD, model/variant/spec persistence and cross-enterprise denial passed");
 
+    // --- File center: authorized list/detail/download and tenant denial ---
+    await cdp.evaluate("window.location.assign('/workbench/files')");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('文件中心')"), "file center page");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes('NOMI Browser E2E File'))"), "seeded file row");
+    assert(await cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes('NOMI Browser E2E Restricted')) === false"), "Restricted partner file leaked into owner list");
+    await cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).find((row) => row.innerText.includes('NOMI Browser E2E File'))?.click(); true");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-drawer')).some((item) => item.innerText.includes('NOMI Browser E2E File') && item.innerText.includes('扫描通过'))"), "file detail with clean scan status");
+    const cleanDownload = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/files/" + seeded.file_asset_id + "/content?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.enterprise_id) + ")); return {status:r.status, text: await r.text(), contentType: r.headers.get('content-type')}; })()");
+    assert(cleanDownload.status === 200, "Clean file download failed: " + JSON.stringify(cleanDownload));
+    assert(cleanDownload.text === "browser-e2e-file", "Clean file content did not round-trip");
+    const crossTenantFile = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/files/" + seeded.file_asset_id + "/content?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.enterprise_id) + ")); return r.status; })()");
+    assert(crossTenantFile === 200, "Owner could not read its own file through the BFF");
+    const wrongTenantFile = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/files/" + seeded.file_asset_id + "/content?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + ")); return r.status; })()");
+    assert(wrongTenantFile === 404, "Cross-tenant file ID was not hidden: " + wrongTenantFile);
+    const restrictedFile = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/files/" + seeded.restricted_file_asset_id + "/content?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + ")); return r.status; })()");
+    assert(restrictedFile === 403, "Viewer read a restricted file: " + restrictedFile);
+    const restrictedSearch = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/global-search?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + ") + '&q=Restricted&entity_type=file', {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
+    assert(restrictedSearch.status === 200, "Viewer internal search failed: " + JSON.stringify(restrictedSearch));
+    assert(!restrictedSearch.body.items.some((item) => item.name.includes('Restricted')), "Restricted file leaked into viewer search");
+    await cdp.evaluate("document.querySelector('.ant-drawer-close')?.click(); true");
+    console.log("[browser] file center list, detail, clean download and cross-tenant/viewer denial passed");
+
+    // --- Internal global search -> real detail navigation ---
+    await cdp.evaluate("window.location.assign('/workbench/search')");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('工作台搜索')"), "workbench search page");
+    await fillInput(cdp, ".search-toolbar input", "NOMI Browser E2E Factory");
+    await clickButtonText(cdp, "搜索");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes('NOMI Browser E2E Factory'))"), "internal factory search result");
+    await clickButtonInRow(cdp, "NOMI Browser E2E Factory", "打开");
+    await waitFor(async () => cdp.evaluate("window.location.pathname === '/workbench/factories' && Array.from(document.querySelectorAll('.ant-drawer')).some((item) => item.innerText.includes('NOMI Browser E2E Factory'))"), "factory detail opened from search");
+    await cdp.evaluate("document.querySelector('.ant-drawer-close')?.click(); true");
+    await cdp.evaluate("window.location.assign('/workbench/search')");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('工作台搜索')"), "workbench search page again");
+    await fillInput(cdp, ".search-toolbar input", "NOMI Browser E2E File");
+    await clickButtonText(cdp, "搜索");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes('NOMI Browser E2E File'))"), "internal file search result");
+    await clickButtonInRow(cdp, "NOMI Browser E2E File", "打开");
+    await waitFor(async () => cdp.evaluate("window.location.pathname === '/workbench/files' && Array.from(document.querySelectorAll('.ant-drawer')).some((item) => item.innerText.includes('NOMI Browser E2E File'))"), "file detail opened from search");
+    await cdp.evaluate("document.querySelector('.ant-drawer-close')?.click(); true");
+    console.log("[browser] internal global search opened real factory and file details");
+
     // --- Customer/partner bookmark + real persisted business inbox ---
     const outsiderName = seeded.outsider_name;
     const outboundSubject = "Browser outbound inquiry " + RUN_SUFFIX.slice(0, 8);
@@ -1154,7 +1324,8 @@ async function main() {
     assert(crossTenantConversation.status === 404, "Non-participant conversation was readable: " + JSON.stringify(crossTenantConversation));
 
     await cdp.evaluate("window.location.assign('/workbench/search')");
-    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('企业搜索')"), "enterprise search page");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('工作台搜索')"), "enterprise search page");
+    await cdp.evaluate("(() => { const tab = Array.from(document.querySelectorAll('.ant-tabs-tab')).find((item) => item.innerText.includes('平台企业')); if (tab) tab.click(); return Boolean(tab); })()");
     await fillInput(cdp, ".search-toolbar input", outsiderName);
     await clickButtonText(cdp, "搜索");
     await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes(" + JSON.stringify(outsiderName) + "))"), "directory search result");
@@ -1174,6 +1345,14 @@ async function main() {
     const partnersAfterNote = await browserFetch(cdp, "/api/backend/workbench/partners?enterprise_id=" + encodeURIComponent(seeded.enterprise_id));
     assert(partnersAfterNote.status === 200, "Partner list failed after note update");
     assert(partnersAfterNote.body.items.some((item) => item.note === partnerNote), "Partner note was not persisted");
+
+    await cdp.evaluate("window.location.assign('/workbench/search')");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('工作台搜索')"), "internal search after partner bookmark");
+    await fillInput(cdp, ".search-toolbar input", outsiderName);
+    await clickButtonText(cdp, "搜索");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-table-row')).some((row) => row.innerText.includes(" + JSON.stringify(outsiderName) + ") && row.innerText.includes('客户/伙伴'))"), "internal partner search result");
+    await cdp.evaluate("window.location.assign('/workbench/partners')");
+    await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('客户与合作伙伴')"), "partners page after search");
 
     await fillInput(cdp, ".search-toolbar input", outsiderName);
     await clickButtonText(cdp, "筛选");
@@ -1301,6 +1480,9 @@ async function main() {
         "browser persists and reads back model, variant and specification data",
         "browser updates product basics without losing saved model specifications",
         "cross-enterprise product list and detail requests are denied",
+        "file center lists, opens and downloads only clean authorized files",
+        "cross-tenant file IDs and viewer access to restricted files are denied",
+        "internal global search opens real factory, file and partner details",
         "browser finds and bookmarks a partner and persists a private note",
         "browser composes a real conversation, replies and reads the reply back after reload",
         "browser reads and accepts an inbound request, creating a cooperation relationship",
@@ -1332,6 +1514,13 @@ async function main() {
       console.warn("Browser fixture cleanup warning:", cleanupError?.message || cleanupError);
     }
     cleanupBrowserFixture(seeded);
+    for (const storagePath of fixtureStoragePaths) {
+      try {
+        rmSync(storagePath, { force: true });
+      } catch (cleanupError) {
+        console.warn("Browser storage fixture cleanup warning:", cleanupError?.message || cleanupError);
+      }
+    }
   }
 }
 

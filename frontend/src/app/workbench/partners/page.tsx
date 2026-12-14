@@ -66,6 +66,15 @@ export default function PartnersPage() {
   const organization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
   const canWrite = ["owner", "admin", "editor"].includes(organization?.membership_role || "viewer");
 
+  useEffect(() => {
+    if (!selectedEnterpriseId) return;
+    const partnerId = new URLSearchParams(window.location.search).get("partner_id");
+    if (partnerId) {
+      const timer = window.setTimeout(() => setPartnerDetailId(partnerId), 0);
+      return () => window.clearTimeout(timer);
+    }
+  }, [selectedEnterpriseId]);
+
   async function load(enterpriseId: string, search = appliedQuery, ended = includeEnded) {
     const params = new URLSearchParams({ enterprise_id: enterpriseId });
     if (search.trim()) params.set("q", search.trim());

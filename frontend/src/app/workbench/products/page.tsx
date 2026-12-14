@@ -1144,6 +1144,13 @@ export default function ProductsPage() {
     }
   }
 
+  useEffect(() => {
+    if (!selectedEnterpriseId) return;
+    const productId = new URLSearchParams(window.location.search).get("product_id");
+    if (productId) void openProduct(productId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedEnterpriseId]);
+
   const detailMatches = detailState.enterpriseId === selectedEnterpriseId
     && detailState.enterpriseId === selectedProductEnterpriseId
     && detailState.productId === selectedProductId;
