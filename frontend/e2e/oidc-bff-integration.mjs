@@ -419,7 +419,7 @@ async function main() {
       return value?.body?.authenticated ? value : null;
     }, "authenticated BFF session");
     assert(session.status === 200, "BFF session did not return HTTP 200");
-    assert(session.body.account?.email === "nomi-browser-e2e@example.test", "Unexpected account returned by BFF session");
+    assert(session.body.account?.email === TEST_EMAIL, "Unexpected account returned by BFF session");
     console.log("[browser] BFF session authenticated via FastAPI");
 
     const organizations = await cdp.evaluate(
