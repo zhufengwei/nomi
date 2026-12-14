@@ -1,14 +1,23 @@
 """Negative tests for the disposable storage-root guard.
 
-These tests never create an engine or touch the filesystem beyond pytest's
-temporary directory: they prove a mistaken or partial storage configuration is
-rejected before the application can write or delete a real file.
+These tests never create an engine or write application files: they prove a
+mistaken or disguised storage configuration is rejected before the application
+can write or delete a real file.
 """
 
 from __future__ import annotations
 
+import os
+
 import db_guard
 import pytest
+
+
+def _symlink_or_skip(target, link) -> None:
+    try:
+        os.symlink(target, link, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"symlink creation is unavailable on this host: {exc}")
 
 
 def test_storage_guard_is_off_when_both_values_are_absent(tmp_path) -> None:
@@ -56,20 +65,53 @@ def test_storage_guard_rejects_the_repository_default(tmp_path) -> None:
         db_guard.validate_storage_environment(environ, default_root)
 
 
-def test_storage_guard_rejects_an_unmarked_non_temporary_directory(tmp_path, monkeypatch) -> None:
-    repo_like = tmp_path / "deployment" / "uploads"
-    repo_like.mkdir(parents=True)
-    monkeypatch.setattr(db_guard.tempfile, "gettempdir", lambda: str(tmp_path / "elsewhere"))
+@pytest.mark.parametrize(
+    "persistent_root",
+    [
+        "/srv/nomi/customer-test-storage",
+        "/data/nomi-test-uploads",
+        "/var/lib/nomi/.test-storage",
+    ],
+)
+def test_storage_guard_rejects_disguised_persistent_paths(persistent_root, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(db_guard.tempfile, "gettempdir", lambda: str(tmp_path))
     environ = {
-        "NOMI_TEST_STORAGE_ROOT": str(repo_like),
-        "NOMI_TEST_STORAGE_DISPOSABLE": "yes",
+        "NOMI_TEST_STORAGE_ROOT": persistent_root,
+        "NOMI_TEST_STORAGE_DISPOSABLE": "1",
     }
-    with pytest.raises(db_guard.DbGuardError, match="carry a .test-/nomi-test-/test-storage"):
-        db_guard.validate_storage_environment(environ, repo_like)
+    with pytest.raises(db_guard.DbGuardError, match="must be a unique directory under the system temporary directory"):
+        db_guard.validate_storage_environment(environ, persistent_root)
 
 
-def test_storage_guard_accepts_a_marked_root(tmp_path) -> None:
-    root = tmp_path / ".test-storage"
+def test_storage_guard_rejects_the_temporary_root_itself(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(db_guard.tempfile, "gettempdir", lambda: str(tmp_path))
+    environ = {
+        "NOMI_TEST_STORAGE_ROOT": str(tmp_path),
+        "NOMI_TEST_STORAGE_DISPOSABLE": "1",
+    }
+    with pytest.raises(db_guard.DbGuardError, match="must be a unique directory under the system temporary directory"):
+        db_guard.validate_storage_environment(environ, tmp_path)
+
+
+def test_storage_guard_rejects_a_temporary_symlink_to_a_persistent_directory(tmp_path, monkeypatch) -> None:
+    persistent = tmp_path / "persistent" / "customer-test-storage"
+    persistent.mkdir(parents=True)
+    temporary_root = tmp_path / "tmp-root"
+    temporary_root.mkdir()
+    link = temporary_root / "uploads"
+    _symlink_or_skip(persistent, link)
+    monkeypatch.setattr(db_guard.tempfile, "gettempdir", lambda: str(temporary_root))
+    environ = {
+        "NOMI_TEST_STORAGE_ROOT": str(link),
+        "NOMI_TEST_STORAGE_DISPOSABLE": "1",
+    }
+    with pytest.raises(db_guard.DbGuardError, match="must be a unique directory under the system temporary directory"):
+        db_guard.validate_storage_environment(environ, link)
+
+
+def test_storage_guard_accepts_a_unique_temporary_directory(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "nomi-test-storage-4f3a2c1b"
+    monkeypatch.setattr(db_guard.tempfile, "gettempdir", lambda: str(tmp_path))
     environ = {
         "NOMI_TEST_STORAGE_ROOT": str(root),
         "NOMI_TEST_STORAGE_DISPOSABLE": "true",
@@ -77,12 +119,16 @@ def test_storage_guard_accepts_a_marked_root(tmp_path) -> None:
     assert db_guard.validate_storage_environment(environ, root) == root.resolve()
 
 
-def test_storage_guard_accepts_a_directory_under_the_system_temp_root(tmp_path, monkeypatch) -> None:
-    root = tmp_path / "uploads"
-    root.mkdir()
+def test_storage_guard_accepts_a_temporary_symlink_to_another_temporary_directory(
+    tmp_path, monkeypatch
+) -> None:
+    real_root = tmp_path / "nomi-test-storage-9a8b7c6d"
+    real_root.mkdir()
+    link = tmp_path / "uploads-link"
+    _symlink_or_skip(real_root, link)
     monkeypatch.setattr(db_guard.tempfile, "gettempdir", lambda: str(tmp_path))
     environ = {
-        "NOMI_TEST_STORAGE_ROOT": str(root),
+        "NOMI_TEST_STORAGE_ROOT": str(link),
         "NOMI_TEST_STORAGE_DISPOSABLE": "1",
     }
-    assert db_guard.validate_storage_environment(environ, root) == root.resolve()
+    assert db_guard.validate_storage_environment(environ, link) == real_root.resolve()

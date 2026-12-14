@@ -931,7 +931,6 @@ ENV_TEST_STORAGE_ROOT = "NOMI_TEST_STORAGE_ROOT"
 ENV_STORAGE_DISPOSABLE = "NOMI_TEST_STORAGE_DISPOSABLE"
 ENV_STORAGE_ROOT = "PRIVATE_STORAGE_ROOT"
 DISPOSABLE_TRUTHY = frozenset({"1", "true", "yes", "on"})
-TEST_STORAGE_MARKERS = frozenset({".test-", "nomi-test-", "test-storage"})
 
 
 def validate_storage_environment(
@@ -942,9 +941,13 @@ def validate_storage_environment(
 
     Both the explicit root and the disposable marker must be present, and the
     root must exactly equal ``settings.private_storage_root`` (the path the
-    application will actually write). A path is accepted only when it lives
-    under the system temporary directory or its own name carries a test marker,
-    so the repository default ``var/private-uploads`` is always rejected.
+    application will actually write).
+
+    A storage root is accepted only when its real path is a strict child of the
+    system temporary directory. Directory-name markers such as ``test-storage``
+    are deliberately not accepted: an ordinary persistent path can carry that
+    name. ``Path.resolve`` follows symlinks first, so a temporary symlink that
+    points at a persistent directory is rejected as well.
     """
     root_value = environ.get(ENV_TEST_STORAGE_ROOT, "").strip()
     disposable = environ.get(ENV_STORAGE_DISPOSABLE, "").strip().lower()
@@ -973,12 +976,11 @@ def validate_storage_environment(
         )
 
     temp_root = Path(tempfile.gettempdir()).resolve()
-    under_temp = root == temp_root or temp_root in root.parents
-    marked = any(marker in root.name.lower() for marker in TEST_STORAGE_MARKERS)
-    if not (under_temp or marked):
+    if root == temp_root or temp_root not in root.parents:
         raise DbGuardError(
-            f"test storage root {root} must be under the system temporary "
-            "directory or carry a .test-/nomi-test-/test-storage marker"
+            f"test storage root {root} must be a unique directory under the "
+            f"system temporary directory {temp_root}; persistent paths are "
+            "rejected even when their name contains a test marker"
         )
     return root
 
