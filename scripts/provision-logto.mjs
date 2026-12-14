@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 
 import { NOMI_ACCESS_TOKEN_CLAIMS_SCRIPT } from "./logto-access-token-claims.mjs";
 
@@ -30,7 +31,6 @@ import { NOMI_ACCESS_TOKEN_CLAIMS_SCRIPT } from "./logto-access-token-claims.mjs
 const chromePath = process.env.CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
 const adminUsername = process.env.LOGTO_ADMIN_USERNAME || "admin";
 const adminPassword = process.env.LOGTO_ADMIN_PASSWORD;
-if (!adminPassword) throw new Error("LOGTO_ADMIN_PASSWORD is required");
 
 const endpoint = process.env.LOGTO_ENDPOINT || "http://127.0.0.1:3301";
 const adminEndpoint = process.env.LOGTO_ADMIN_ENDPOINT || "http://127.0.0.1:3302";
@@ -44,15 +44,176 @@ const emailConnectorEndpoint = process.env.LOGTO_EMAIL_CONNECTOR_ENDPOINT || "ht
 const apiPermissionName = process.env.LOGTO_API_PERMISSION || "access";
 const roleName = process.env.LOGTO_USER_ROLE || "nomi_user";
 
-const profile = mkdtempSync(join(tmpdir(), "logto-provision-"));
-const chrome = spawn(chromePath, [
-  "--headless=new",
-  "--disable-gpu",
-  "--no-first-run",
-  "--no-default-browser-check",
-  "--remote-debugging-port=0",
-  `--user-data-dir=${profile}`,
-], { stdio: "ignore" });
+const DEFAULT_CHROME_EXIT_TIMEOUT_MS = 15000;
+const DEFAULT_PROFILE_REMOVE_ATTEMPTS = 20;
+const DEFAULT_PROFILE_REMOVE_RETRY_DELAY_MS = 100;
+
+function chromeHasExited(chrome) {
+  if (!chrome) return true;
+  return (
+    (chrome.exitCode !== null && chrome.exitCode !== undefined) ||
+    (chrome.signalCode !== null && chrome.signalCode !== undefined)
+  );
+}
+
+export async function waitForChromeExit(chrome, timeoutMs = DEFAULT_CHROME_EXIT_TIMEOUT_MS) {
+  if (!chrome || chromeHasExited(chrome)) return;
+  await new Promise((resolveExit) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      chrome.removeListener?.("exit", finish);
+      chrome.removeListener?.("close", finish);
+      chrome.removeListener?.("error", finish);
+      resolveExit();
+    };
+    const timer = setTimeout(finish, Math.max(0, timeoutMs));
+    chrome.once("exit", finish);
+    chrome.once("close", finish);
+    chrome.once("error", finish);
+  });
+}
+
+export async function terminateChromeProcess(
+  chrome,
+  { timeoutMs = DEFAULT_CHROME_EXIT_TIMEOUT_MS } = {},
+) {
+  if (!chrome || chromeHasExited(chrome)) return;
+  const exited = waitForChromeExit(chrome, timeoutMs);
+  try {
+    chrome.kill("SIGKILL");
+  } catch {
+    // The process may already have exited between the check and kill.
+  }
+  await exited;
+}
+
+export async function removeProfileDirectory(
+  profileDir,
+  {
+    attempts = DEFAULT_PROFILE_REMOVE_ATTEMPTS,
+    retryDelayMs = DEFAULT_PROFILE_REMOVE_RETRY_DELAY_MS,
+    removeImpl = rmSync,
+  } = {},
+) {
+  if (!profileDir) return;
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      removeImpl(profileDir, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: Math.max(1, Math.min(retryDelayMs, 100)),
+      });
+      return;
+    } catch (error) {
+      if (error && error.code === "ENOENT") return;
+      lastError = error;
+      if (attempt < attempts) {
+        await sleep(retryDelayMs);
+      }
+    }
+  }
+  throw lastError;
+}
+
+export async function cleanupProvisioningSession({
+  chrome,
+  profileDir,
+  exitTimeoutMs = DEFAULT_CHROME_EXIT_TIMEOUT_MS,
+  removeOptions = {},
+} = {}) {
+  let terminationError;
+  try {
+    await terminateChromeProcess(chrome, { timeoutMs: exitTimeoutMs });
+  } catch (error) {
+    terminationError = error;
+  }
+  let removalError;
+  try {
+    await removeProfileDirectory(profileDir, removeOptions);
+  } catch (error) {
+    removalError = error;
+  }
+  if (terminationError && removalError) {
+    throw new AggregateError(
+      [terminationError, removalError],
+      "Failed to terminate Chrome and remove the temporary Logto provisioning profile",
+    );
+  }
+  if (terminationError) throw terminationError;
+  if (removalError) throw removalError;
+}
+
+export async function runProvisioningSession({
+  profileDir,
+  chrome,
+  provision,
+  cleanup = cleanupProvisioningSession,
+}) {
+  let failure;
+  try {
+    return await provision({ profileDir, chrome });
+  } catch (error) {
+    failure = error;
+    throw error;
+  } finally {
+    try {
+      await cleanup({ chrome, profileDir });
+    } catch (cleanupError) {
+      if (failure) {
+        throw new AggregateError(
+          [failure, cleanupError],
+          "Logto provisioning failed and temporary profile cleanup failed",
+        );
+      }
+      throw cleanupError;
+    }
+  }
+}
+
+export async function launchProvisioning({
+  spawnChrome = spawn,
+  createProfileDir = () => mkdtempSync(join(tmpdir(), "logto-provision-")),
+  provision = ({ profileDir: activeProfileDir }) => main(activeProfileDir),
+  cleanup = cleanupProvisioningSession,
+} = {}) {
+  const profileDir = createProfileDir();
+  let chrome;
+  try {
+    chrome = spawnChrome(chromePath, [
+      "--headless=new",
+      "--disable-gpu",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--remote-debugging-port=0",
+      `--user-data-dir=${profileDir}`,
+    ], { stdio: "ignore" });
+  } catch (error) {
+    let cleanupError;
+    try {
+      await removeProfileDirectory(profileDir);
+    } catch (failure) {
+      cleanupError = failure;
+    }
+    if (cleanupError) {
+      throw new AggregateError(
+        [error, cleanupError],
+        "Failed to launch Chrome and remove the temporary Logto provisioning profile",
+      );
+    }
+    throw error;
+  }
+  return runProvisioningSession({
+    profileDir,
+    chrome,
+    provision,
+    cleanup,
+  });
+}
 
 class CDP {
   constructor(url) { this.ws = new WebSocket(url); this.id = 0; this.pending = new Map(); this.events = []; }
@@ -496,10 +657,10 @@ async function ensureRole(cdp) {
   }
 }
 
-async function main() {
+async function main(profileDir) {
   let devtoolsPort;
   for (let i = 0; i < 100; i++) {
-    const file = join(profile, "DevToolsActivePort");
+    const file = join(profileDir, "DevToolsActivePort");
     if (existsSync(file)) {
       devtoolsPort = Number(readFileSync(file, "utf8").trim().split(/\r?\n/)[0]);
       break;
@@ -651,8 +812,8 @@ async function configureApplication(cdp, appId) {
   console.log(`Configured application CORS origin: ${corsOrigin}`);
 }
 
-try {
-  await main();
-} finally {
-  chrome.kill("SIGKILL");
+const invokedDirectly = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (invokedDirectly) {
+  if (!adminPassword) throw new Error("LOGTO_ADMIN_PASSWORD is required");
+  await launchProvisioning();
 }

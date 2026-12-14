@@ -62,6 +62,8 @@ node scripts/provision-logto.mjs
 
 脚本输出的是**非敏感**标识（issuer、API 资源标识、SPA client id、端点 URL），可作为 NOMI 环境变量的取值。
 
+**临时登录会话清理**：每次运行都会用 `mkdtempSync(join(tmpdir(), "logto-provision-"))` 创建独立的一次性 Chrome profile（含管理控制台登录会话/Management API 令牌）。无论配置成功还是失败，`finally` 都会先终止 Chrome 并等待其进程退出，再递归强制删除本次创建的精确 profile 目录；在 Windows 上对文件锁/短暂 EBUSY 做有界重试，清理失败不会被静默忽略。脚本与清理逻辑不会打印 token、cookie、profile 内容或凭据。回归测试见 `frontend/tests/logto-provisioning-cleanup.test.mts`（覆盖成功、抛错、已退出进程及文件锁重试）。
+
 ## 开发租户：邮箱注册、邮箱验证、找回密码
 
 开发栈的默认租户是“用户名注册、不做邮箱验证”。真实 E2E 需要邮箱注册 + 验证码 + 找回密码，可用脚本把**隔离租户**切换为：
