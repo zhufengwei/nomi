@@ -706,6 +706,62 @@ export default function EnrollmentPage() {
                     { key: "value", label: "图片说明（图片文件请在下方上传）" },
                   ], { value: "" })}
                   <Divider />
+                  <section className="attachment-guide" aria-labelledby="attachment-guide-title">
+                    <div className="panel-toolbar">
+                      <div>
+                        <Typography.Title level={5} id="attachment-guide-title">本步骤可以上传哪些材料？</Typography.Title>
+                        <Typography.Text type="secondary">下面是材料示例，帮助您了解可以提供什么，不要求每一项都上传。暂时没有的材料可以先跳过，按实际情况填写。</Typography.Text>
+                      </div>
+                    </div>
+                    <Row gutter={[12, 8]}>
+                      {((
+                        {
+                          enterprise: [
+                            ["营业执照 / 企业注册证明", "用于说明企业登记主体及法定名称。"],
+                            ["企业登记信息页或官方登记摘录", "如所在国家或地区不使用营业执照，可提供当地等效文件。"],
+                          ],
+                          factory: [
+                            ["工厂外观与厂区照片", "帮助了解工厂位置、厂区及建筑外观。"],
+                            ["厂房产权或租赁证明（如有）", "用于补充说明生产场地的使用情况。"],
+                            ["生产地址相关资料", "如有，可提供能对应到申报生产地址的材料。"],
+                          ],
+                          products: [
+                            ["产品照片", "建议提供清晰的实物图、不同角度或细节图。"],
+                            ["产品目录 / 说明书", "用于了解产品用途、型号和基本信息。"],
+                            ["规格参数表 / 物料说明", "可提供尺寸、材质、工艺等参数资料。"],
+                          ],
+                          equipment_capacity: [
+                            ["生产设备照片", "建议拍摄设备整体外观，便于对应设备登记信息。"],
+                            ["设备铭牌照片", "尽量拍清设备名称、品牌、型号等铭牌信息。"],
+                            ["设备清单 / 产能记录", "可提供企业内部设备清单或有统计周期的产能记录。"],
+                          ],
+                          quality_qualification: [
+                            ["质量管理体系证书", "例如 ISO 9001 等；如有请提供证书完整页面。"],
+                            ["产品认证 / 检测报告", "提供与所申报产品相关的证书或检测报告。"],
+                            ["其他质量管理文件", "例如检验流程、质量控制说明等。"],
+                          ],
+                          site_media: [
+                            ["生产车间照片", "建议展示真实生产区域及主要工序。"],
+                            ["生产线 / 设备运行照片", "帮助了解现场生产环境和设备配置。"],
+                            ["仓库 / 成品区域照片", "可展示原材料、半成品或成品存放区域。"],
+                          ],
+                        } as Record<StepCode, [string, string][]>
+                      )[activeStep]).map(([name, description]) => (
+                        <Col xs={24} md={12} key={name}>
+                          <div className="attachment-guide-item">
+                            <Typography.Text strong>{name}</Typography.Text>
+                            <div><Typography.Text type="secondary">{description}</Typography.Text></div>
+                          </div>
+                        </Col>
+                      ))}
+                    </Row>
+                    <Alert
+                      type="info"
+                      showIcon
+                      message="材料提交说明"
+                      description="请只上传真实、清晰且与本次申请相关的材料。暂时没有的项目可跳过，后续如需补充可再提交。上传材料仅作为企业申报资料，不代表 NOMI 已完成真实性核验、现场核查、认证或第三方检验。"
+                    />
+                  </section>
                   <div className="attachment-toolbar">
                     <div><Typography.Title level={5}>本步骤附件</Typography.Title><Typography.Text type="secondary">PDF、JPEG、PNG，最大 20 MB；上传后须扫描 clean 才可下载。</Typography.Text></div>
                     {editable && <Space><input className="file-input" type="file" accept=".pdf,image/jpeg,image/png" onChange={(event) => setSelectedFile(event.target.files?.[0] || null)} /><Button disabled={!selectedFile} loading={uploading} onClick={() => void uploadAttachment()}>上传附件</Button></Space>}
