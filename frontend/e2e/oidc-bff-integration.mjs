@@ -333,7 +333,13 @@ async function chooseSelectOption(cdp, fieldLabel, optionText) {
     const diagnostic = await cdp.evaluate("(() => { const modals = Array.from(document.querySelectorAll('.ant-modal')).map((item) => ({visible: item.getClientRects().length > 0, text: item.innerText.slice(0, 500), fields: Array.from(item.querySelectorAll('.invite-field')).map((field) => ({text: field.innerText, hasSelect: Boolean(field.querySelector('.ant-select-selector')), html: field.outerHTML.slice(0, 1200)}))})); return modals; })()");
     throw new Error("Could not open select for " + fieldLabel + ": " + JSON.stringify(diagnostic));
   }
-  const chosen = await waitFor(async () => cdp.evaluate("(() => { const option = Array.from(document.querySelectorAll('.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option')).find((item) => item.getClientRects().length > 0 && item.innerText.includes(" + JSON.stringify(optionText) + ")); if (!option) return false; option.click(); return true; })()"), "select option " + optionText, 10000);
+  let chosen = false;
+  try {
+    chosen = await waitFor(async () => cdp.evaluate("(() => { const option = Array.from(document.querySelectorAll('.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option')).find((item) => item.getClientRects().length > 0 && item.innerText.includes(" + JSON.stringify(optionText) + ")); if (!option) return false; option.click(); return true; })()"), "select option " + optionText, 10000);
+  } catch (error) {
+    const diagnostic = await cdp.evaluate("(() => ({url: location.href, visibleDropdowns: Array.from(document.querySelectorAll('.ant-select-dropdown')).filter((item) => item.getClientRects().length > 0).map((item) => item.innerText), visibleSelects: Array.from(document.querySelectorAll('.ant-modal .ant-select')).filter((item) => item.getClientRects().length > 0).map((item) => ({text:item.innerText, html:item.outerHTML.slice(0,1800)}))}))()");
+    throw new Error(error.message + "; select diagnostic: " + JSON.stringify(diagnostic));
+  }
   assert(chosen, "Could not select option " + optionText);
 }
 
@@ -466,6 +472,9 @@ async function main() {
     const refreshedOrganizations = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/organizations', {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
     assert(refreshedOrganizations.status === 200, "Could not refresh organizations after isolated fixture seeding");
     assert(refreshedOrganizations.body.items.some((item) => item.enterprise_id === seeded.enterprise_id), "Seeded enterprise was not visible through organizations BFF");
+    const seededFactories = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/factories?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.enterprise_id) + "), {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
+    assert(seededFactories.status === 200, "Factory list BFF returned " + seededFactories.status);
+    assert(seededFactories.body.items.some((item) => item.factory_id === seeded.factory_id), "Seeded factory missing from factory list: " + JSON.stringify(seededFactories.body.items));
     await cdp.evaluate("sessionStorage.setItem('nomi:selected-enterprise', " + JSON.stringify(seeded.enterprise_id) + "); window.location.assign('/workbench/products');");
     await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('产品中心')"), "product center page");
 
