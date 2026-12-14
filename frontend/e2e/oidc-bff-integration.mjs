@@ -277,11 +277,14 @@ async function main() {
       const anchor = Array.from(document.querySelectorAll("a")).find((item) => item.getAttribute("href") === "/api/auth/login");
       if (anchor) { anchor.click(); return "anchor"; }
       const button = Array.from(document.querySelectorAll("button")).find((item) => item.innerText.includes("使用企业账号登录"));
-      if (button) { button.click(); window.location.assign("/api/auth/login"); return "button"; }
-      return null;
+      return button ? "button" : null;
     })()`);
     assert(clickedControl, "Unable to activate OIDC login control");
-    console.log("[browser] login control activated; waiting for callback");
+    if (clickedControl === "button") {
+      // The fallback is a non-link control; navigate once after confirming the UI control exists.
+      await cdp.evaluate("window.location.assign('/api/auth/login')");
+    }
+    console.log("[browser] login control activated", clickedControl, "; waiting for callback");
     try {
       await waitFor(async () => {
         const current = await cdp.evaluate("window.location.href");
