@@ -48,6 +48,11 @@ The current chain is:
 11. `0011_product_factory_workbench` — product and factory workbench extensions.
 12. `0012_cooperation_relationships` — accepted enterprise cooperation relationships.
 13. `0013_group_production` — group-production collaboration records.
+14. `0025_nomi_product_taxonomy_v1` — product taxonomy/capability workbench chain (PR #47 branch).
+15. `0026_nomi_product_taxonomy_admission` / `0027_nomi_phase1_merge_heads` / `0028_factory_oem_capability` — PR #47 taxonomy merge and factory-level OEM/ODM capabilities.
+16. `0014_platform_admin_console` — platform-admin role/permissions from PR #48 (preserved as its independent branch revision; merged into the main chain by `0029_platform_auth_merge_heads`).
+17. `0029_platform_auth_merge_heads` — explicit merge revision with `down_revision = ("0028_factory_oem_capability", "0014_platform_admin_console")`.
+18. `0030_self_service_enterprise` — `enterprise_registration` / `enterprise_ownership_claim`, membership-event `created` action, narrow `platform_access.offboard` permission for `platform_admin` (single head).
 
 For an existing database, do not run the initial bootstrap SQL manually or blindly stamp a revision. Inspect the actual schema and Alembic state first, then prepare a reviewed forward migration.
 
@@ -81,9 +86,24 @@ For an existing database, do not run the initial bootstrap SQL manually or blind
 
 Enterprise/factory/product/capacity information is enterprise-declared. API validation checks payload shape and completeness; it does not establish that a claim is true. Submission is not admission. NOMI does not perform third-party factory verification, certification, field inspection or product testing in Phase 1.
 
-## Platform operator bootstrap
+## Platform operator bootstrap and offboarding
 
 The initial platform access manager is provisioned only through the controlled out-of-band SQL procedure in `backend/scripts/bootstrap_first_platform_operator.sql`, after the intended operator has completed verified OIDC login. The script refuses to proceed if the account is not uniquely active or an active platform role already exists. Never expose this operation as a public API.
+
+`platform_admin` is granted out of band with `backend/scripts/bootstrap_platform_admin.sql` (audited; requires an active target and active assigning account). `platform_admin` intentionally does NOT receive `platform_access.manage`. Operator offboarding uses the narrow, audited `platform_access.offboard` permission: revoke each platform role assignment (`POST /api/v1/platform/admin/users/{user_id}/platform-roles/{assignment_id}/revoke`), then disable the account (`POST /api/v1/platform/admin/users/{user_id}/status`). Self-revocation, revoking the last active `platform_admin`, and revoking the protected `platform_access_manager` role are refused. Every revocation and status change writes `platform_audit_event`.
+
+## Self-service enterprise onboarding
+
+- `POST /api/v1/workbench/enterprises` (optional `Idempotency-Key`) atomically creates an enterprise, a `pending_review` `enterprise_registration`, the creator's active `owner` membership, a membership event and audit records. Review is separate from login/account provisioning and does not mark the enterprise certified; approval only unlocks platform directory visibility.
+- `GET /api/v1/workbench/enterprise-registrations/{enterprise_id}` returns the review status to active enterprise members.
+- `POST /api/v1/workbench/enterprise-claims` submits a controlled join/ownership claim that grants no access until a platform operator approves it; `GET /api/v1/workbench/enterprise-claims/mine` lists the caller's claims.
+- Platform review: `GET /api/v1/platform/admin/enterprise-registrations`, `POST .../{id}/decision`, `GET /api/v1/platform/admin/enterprise-claims`, `POST .../{id}/decision`. Ownership changes are audited (`enterprise.ownership.changed`).
+
+## Audit model and runtime role
+
+The platform audit API is read-only (only `GET /api/v1/platform/admin/audit-events`; no update/delete routes). Database-level append-only enforcement requires running `backend/scripts/grant_runtime_role.sql` after every migration (Compose `db-grants` does this), which grants `nomi_runtime` only `SELECT, INSERT` on `platform_audit_event` and self-checks that UPDATE/DELETE/TRUNCATE are absent. New onboarding tables receive normal business DML through the same script.
+
+See `docs/platform-admin-console.md` for the unified architecture, deployment proxy gate (OPEN), and downgrade/forward-recovery guidance. Do not treat downgrading to `0013` / `0025` / `0027` as a general rollback: crossing the `0029` merge leaves an independent `0014_platform_admin_console` stamp, and `0030` guards refuse downgrade when onboarding/claim/`created` membership history exists.
 
 The OIDC provider, issuer, audience, JWKS endpoint and production credentials are not provisioned in this repository. Configure them through deployment secrets before using authenticated workflows outside local tests.
 

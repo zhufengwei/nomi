@@ -7,6 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_account
+from app.core.enterprise_access import find_active_enterprise_membership_identity
 from app.db.session import get_db_session
 
 router = APIRouter(prefix="/workbench/messages", tags=["factory-workbench-messages"])
@@ -64,25 +65,15 @@ async def _membership_identity(
     account_id: str,
     enterprise_id: UUID,
 ) -> dict[str, Any]:
-    result = await session.execute(
-        text(
-            """
-            SELECT id::text AS membership_id, membership_role
-            FROM enterprise_membership
-            WHERE user_account_id = CAST(:account_id AS uuid)
-              AND enterprise_id = :enterprise_id
-              AND membership_status = 'active'
-            """
-        ),
-        {"account_id": account_id, "enterprise_id": enterprise_id},
+    membership = await find_active_enterprise_membership_identity(
+        session, account_id, enterprise_id
     )
-    membership = result.mappings().one_or_none()
     if membership is None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Active enterprise membership required",
         )
-    return dict(membership)
+    return membership
 
 
 async def _membership_role(

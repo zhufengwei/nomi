@@ -1,10 +1,11 @@
 /**
- * Pure helpers for validating OIDC token claims in the Next.js BFF.
+ * Pure claim pre-checks for OIDC access tokens in the Next.js BFF.
  *
- * The BFF does not verify signatures — FastAPI does that on every API call
- * against the Logto JWKS. The BFF only needs to reject obviously wrong tokens
- * early and bind the login nonce to the ID token so an unrelated token cannot
- * be dropped into the callback.
+ * This module intentionally does NOT verify signatures. FastAPI verifies the
+ * access token signature, issuer, audience and expiry against the provider
+ * JWKS on every API call. ID tokens are cryptographically verified by the BFF
+ * with jose in `oidc-id-token.ts` (signature, issuer, audience, expiry, nonce),
+ * so decoded ID token claims are never treated as validated.
  *
  * Logto access tokens use the API resource indicator as `aud`; ID tokens use
  * the application client ID. Validating the audience in both places is what
@@ -16,14 +17,6 @@ export type AccessTokenExpectation = {
   /** API resource indicator. Falls back to the client ID for the legacy flow. */
   audience?: string;
   clientId?: string;
-  nowSeconds?: number;
-  clockSkewSeconds?: number;
-};
-
-export type IdTokenExpectation = {
-  issuer?: string;
-  clientId: string;
-  nonce: string;
   nowSeconds?: number;
   clockSkewSeconds?: number;
 };
@@ -85,28 +78,6 @@ export function validateAccessToken(
   }
   if (typeof claims.sub !== "string" || !claims.sub) {
     return { ok: false, reason: "access_token_subject_missing" };
-  }
-  return { ok: true, claims, expiresAt };
-}
-
-export function validateIdToken(token: string, expectation: IdTokenExpectation): ClaimsCheck {
-  const claims = decodeJwtClaims(token);
-  if (!claims) return { ok: false, reason: "invalid_identity_token" };
-
-  const now = expectation.nowSeconds ?? Math.floor(Date.now() / 1000);
-  const skew = expectation.clockSkewSeconds ?? 0;
-  const expiresAt = numericDate(claims.exp);
-  if (expiresAt === null || expiresAt <= now - skew) {
-    return { ok: false, reason: "identity_token_expired" };
-  }
-  if (claims.nonce !== expectation.nonce) {
-    return { ok: false, reason: "identity_token_nonce_mismatch" };
-  }
-  if (expectation.issuer && claims.iss !== expectation.issuer) {
-    return { ok: false, reason: "identity_token_issuer_mismatch" };
-  }
-  if (!audienceIncludes(claims.aud, expectation.clientId)) {
-    return { ok: false, reason: "identity_token_audience_mismatch" };
   }
   return { ok: true, claims, expiresAt };
 }

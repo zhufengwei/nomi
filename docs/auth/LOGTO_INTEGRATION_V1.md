@@ -99,3 +99,11 @@
 2. 前端：`NOMI_OIDC_*` 指回旧端点，删除 `NOMI_OIDC_RESOURCE`（BFF 会按 client id 校验 audience，旧 ID Token 流程恢复）。
 3. 数据：不删除/迁移既有 `user_account`；Logto 身份使用独立 `identity_provider='logto'` 命名空间。
 4. 停止 Logto 容器时保留数据卷；删除卷 (`down -v`) 会丢弃开发身份数据，需明确确认。
+
+
+## 平台管理后台集成补充（NOMI-PLATFORM-AUTH-INTEGRATION-002）
+
+- Next.js BFF 现对 ID Token 做 jose + JWKS 完整验签与 claims 校验（`NOMI_OIDC_JWKS_URL`），访问令牌仍由 FastAPI 验签；共享登录入口 `/api/auth/login?returnTo=/platform-admin/overview` 用于平台运营人员显式进入 `/platform-admin`。
+- BFF 重定向与写请求来源只信任规范公开 origin 白名单 `NOMI_PUBLIC_ORIGINS`（未配置时退回 `NOMI_OIDC_REDIRECT_URI` origin）；`NOMI_TRUST_PROXY_HEADERS=true` 仅在验证过的可信反向代理拓扑下允许，部署门禁保持 OPEN。
+- BFF 写请求（`/api/backend/**` 与 `POST /api/auth/logout`）要求同源 `Origin`；未知 `Host`、伪造 `X-Forwarded-*` 与跨源写均被拒绝。
+- 详见 `docs/platform-admin-console.md`。

@@ -15,6 +15,7 @@ export interface Organization {
   membership_role: "owner" | "admin" | "editor" | "viewer";
   business_types?: string;
   factory_count?: number;
+  review_status?: "pending_review" | "approved" | "rejected" | null;
 }
 
 interface AuthContextValue {

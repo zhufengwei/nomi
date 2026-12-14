@@ -4,6 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.platform_access import router as platform_access_router
+from app.api.platform_admin import router as platform_admin_router
 from app.api.platform_supplier_applications import router as platform_supplier_applications_router
 from app.api.platform_supplier_attachments import router as platform_supplier_attachments_router
 from app.api.routes import router
@@ -12,6 +13,9 @@ from app.api.supplier_applications import router as supplier_applications_router
 from app.api.supplier_attachments import router as supplier_attachments_router
 from app.api.supplier_directory import router as supplier_directory_router
 from app.api.workbench import router as workbench_router
+from app.api.workbench_enterprise_onboarding import (
+    router as workbench_enterprise_onboarding_router,
+)
 from app.api.workbench_enterprise_profile import router as workbench_enterprise_profile_router
 from app.api.workbench_factories import router as workbench_factories_router
 from app.api.workbench_factory_capabilities import (
@@ -73,9 +77,11 @@ def create_app() -> FastAPI:
     app.include_router(supplier_attachments_router, prefix=settings.api_v1_prefix)
     app.include_router(scanner_callbacks_router, prefix=settings.api_v1_prefix)
     app.include_router(platform_access_router, prefix=settings.api_v1_prefix)
+    app.include_router(platform_admin_router, prefix=settings.api_v1_prefix)
     app.include_router(platform_supplier_applications_router, prefix=settings.api_v1_prefix)
     app.include_router(platform_supplier_attachments_router, prefix=settings.api_v1_prefix)
     app.include_router(workbench_router, prefix=settings.api_v1_prefix)
+    app.include_router(workbench_enterprise_onboarding_router, prefix=settings.api_v1_prefix)
     app.include_router(workbench_messages_router, prefix=settings.api_v1_prefix)
     app.include_router(workbench_products_router, prefix=settings.api_v1_prefix)
     app.include_router(workbench_product_categories_router, prefix=settings.api_v1_prefix)

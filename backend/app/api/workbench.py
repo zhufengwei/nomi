@@ -8,6 +8,10 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_account
+from app.core.enterprise_access import (
+    find_active_enterprise_membership_role,
+    get_enterprise_review_status,
+)
 from app.db.session import get_db_session
 
 router = APIRouter(prefix="/workbench", tags=["factory-workbench"])
@@ -47,19 +51,7 @@ async def _membership_role(
     account_id: str,
     enterprise_id: UUID,
 ) -> str:
-    result = await session.execute(
-        text(
-            """
-            SELECT membership_role
-            FROM enterprise_membership
-            WHERE user_account_id = CAST(:account_id AS uuid)
-              AND enterprise_id = :enterprise_id
-              AND membership_status = 'active'
-            """
-        ),
-        {"account_id": account_id, "enterprise_id": enterprise_id},
-    )
-    role = result.scalar_one_or_none()
+    role = await find_active_enterprise_membership_role(session, account_id, enterprise_id)
     if role is None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -148,6 +140,7 @@ async def list_active_organizations(
                 e.id::text AS enterprise_id,
                 e.legal_name,
                 em.membership_role,
+                er.review_status,
                 COALESCE((
                     SELECT string_agg(bt.business_type, ', ' ORDER BY bt.business_type)
                     FROM enterprise_business_type bt
@@ -161,6 +154,7 @@ async def list_active_organizations(
                 ) AS factory_count
             FROM enterprise_membership em
             JOIN enterprise e ON e.id = em.enterprise_id
+            LEFT JOIN enterprise_registration er ON er.enterprise_id = e.id
             WHERE em.user_account_id = CAST(:account_id AS uuid)
               AND em.membership_status = 'active'
               AND e.record_status = 'active'
@@ -212,6 +206,18 @@ async def update_directory_profile(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     await _require_write_membership(session, account["id"], payload.enterprise_id)
+    review_status = await get_enterprise_review_status(session, payload.enterprise_id)
+    if payload.visibility_scope == "platform" and review_status in (
+        "pending_review",
+        "rejected",
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Enterprise registration has not passed platform review; "
+                "platform directory listing is limited to reviewed enterprises"
+            ),
+        )
     await session.commit()
     async with session.begin():
         result = await session.execute(

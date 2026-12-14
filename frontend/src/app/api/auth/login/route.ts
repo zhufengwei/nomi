@@ -1,7 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
-import { NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server";
+
+import { resolveRequestPublicOrigin, sanitizeReturnTo } from "@/lib/public-origin";
 
 export const runtime = "nodejs";
+
+export const RETURN_TO_COOKIE = "nomi_return_to";
 
 function cookieOptions(maxAge: number) {
   return {
@@ -13,14 +17,23 @@ function cookieOptions(maxAge: number) {
   };
 }
 
-export async function GET(request: Request) {
+export async function GET(request: NextRequest) {
+  const originResult = resolveRequestPublicOrigin(request);
+  if (!originResult.ok) {
+    return NextResponse.json(
+      { detail: "Untrusted public origin", reason: originResult.reason },
+      { status: originResult.status, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
   const authorizationEndpoint = process.env.NOMI_OIDC_AUTHORIZATION_ENDPOINT;
   const clientId = process.env.NOMI_OIDC_CLIENT_ID;
   const redirectUri = process.env.NOMI_OIDC_REDIRECT_URI;
   if (!authorizationEndpoint || !clientId || !redirectUri) {
-    return NextResponse.redirect(new URL("/login?error=oidc_not_configured", request.url));
+    return NextResponse.redirect(`${originResult.origin}/login?error=oidc_not_configured`);
   }
 
+  const returnTo = sanitizeReturnTo(request.nextUrl.searchParams.get("returnTo"));
   const state = randomBytes(32).toString("base64url");
   const nonce = randomBytes(32).toString("base64url");
   const verifier = randomBytes(48).toString("base64url");
@@ -44,5 +57,6 @@ export async function GET(request: Request) {
   response.cookies.set("nomi_oidc_state", state, cookieOptions(600));
   response.cookies.set("nomi_oidc_nonce", nonce, cookieOptions(600));
   response.cookies.set("nomi_oidc_verifier", verifier, cookieOptions(600));
+  response.cookies.set(RETURN_TO_COOKIE, returnTo, cookieOptions(600));
   return response;
 }

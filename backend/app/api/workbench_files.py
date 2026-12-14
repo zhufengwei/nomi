@@ -13,6 +13,7 @@ from app.api.supplier_attachments import UploadIntentCreate, create_supplier_upl
 from app.api.workbench_products import _require_writer
 from app.core.auth import get_current_account
 from app.core.config import get_settings
+from app.core.enterprise_access import find_active_enterprise_membership_role
 from app.db.session import get_db_session
 from app.storage.local import LocalPrivateStorage
 from app.storage.streaming import iter_file_chunks
@@ -105,6 +106,9 @@ SHARED_FILE_READER_SQL = """
           ON owner_factory.factory_profile_id = shared_relation.factory_profile_id
          AND owner_factory.enterprise_id = shared_application.enterprise_id
          AND owner_factory.relation_status = 'active'
+        JOIN enterprise owner_enterprise
+          ON owner_enterprise.id = shared_application.enterprise_id
+         AND owner_enterprise.record_status = 'active'
         JOIN enterprise_cooperation_relationship cooperation
           ON cooperation.relationship_status = 'active'
          AND (
@@ -128,18 +132,7 @@ async def _membership_role(
     account_id: str,
     enterprise_id: UUID,
 ) -> str:
-    result = await session.execute(
-        text(
-            """
-            SELECT membership_role FROM enterprise_membership
-            WHERE user_account_id = CAST(:account_id AS uuid)
-              AND enterprise_id = :enterprise_id
-              AND membership_status = 'active'
-            """
-        ),
-        {"account_id": account_id, "enterprise_id": enterprise_id},
-    )
-    role = result.scalar_one_or_none()
+    role = await find_active_enterprise_membership_role(session, account_id, enterprise_id)
     if role is None:
         raise HTTPException(status_code=403, detail="Active enterprise membership required")
     return role

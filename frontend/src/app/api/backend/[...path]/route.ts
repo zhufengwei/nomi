@@ -8,6 +8,11 @@ import {
   setTokenCookies,
 } from "@/lib/oidc-cookies";
 import {
+  checkWriteOrigin,
+  isWriteMethod,
+  resolveRequestPublicOrigin,
+} from "@/lib/public-origin";
+import {
   exchangeRefreshToken,
   isAccessTokenExpired,
   type TokenSet,
@@ -46,6 +51,23 @@ async function upstreamFetch(
 }
 
 async function proxy(request: NextRequest, context: RouteContext) {
+  const originResult = resolveRequestPublicOrigin(request);
+  if (!originResult.ok) {
+    return NextResponse.json(
+      { detail: "Untrusted public origin", reason: originResult.reason },
+      { status: originResult.status },
+    );
+  }
+  if (isWriteMethod(request.method)) {
+    const originCheck = checkWriteOrigin(request, originResult.origin);
+    if (!originCheck.ok) {
+      return NextResponse.json(
+        { detail: "Cross-origin request rejected", reason: originCheck.reason },
+        { status: 403 },
+      );
+    }
+  }
+
   const cookieStore = await cookies();
   let session = await resolveToken(cookieStore);
   if (!session) {

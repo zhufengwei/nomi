@@ -2,15 +2,18 @@
   "name": "nomi-frontend",
   "version": "0.1.0",
   "private": true,
-  "engines": { "node": ">=20.9.0" },
+  "engines": {
+    "node": ">=20.9.0"
+  },
   "scripts": {
     "dev": "next dev --hostname 0.0.0.0",
     "build": "next build",
     "start": "next start --hostname 0.0.0.0",
     "lint": "eslint .",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "next typegen && tsc --noEmit",
     "test": "node --test --experimental-strip-types tests/*.test.mts",
-    "e2e": "node e2e/run-e2e.mjs"
+    "e2e": "node e2e/run-e2e.mjs",
+    "e2e:platform-auth": "node e2e/platform-auth-e2e.mjs"
   },
   "dependencies": {
     "@ant-design/icons": "^6.1.0",
@@ -18,7 +21,12 @@
     "antd": "^6.1.0",
     "next": "^16.1.0",
     "react": "^19.2.0",
-    "react-dom": "^19.2.0"
+    "react-dom": "^19.2.0",
+    "@refinedev/core": "^5.0.12",
+    "@refinedev/nextjs-router": "^7.0.5",
+    "@tanstack/react-query": "^5.108.0",
+    "dayjs": "^1.11.13",
+    "jose": "^6.1.0"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

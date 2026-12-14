@@ -1,3 +1,4 @@
+import json
 import re
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -8,6 +9,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_account
+from app.core.enterprise_access import find_active_enterprise_membership_role
 from app.db.session import get_db_session
 
 router = APIRouter(prefix="/workbench", tags=["enterprise-members"])
@@ -86,19 +88,7 @@ async def _membership_role(
     account_id: str,
     enterprise_id: UUID,
 ) -> str:
-    result = await session.execute(
-        text(
-            """
-            SELECT membership_role
-            FROM enterprise_membership
-            WHERE user_account_id = CAST(:account_id AS uuid)
-              AND enterprise_id = :enterprise_id
-              AND membership_status = 'active'
-            """
-        ),
-        {"account_id": account_id, "enterprise_id": enterprise_id},
-    )
-    role = result.scalar_one_or_none()
+    role = await find_active_enterprise_membership_role(session, account_id, enterprise_id)
     if role is None:
         raise HTTPException(status_code=403, detail="Active enterprise membership required")
     return role
@@ -365,6 +355,7 @@ async def list_my_member_invitations(
             LEFT JOIN user_account inviter ON inviter.id = m.invited_by
             WHERE m.user_account_id = CAST(:account_id AS uuid)
               AND m.membership_status = 'invited'
+              AND e.record_status = 'active'
             ORDER BY m.created_at DESC
             """
         ),
@@ -384,13 +375,17 @@ async def accept_member_invitation(
         result = await session.execute(
             text(
                 """
-                UPDATE enterprise_membership
+                UPDATE enterprise_membership em
                 SET membership_status = 'active', joined_at = now(), ended_at = NULL
-                WHERE id = :membership_id
-                  AND user_account_id = CAST(:account_id AS uuid)
-                  AND membership_status = 'invited'
-                RETURNING id::text AS membership_id, enterprise_id::text AS enterprise_id,
-                          membership_role, membership_status, joined_at
+                FROM enterprise e
+                WHERE em.id = :membership_id
+                  AND e.id = em.enterprise_id
+                  AND em.user_account_id = CAST(:account_id AS uuid)
+                  AND em.membership_status = 'invited'
+                  AND e.record_status = 'active'
+                RETURNING em.id::text AS membership_id,
+                          em.enterprise_id::text AS enterprise_id,
+                          em.membership_role, em.membership_status, em.joined_at
                 """
             ),
             {"membership_id": membership_id, "account_id": account["id"]},
@@ -588,5 +583,41 @@ async def update_enterprise_member(
                 new_role=desired_role,
                 old_status=member["membership_status"],
                 new_status=desired_status,
+            )
+        if (
+            member["membership_role"] == "owner"
+            or desired_role == "owner"
+        ) and (
+            desired_role != member["membership_role"]
+            or desired_status != member["membership_status"]
+        ):
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO platform_audit_event
+                        (actor_account_id, actor_type, action, resource_type,
+                         resource_id, outcome, metadata)
+                    VALUES
+                        (CAST(:actor_id AS uuid), 'enterprise_user',
+                         'enterprise.ownership.changed', 'enterprise',
+                         :enterprise_id, 'success', CAST(:metadata AS jsonb))
+                    """
+                ),
+                {
+                    "actor_id": account["id"],
+                    "enterprise_id": enterprise_id,
+                    "metadata": json.dumps(
+                        {
+                            "enterprise_id": str(enterprise_id),
+                            "change": "ownership_role_or_status_changed",
+                            "target_account_id": updated["user_account_id"],
+                            "old_role": member["membership_role"],
+                            "new_role": desired_role,
+                            "old_status": member["membership_status"],
+                            "new_status": desired_status,
+                            "reason": "workbench_member_update",
+                        }
+                    ),
+                },
             )
         return updated

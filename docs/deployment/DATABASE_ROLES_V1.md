@@ -1,6 +1,7 @@
 # 数据库角色分离 V1.0
 
 - 目标：API 运行连接不得是 PostgreSQL 初始化超级用户，append-only/owner guard 不能依赖应用连接自觉。
+- 平台管理后台集成后：`platform_audit_event` 的数据库级 append-only 由 `grant_runtime_role.sql` 的 runtime `SELECT, INSERT` 最小授权强制；平台审计只读 API（无 DELETE/UPDATE 路由）不能替代该 DB 权限边界。部署每次迁移后必须运行 `db-grants`/`grant_runtime_role.sql`；新表 `enterprise_registration`、`enterprise_ownership_claim` 由脚本业务 DML 循环自动授权。
 - 配置：`docker-compose.yml`、`.env.example`
 - 初始化：`backend/scripts/postgres-init-roles.sh`
 - 授权：`backend/scripts/grant_runtime_role.sql`

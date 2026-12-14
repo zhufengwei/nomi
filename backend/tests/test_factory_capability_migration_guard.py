@@ -122,9 +122,9 @@ def test_factory_capability_downgrade_is_blocked_by_rows() -> None:
         verification_engine = create_engine(temporary_url)
         try:
             with verification_engine.connect() as connection:
-                version = connection.execute(
+                version_rows = connection.execute(
                     text("SELECT version_num FROM alembic_version")
-                ).scalar_one()
+                ).scalars().all()
                 table = connection.execute(
                     text(
                         "SELECT to_regclass('public.factory_capability_declaration')"
@@ -133,7 +133,10 @@ def test_factory_capability_downgrade_is_blocked_by_rows() -> None:
         finally:
             verification_engine.dispose()
 
-        assert version == "0028_factory_oem_capability"
+        # The guarded downgrade fails inside the migration transaction, so
+        # PostgreSQL rolls the whole downgrade back and the head revision
+        # stays applied with the factory capability table intact.
+        assert set(version_rows) == {"0030_self_service_enterprise"}
         assert table is not None
     finally:
         with admin_engine.connect() as connection:

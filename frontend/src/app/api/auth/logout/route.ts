@@ -2,6 +2,10 @@ import { cookies } from "next/headers";
 import { NextRequest, NextResponse } from "next/server";
 
 import { ID_TOKEN_COOKIE, clearTokenCookies } from "@/lib/oidc-cookies";
+import {
+  checkWriteOrigin,
+  resolveRequestPublicOrigin,
+} from "@/lib/public-origin";
 
 export const runtime = "nodejs";
 
@@ -26,9 +30,16 @@ function logoutUrl(idToken?: string) {
  * ended too; local cookies are cleared before the redirect.
  */
 export async function GET(request: NextRequest) {
+  const originResult = resolveRequestPublicOrigin(request);
+  if (!originResult.ok) {
+    return NextResponse.json(
+      { detail: "Untrusted public origin", reason: originResult.reason },
+      { status: originResult.status, headers: { "Cache-Control": "no-store" } },
+    );
+  }
   const idToken = (await cookies()).get(ID_TOKEN_COOKIE)?.value;
   const target = logoutUrl(idToken);
-  const response = NextResponse.redirect(target ?? new URL("/login", request.url));
+  const response = NextResponse.redirect(target ?? `${originResult.origin}/login`);
   clearTokenCookies(response);
   return response;
 }
@@ -36,9 +47,23 @@ export async function GET(request: NextRequest) {
 /**
  * Programmatic logout used by the SPA shell. It only clears NOMI cookies and
  * returns the provider logout URL without the ID-token hint, so no token is
- * exposed to client-side JavaScript.
+ * exposed to client-side JavaScript. Writes are same-origin guarded.
  */
-export async function POST() {
+export async function POST(request: NextRequest) {
+  const originResult = resolveRequestPublicOrigin(request);
+  if (!originResult.ok) {
+    return NextResponse.json(
+      { detail: "Untrusted public origin", reason: originResult.reason },
+      { status: originResult.status },
+    );
+  }
+  const originCheck = checkWriteOrigin(request, originResult.origin);
+  if (!originCheck.ok) {
+    return NextResponse.json(
+      { detail: "Cross-origin request rejected", reason: originCheck.reason },
+      { status: 403 },
+    );
+  }
   const response = NextResponse.json({ ok: true, logout_url: logoutUrl() });
   clearTokenCookies(response);
   return response;

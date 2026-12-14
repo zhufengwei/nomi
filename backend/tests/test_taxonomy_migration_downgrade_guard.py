@@ -157,9 +157,9 @@ def test_taxonomy_downgrade_is_allowed_only_without_declaration_data() -> None:
                     ),
                     {"capability_id": capability_id},
                 ).scalar_one()
-                version = connection.execute(
+                version_rows = connection.execute(
                     text("SELECT version_num FROM alembic_version")
-                ).scalar_one()
+                ).scalars().all()
         finally:
             verification_engine.dispose()
 
@@ -167,7 +167,12 @@ def test_taxonomy_downgrade_is_allowed_only_without_declaration_data() -> None:
         assert link_table is not None
         assert stored_capability == "active"
         assert str(stored_relation) == str(relation_id)
-        assert version == "0025_nomi_product_taxonomy_v1"
+        # The integrated graph keeps the independent PR #48 platform-admin
+        # branch stamped alongside the workbench branch target revision.
+        assert set(version_rows) == {
+            "0025_nomi_product_taxonomy_v1",
+            "0014_platform_admin_console",
+        }
     finally:
         with admin_engine.connect() as connection:
             connection.execute(text(f'DROP DATABASE IF EXISTS "{database_name}" WITH (FORCE)'))

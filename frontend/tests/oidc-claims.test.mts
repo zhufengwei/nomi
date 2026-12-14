@@ -4,7 +4,6 @@ import test from "node:test";
 import {
   decodeJwtClaims,
   validateAccessToken,
-  validateIdToken,
 } from "../src/lib/oidc-claims.ts";
 import { isAccessTokenExpired } from "../src/lib/oidc-refresh.ts";
 
@@ -94,45 +93,6 @@ test("rejects access tokens without a subject", () => {
   });
 
   assert.deepEqual(result, { ok: false, reason: "access_token_subject_missing" });
-});
-
-test("binds the ID token to the login nonce, issuer and client audience", () => {
-  const claims = {
-    iss: ISSUER,
-    aud: CLIENT_ID,
-    sub: "logto-user-1",
-    nonce: "nonce-1",
-    iat: NOW - 10,
-    exp: NOW + 300,
-  };
-
-  assert.equal(
-    validateIdToken(token(claims), {
-      issuer: ISSUER,
-      clientId: CLIENT_ID,
-      nonce: "nonce-1",
-      nowSeconds: NOW,
-    }).ok,
-    true,
-  );
-  assert.deepEqual(
-    validateIdToken(token({ ...claims, nonce: "nonce-2" }), {
-      issuer: ISSUER,
-      clientId: CLIENT_ID,
-      nonce: "nonce-1",
-      nowSeconds: NOW,
-    }),
-    { ok: false, reason: "identity_token_nonce_mismatch" },
-  );
-  assert.deepEqual(
-    validateIdToken(token({ ...claims, aud: RESOURCE }), {
-      issuer: ISSUER,
-      clientId: CLIENT_ID,
-      nonce: "nonce-1",
-      nowSeconds: NOW,
-    }),
-    { ok: false, reason: "identity_token_audience_mismatch" },
-  );
 });
 
 test("decodeJwtClaims rejects non-JWT values", () => {

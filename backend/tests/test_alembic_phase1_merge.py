@@ -162,9 +162,9 @@ def test_merged_heads_upgrade_and_guarded_downgrade() -> None:
         final_engine = create_engine(temporary_url)
         try:
             with final_engine.connect() as connection:
-                final_version = connection.execute(
+                final_version_rows = connection.execute(
                     text("SELECT version_num FROM alembic_version")
-                ).scalar_one()
+                ).scalars().all()
                 remaining_tables = connection.execute(
                     text(
                         """
@@ -198,7 +198,13 @@ def test_merged_heads_upgrade_and_guarded_downgrade() -> None:
         finally:
             final_engine.dispose()
 
-        assert final_version == "0025_nomi_product_taxonomy_v1"
+        # The independent 0014_platform_admin_console branch (PR #48) stays
+        # stamped when downgrading only the workbench chain to 0025; the
+        # workbench branch itself must land exactly on 0025.
+        assert set(final_version_rows) == {
+            "0025_nomi_product_taxonomy_v1",
+            "0014_platform_admin_console",
+        }
         assert remaining_tables == 0
         assert remaining_columns == 0
     finally:

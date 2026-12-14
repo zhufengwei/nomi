@@ -81,10 +81,12 @@ async def _get_uploadable_application(
                 (sa.enterprise_id IS NOT NULL AND EXISTS (
                     SELECT 1
                     FROM enterprise_membership em
+                    JOIN enterprise e ON e.id = em.enterprise_id
                     WHERE em.enterprise_id = sa.enterprise_id
                       AND em.user_account_id = CAST(:account_id AS uuid)
                       AND em.membership_status = 'active'
                       AND em.membership_role IN ('owner', 'admin', 'editor')
+                      AND e.record_status = 'active'
                 ))
               )
             {lock}
@@ -117,10 +119,12 @@ async def _get_readable_application(
                 (sa.enterprise_id IS NOT NULL AND EXISTS (
                     SELECT 1
                     FROM enterprise_membership em
+                    JOIN enterprise e ON e.id = em.enterprise_id
                     WHERE em.enterprise_id = sa.enterprise_id
                       AND em.user_account_id = CAST(:account_id AS uuid)
                       AND em.membership_status = 'active'
                       AND em.membership_role IN ('owner', 'admin', 'editor', 'viewer')
+                      AND e.record_status = 'active'
                 ))
               )
             """
