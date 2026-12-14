@@ -234,11 +234,12 @@ function seedBrowserEnterprise(accountId) {
     "WITH enterprise_row AS (INSERT INTO enterprise (legal_name, country_code) VALUES ('NOMI Browser E2E " + suffix + "', 'CN') RETURNING id),",
     "outsider_enterprise AS (INSERT INTO enterprise (legal_name, country_code) VALUES ('NOMI Browser E2E Outsider " + suffix + "', 'CN') RETURNING id),",
     "membership AS (INSERT INTO enterprise_membership (user_account_id, enterprise_id, membership_role, membership_status, joined_at) SELECT '" + accountId + "'::uuid, id, 'owner', 'active', now() FROM enterprise_row RETURNING enterprise_id),",
+    "outsider_membership AS (INSERT INTO enterprise_membership (user_account_id, enterprise_id, membership_role, membership_status, joined_at) SELECT '" + accountId + "'::uuid, id, 'viewer', 'active', now() FROM outsider_enterprise RETURNING enterprise_id),",
     "factory_row AS (INSERT INTO factory_profile (profile_name) VALUES ('NOMI Browser E2E Factory " + suffix + "') RETURNING id),",
     "facility_row AS (INSERT INTO facility (facility_name, facility_kind, country_code, city, address_line) VALUES ('NOMI Browser E2E Site " + suffix + "', 'factory', 'CN', 'Huzhou', 'Isolated CI Road') RETURNING id),",
     "enterprise_factory AS (INSERT INTO enterprise_factory_relation (enterprise_id, factory_profile_id, relation_type) SELECT enterprise_row.id, factory_row.id, 'owner' FROM enterprise_row, factory_row RETURNING id),",
     "factory_facility AS (INSERT INTO factory_profile_facility (factory_profile_id, facility_id, relation_type) SELECT factory_row.id, facility_row.id, 'production_site' FROM factory_row, facility_row RETURNING factory_profile_id)",
-    "SELECT json_build_object('enterprise_id', enterprise_row.id::text, 'factory_id', factory_row.id::text, 'outsider_enterprise_id', outsider_enterprise.id::text)::text FROM enterprise_row, factory_row, outsider_enterprise, membership, enterprise_factory, factory_facility;"
+    "SELECT json_build_object('enterprise_id', enterprise_row.id::text, 'factory_id', factory_row.id::text, 'outsider_enterprise_id', outsider_enterprise.id::text)::text FROM enterprise_row, factory_row, outsider_enterprise, membership, outsider_membership, enterprise_factory, factory_facility;"
   ].join(" ");
   const output = execFileSync("psql", ["-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", sql], {
     env: process.env, encoding: "utf8"
@@ -417,8 +418,9 @@ async function main() {
     const updatedDetail = await waitFor(async () => cdp.evaluate("(async () => { const r = await fetch(" + JSON.stringify(detailUrl) + ", {cache:'no-store'}); if (!r.ok) return null; const body = await r.json(); return body.product_name === " + JSON.stringify(updatedProductName) + " ? body : null; })()"), "updated product persisted");
     assert(updatedDetail.models?.[0]?.variants?.[0]?.specifications?.[0]?.attribute_value === "10", "Product update unexpectedly lost model specifications");
 
-    const outsiderList = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + "), {cache:'no-store'}); return {status:r.status}; })()");
-    assert(outsiderList.status === 403, "Cross-enterprise list should be denied, got " + outsiderList.status);
+    const outsiderList = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + "), {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
+    assert(outsiderList.status === 200, "Authorized second-tenant list returned " + outsiderList.status);
+    assert(Array.isArray(outsiderList.body.items) && outsiderList.body.items.length === 0, "Second tenant could enumerate another enterprise product");
     const outsiderDetail = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/products/" + product.product_id + "?enterprise_id=' + encodeURIComponent(" + JSON.stringify(seeded.outsider_enterprise_id) + "), {cache:'no-store'}); return {status:r.status}; })()");
     assert(outsiderDetail.status === 404, "Cross-enterprise product detail should be hidden, got " + outsiderDetail.status);
     console.log("[browser] product UI CRUD, model/variant/spec persistence and cross-enterprise denial passed");
