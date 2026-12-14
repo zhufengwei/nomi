@@ -78,5 +78,5 @@
 - 后端：`pytest tests/test_workbench_partners.py tests/test_workbench_messages.py`，`ruff check`。
 - 前端：`tsc --noEmit`、`eslint .`、`node --test`。
 - 浏览器：真实 Chromium + 本地 OIDC stub + Docker PostgreSQL 16，输出 `result: PASS`；CI 使用同一脚本的 PostgreSQL 16 service 与 Chrome。
-- 测试环境安全：本分支继承 PR #43 的 fail-closed 数据库/存储门禁。运行后端测试必须显式设置 `NOMI_TEST_DATABASE_URL`、`NOMI_TEST_DATABASE_DISPOSABLE`、`NOMI_TEST_STORAGE_ROOT`、`NOMI_TEST_STORAGE_DISPOSABLE=1`；storage 只接受系统临时目录下的唯一目录（目录名标记不构成隔离证明），并拒绝指向持久化目录的 symlink。E2E 还必须让 `PSQL_URL`/`NOMI_TEST_DATABASE_URL` 指向 `nomi_*_test`/`nomi_*_e2e` 一次性库且 scheme/host/port/database/user 完全一致；Docker 路径验证容器与实际 `current_database()/current_user`。fixture 清理失败会使 E2E 失败，不再只打印 warning。
+- 测试环境安全：本分支继承 PR #43 的 fail-closed 数据库/存储门禁。运行后端测试必须显式设置 `NOMI_TEST_DATABASE_URL`、`NOMI_TEST_DATABASE_DISPOSABLE`、`NOMI_TEST_STORAGE_ROOT`、`NOMI_TEST_STORAGE_RUN_TOKEN`、`NOMI_TEST_STORAGE_DISPOSABLE=1`；storage 只接受本次运行用 `mktemp -d`/`mkdtemp` 创建、以 `nomi-test-storage-` 开头且位于系统临时目录下的唯一目录，目录内 `.nomi-test-run-token` 必须与 `NOMI_TEST_STORAGE_RUN_TOKEN` 一致；已存在/共享的临时目录、其他运行的目录以及指向持久化目录的 symlink 均被拒绝。E2E 还必须让 `PSQL_URL`/`NOMI_TEST_DATABASE_URL` 指向 `nomi_*_test`/`nomi_*_e2e` 一次性库且 scheme/host/port/database/user 完全一致；Docker 路径验证容器与实际 `current_database()/current_user`。fixture 清理失败会使 E2E 失败，不再只打印 warning。
 - 本文件不把 mock、单测或 CI 配置本身当作业务验收；业务验收以 Chromium E2E + 认证 API/数据库回读为准。

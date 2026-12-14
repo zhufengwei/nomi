@@ -928,9 +928,17 @@ def install() -> GuardSettings | None:
 # ---------------------------------------------------------------------------
 
 ENV_TEST_STORAGE_ROOT = "NOMI_TEST_STORAGE_ROOT"
+ENV_TEST_STORAGE_TOKEN = "NOMI_TEST_STORAGE_RUN_TOKEN"
 ENV_STORAGE_DISPOSABLE = "NOMI_TEST_STORAGE_DISPOSABLE"
 ENV_STORAGE_ROOT = "PRIVATE_STORAGE_ROOT"
 DISPOSABLE_TRUTHY = frozenset({"1", "true", "yes", "on"})
+# A run must create its root with ``tempfile.mkdtemp`` (or the workflow's
+# ``mktemp -d``) using this prefix. The marker file inside it carries a random
+# token that only the creating run knows; together they prove the directory was
+# created for this run rather than borrowed, shared or supplied by the caller.
+STORAGE_RUN_DIR_PREFIX = "nomi-test-storage-"
+STORAGE_RUN_MARKER = ".nomi-test-run-token"
+STORAGE_TOKEN_RE = re.compile(r"^[0-9a-f]{32,128}$")
 
 
 def validate_storage_environment(
@@ -948,6 +956,11 @@ def validate_storage_environment(
     are deliberately not accepted: an ordinary persistent path can carry that
     name. ``Path.resolve`` follows symlinks first, so a temporary symlink that
     points at a persistent directory is rejected as well.
+
+    Containment alone does not prove the directory belongs to this run, so the
+    guard additionally requires the mkdtemp-style name prefix and a marker file
+    whose token equals ``NOMI_TEST_STORAGE_RUN_TOKEN``. A borrowed, shared or
+    pre-existing temporary directory therefore fails even when it is empty.
     """
     root_value = environ.get(ENV_TEST_STORAGE_ROOT, "").strip()
     disposable = environ.get(ENV_STORAGE_DISPOSABLE, "").strip().lower()
@@ -981,6 +994,35 @@ def validate_storage_environment(
             f"test storage root {root} must be a unique directory under the "
             f"system temporary directory {temp_root}; persistent paths are "
             "rejected even when their name contains a test marker"
+        )
+
+    token = environ.get(ENV_TEST_STORAGE_TOKEN, "").strip().lower()
+    if not STORAGE_TOKEN_RE.fullmatch(token):
+        raise DbGuardError(
+            f"{ENV_TEST_STORAGE_TOKEN} must hold a per-run random hex token "
+            "(at least 32 characters); a shared or caller-supplied directory "
+            "cannot prove it belongs to this run"
+        )
+    if not root.name.startswith(STORAGE_RUN_DIR_PREFIX):
+        raise DbGuardError(
+            f"test storage root {root} must be created by this run with the "
+            f"{STORAGE_RUN_DIR_PREFIX!r} prefix (e.g. tempfile.mkdtemp or "
+            "mktemp -d); fixed or shared paths are rejected"
+        )
+    marker = root / STORAGE_RUN_MARKER
+    try:
+        marker_token = marker.read_text(encoding="utf-8").strip().lower()
+    except OSError as exc:
+        raise DbGuardError(
+            f"test storage root {root} has no readable {STORAGE_RUN_MARKER} "
+            "written when the run created it; an existing or shared temporary "
+            "directory is not a disposable run root"
+        ) from exc
+    if marker_token != token:
+        raise DbGuardError(
+            f"test storage root {root} belongs to a different run "
+            f"({STORAGE_RUN_MARKER} does not match "
+            f"{ENV_TEST_STORAGE_TOKEN}); concurrent runs must not share a root"
         )
     return root
 
