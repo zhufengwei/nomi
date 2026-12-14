@@ -33,6 +33,18 @@ async def get_current_account(
 
     try:
         async with session.begin():
+            # Requests for the same external identity can arrive concurrently
+            # (for example, the session bootstrap and initial workbench probes).
+            # Serialize that identity's first-account insert so the second
+            # request observes the first commit instead of racing the unique
+            # verified-email index. Different identities remain independent;
+            # a genuine email collision still raises the existing 409 below.
+            await session.execute(
+                text(
+                    "SELECT pg_advisory_xact_lock(hashtextextended(:identity_key, 0))"
+                ),
+                {"identity_key": f"{provider_id}:{identity.subject}"},
+            )
             await session.execute(
                 text(
                     """
