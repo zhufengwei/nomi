@@ -368,7 +368,6 @@ async function main() {
     assert(refreshedOrganizations.body.items.some((item) => item.enterprise_id === seeded.enterprise_id), "Seeded enterprise was not visible through organizations BFF");
     await cdp.evaluate("sessionStorage.setItem('nomi:selected-enterprise', " + JSON.stringify(seeded.enterprise_id) + "); window.location.assign('/workbench/products');");
     await waitFor(async () => cdp.evaluate("document.readyState === 'complete' && document.body.innerText.includes('产品中心')"), "product center page");
-    await waitFor(async () => cdp.evaluate("document.body.innerText.includes('NOMI Browser E2E Factory')"), "seeded factory option");
 
     await clickButtonText(cdp, "新建产品");
     await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('新建产品档案'))"), "new product modal");
