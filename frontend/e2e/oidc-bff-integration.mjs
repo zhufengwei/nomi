@@ -531,7 +531,7 @@ async function main() {
     assert(savedStructure.body.models?.[0]?.variants?.[0]?.specifications?.[0]?.attribute_value === "10", "Variant specification was not persisted");
 
     await clickButtonText(cdp, "编辑基本资料", ".ant-drawer");
-    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('编辑产品基本资料'))"), "edit product modal");
+    await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('编辑产品基本资料') && item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden')"), "edit product modal visibly opened");
     const updatedProductName = productName + " Updated";
     const setUpdatedName = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.innerText.includes('编辑产品基本资料')); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes('产品名称')); const input = field?.querySelector('input'); if (!input) return false; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, " + JSON.stringify(updatedProductName) + "); input.dispatchEvent(new Event('input',{bubbles:true})); input.dispatchEvent(new Event('change',{bubbles:true})); return true; })()";
     assert(await cdp.evaluate(setUpdatedName), "Product edit name field was not available");
