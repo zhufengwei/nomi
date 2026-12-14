@@ -249,9 +249,8 @@ function seedBrowserEnterprise(accountId) {
 
 async function clickButtonText(cdp, text, scope) {
   const selector = scope || "document";
-  const root = selector === "document" ? "document" : "document.querySelector(" + JSON.stringify(selector) + ")";
-  const expression = "(() => { const root = " + root + "; if (!root) return false; const button = Array.from(root.querySelectorAll('button')).find((item) => item.innerText.trim().includes(" + JSON.stringify(text) + ")); if (!button) return false; button.click(); return true; })()";
-  assert(await cdp.evaluate(expression), "Could not find button: " + text);
+  const expression = "(() => { const roots = " + (selector === "document" ? "[document]" : "Array.from(document.querySelectorAll(" + JSON.stringify(selector) + "))") + "; const buttons = roots.flatMap((root) => Array.from(root.querySelectorAll('button'))); const button = buttons.find((item) => item.getClientRects().length > 0 && item.innerText.trim().includes(" + JSON.stringify(text) + ")); if (!button) return false; button.click(); return true; })()";
+  assert(await cdp.evaluate(expression), "Could not find visible button: " + text);
 }
 
 async function fillInput(cdp, selector, value) {
