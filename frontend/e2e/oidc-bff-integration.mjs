@@ -344,7 +344,8 @@ async function closeVisibleModal(cdp, title) {
   await waitFor(async () => cdp.evaluate("!Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.getClientRects().length > 0 && item.innerText.includes(" + JSON.stringify(title) + "))"), "modal closed: " + title);
 }
 
-async function fillInput(cdp, selector, value) {  const expression = "(() => { const el = document.querySelector(" + JSON.stringify(selector) + "); if (!el) return false; const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set; if (!setter) return false; setter.call(el, " + JSON.stringify(value) + "); el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); el.blur(); return true; })()";
+async function fillInput(cdp, selector, value) {
+  const expression = "(() => { const el = document.querySelector(" + JSON.stringify(selector) + "); if (!el) return false; const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set; if (!setter) return false; setter.call(el, " + JSON.stringify(value) + "); el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); el.blur(); return true; })()";
   assert(await cdp.evaluate(expression), "Could not fill input: " + selector);
 }
 
@@ -449,7 +450,7 @@ function cleanupBrowserFixture(fixture) {
       END IF;
 
       DELETE FROM supplier_application WHERE id = ${sqlLiteral(applicationId)}::uuid;
-      DELETE FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid;
+      DELETE FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid CASCADE;
       DELETE FROM enterprise_factory_relation
       WHERE enterprise_id IN (${sqlLiteral(enterpriseId)}::uuid, ${sqlLiteral(outsiderId)}::uuid);
       DELETE FROM facility
@@ -669,7 +670,7 @@ async function main() {
     const updatedProductName = productName + " Updated";
     const setUpdatedName = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.innerText.includes('编辑产品基本资料')); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes('产品名称')); const input = field?.querySelector('input'); if (!input) return false; Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, " + JSON.stringify(updatedProductName) + "); input.dispatchEvent(new Event('input',{bubbles:true})); input.dispatchEvent(new Event('change',{bubbles:true})); return true; })()";
     assert(await cdp.evaluate(setUpdatedName), "Product edit name field was not available");
-    await cdp.evaluate("(() => { window.__nomiMutations = []; const original = window.fetch; window.fetch = async (...args) => { const response = await original(...args); const method = String(args[1]?.method || 'GET').toUpperCase(); if (method !== 'GET') { let body = null; try { body = await response.clone().text(); } catch {} window.__nomiMutations.push({url: String(args[0]), method, status: response.status, body}); } return response; }; return true; })()");
+    await cdp.evaluate("(() => { window.__nomiMutations = []; const original = window.fetch; window.fetch = async (...args) => { const response = await original(...args); const method = String(args[1]?.method || 'GET').toUpperCase(); if (method !== 'GET') { let body = null; try { body = await response.clone().text(); } catch {} window.__nomiMutations.push({url: String(args[0]), method, status: response.status, requestBody: typeof args[1]?.body === 'string' ? args[1].body : null, body}); } return response; }; return true; })()");
     await clickButtonText(cdp, "保存", ".ant-modal");
     // Regression: an uncategorized product (allowed at creation) must still be
     // editable. The old gate required a NOMI/custom category here and silently
@@ -677,6 +678,9 @@ async function main() {
     await waitFor(async () => cdp.evaluate("!Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('编辑产品基本资料') && item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden')"), "edit product modal closed after save");
     const productUpdateRequest = await cdp.evaluate("window.__nomiMutations.find((item) => item.method === 'PUT' && item.url.includes('/api/backend/workbench/products/" + product.product_id + "'))");
     assert(productUpdateRequest?.status === 200, "Product basics PUT was not sent successfully: " + JSON.stringify(productUpdateRequest));
+    const productUpdatePayload = JSON.parse(productUpdateRequest.requestBody || "{}");
+    assert(productUpdatePayload.enterprise_id === seeded.enterprise_id, "Product basics PUT used the wrong enterprise scope: " + JSON.stringify(productUpdatePayload));
+    assert(productUpdatePayload.product_name === updatedProductName, "Product basics PUT request body did not contain the updated name");
     assert(JSON.parse(productUpdateRequest.body).product_name === updatedProductName, "Product basics PUT response did not contain the updated name");
     const updatedDetail = await waitFor(async () => cdp.evaluate("(async () => { const r = await fetch(" + JSON.stringify(detailUrl) + ", {cache:'no-store'}); if (!r.ok) return null; const body = await r.json(); return body.product_name === " + JSON.stringify(updatedProductName) + " ? body : null; })()"), "updated product persisted");
     assert(updatedDetail.models?.[0]?.variants?.[0]?.specifications?.[0]?.attribute_value === "10", "Product update unexpectedly lost model specifications");
@@ -685,6 +689,9 @@ async function main() {
     const imageFilename = "browser-product.png";
     await clickButtonText(cdp, "上传图片", ".ant-drawer");
     await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('上传产品图片') && item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden')"), "product image modal");
+    // The application options load asynchronously; the select is disabled until
+    // the fetch resolves, so wait for it to become actionable before opening it.
+    await waitFor(async () => cdp.evaluate("(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.getClientRects().length > 0 && item.innerText.includes('上传产品图片')); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes('关联供应商申请')); const select = field?.querySelector('.ant-select'); return Boolean(select && !select.classList.contains('ant-select-disabled')); })()"), "image application options loaded");
     await chooseSelectOption(cdp, "关联供应商申请", seeded.application_id.slice(0, 8), "上传产品图片");
     await setFileInput(cdp, ".ant-modal input[type=file]", imageFixturePath);
     await clickButtonText(cdp, "上传并绑定", ".ant-modal");
