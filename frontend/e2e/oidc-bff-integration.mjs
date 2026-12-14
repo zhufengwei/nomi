@@ -237,6 +237,7 @@ function seedBrowserEnterprise(accountId) {
     DECLARE
       v_enterprise_id uuid;
       v_outsider_enterprise_id uuid;
+      v_outsider_owner_id uuid;
       v_factory_id uuid;
       v_facility_id uuid;
     BEGIN
@@ -261,17 +262,25 @@ function seedBrowserEnterprise(accountId) {
       VALUES ('NOMI Browser E2E Outsider ${suffix}', 'CN')
       RETURNING id INTO v_outsider_enterprise_id;
 
+      INSERT INTO user_account
+        (identity_provider, subject_id, email, display_name)
+      VALUES (
+        'nomi_browser_fixture',
+        'owner-' || '${suffix}',
+        'nomi-browser-fixture-owner-' || '${suffix}' || '@example.test',
+        'NOMI Browser Fixture Owner'
+      )
+      RETURNING id INTO v_outsider_owner_id;
+
       INSERT INTO enterprise_membership
         (user_account_id, enterprise_id, membership_role, membership_status, joined_at)
-      VALUES ('${accountId}'::uuid, v_outsider_enterprise_id, 'owner', 'active', now());
+      VALUES (v_outsider_owner_id, v_outsider_enterprise_id, 'owner', 'active', now());
 
-      -- Demote the second-tenant membership only after its owner guard has
-      -- observed a valid owner, then add a separate owner to preserve the
-      -- enterprise invariant while testing a viewer context.
-      UPDATE enterprise_membership
-      SET membership_role = 'viewer'
-      WHERE user_account_id = '${accountId}'::uuid
-        AND enterprise_id = v_outsider_enterprise_id;
+      -- The authenticated browser account is a viewer in the second tenant;
+      -- a separate fixture owner preserves the active-owner invariant.
+      INSERT INTO enterprise_membership
+        (user_account_id, enterprise_id, membership_role, membership_status, joined_at)
+      VALUES ('${accountId}'::uuid, v_outsider_enterprise_id, 'viewer', 'active', now());
 
       INSERT INTO factory_profile (profile_name)
       VALUES ('NOMI Browser E2E Factory ${suffix}')
