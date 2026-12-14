@@ -510,7 +510,9 @@ async function main() {
     await fillInput(cdp, ".ant-modal input[placeholder=\"参数值\"]", "10");
     await fillInput(cdp, ".ant-modal input[placeholder=\"单位\"]", "mm");
     await clickButtonText(cdp, "保存型号与规格", ".ant-modal");
-    await waitFor(async () => cdp.evaluate("!Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('编辑型号与规格'))"), "model structure save");
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    const structureSaveDiagnostic = await cdp.evaluate("(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.innerText.includes('编辑型号与规格')); return { modalOpen: Boolean(modal), modalText: modal?.innerText || '', alerts: Array.from(document.querySelectorAll('.ant-message-notice, .ant-notification-notice, [role=alert]')).map((item) => item.innerText).filter(Boolean), buttons: Array.from(modal?.querySelectorAll('button') || []).map((item) => ({text:item.innerText.trim(), disabled:item.disabled, loading:Boolean(item.querySelector('.ant-btn-loading-icon'))})) }; })()");
+    assert(!structureSaveDiagnostic.modalOpen, "Model structure save did not close modal: " + JSON.stringify(structureSaveDiagnostic));
     const detailUrl = "/api/backend/workbench/products/" + product.product_id + "?enterprise_id=" + encodeURIComponent(seeded.enterprise_id);
     const savedStructure = await cdp.evaluate("(async () => { const r = await fetch(" + JSON.stringify(detailUrl) + ", {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
     assert(savedStructure.status === 200, "Saved product detail could not be read back");
