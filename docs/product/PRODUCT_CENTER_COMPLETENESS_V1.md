@@ -71,3 +71,26 @@ node frontend/e2e/oidc-bff-integration.mjs
 - Frontend CI run `49210532824`：SUCCESS。
 - 本地：`npm test` 73 passed；`tsc --noEmit`、`eslint .` 通过；`ruff check app tests` 通过；`test_workbench_product_media.py` 4 passed。
 - 所有验证均使用隔离测试数据库；未执行生产迁移、部署或 PR 合并。
+
+## 6. 测试环境 fail-closed 门禁（P1 复审修复）
+
+复用 `test/db-guard-phase-a` 的 `backend/tests/db_guard.py`，并补充存储根隔离：
+
+- `backend/tests/conftest.py` 在收集测试前调用 `db_guard.install()`；未配置 `NOMI_TEST_DATABASE_URL` + `NOMI_TEST_DATABASE_DISPOSABLE` 时拒绝创建任何数据库连接。
+- 只允许 `nomi_*_test` 一次性数据库、本机/显式 allowlist host，且 `DATABASE_URL` 必须与测试 URL 的 host/port/database/user 一致。
+- 维护库 `postgres` 与临时数据库只能通过 `admin_database_url` fixture 能力创建；迁移子进程通过 `run_db_subprocess` 校验后启动。
+- 负向测试覆盖：生产样式 URL、默认 `gnb` 库、未知 host、缺失 opt-in、URL 不一致、绕过 `create_engine`、驱动直连与子进程环境篡改（`test_db_guard.py`、`test_db_guard_phase_b.py`）。
+- `NOMI_TEST_STORAGE_ROOT` + `NOMI_TEST_STORAGE_DISPOSABLE=1` 必须与 `settings.private_storage_root` 完全一致；拒绝仓库默认 `var/private-uploads` 和未标记的非临时目录（`test_storage_guard.py`）。
+- 浏览器 E2E 对所有 psql 写操作执行同一数据库/存储门禁；fixture 清理失败会直接使 E2E 失败，不再 warning 后继续 PASS。
+
+本机示例（一次性数据库 `nomi_guard_test` / `nomi_oidc_e2e`）：
+
+```bash
+export DATABASE_URL="postgresql+psycopg://gnb:gnb_demo@127.0.0.1:54461/nomi_guard_test"
+export NOMI_TEST_DATABASE_URL="$DATABASE_URL"
+export NOMI_TEST_DATABASE_DISPOSABLE=nomi_guard_test
+export PRIVATE_STORAGE_ROOT="$PWD/.test-storage"
+export NOMI_TEST_STORAGE_ROOT="$PRIVATE_STORAGE_ROOT"
+export NOMI_TEST_STORAGE_DISPOSABLE=1
+pytest -q
+```

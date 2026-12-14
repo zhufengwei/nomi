@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const BASE = process.env.NOMI_TEST_FRONTEND_URL || "http://127.0.0.1:3000";
@@ -53,6 +53,123 @@ async function waitFor(fn, label, timeoutMs = 30000) {
     await sleep(200);
   }
   throw new Error(`Timed out waiting for ${label}: ${String(last)}`);
+}
+
+function requireDisposableDatabase() {
+  const urlValue = process.env.PSQL_URL?.trim();
+  const container = process.env.PSQL_DOCKER_CONTAINER?.trim();
+  const disposable = process.env.NOMI_TEST_DATABASE_DISPOSABLE?.trim().toLowerCase();
+  if (!disposable) {
+    throw new Error("NOMI_TEST_DATABASE_DISPOSABLE is required; refusing to touch an unverified database");
+  }
+  if (!urlValue && !container) {
+    throw new Error("PSQL_URL or PSQL_DOCKER_CONTAINER is required for browser fixture seeding");
+  }
+
+  if (urlValue) {
+    let url;
+    try {
+      url = new URL(urlValue);
+    } catch {
+      throw new Error("PSQL_URL cannot be parsed; refusing to run fixture SQL");
+    }
+    if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") {
+      throw new Error(`PSQL_URL scheme ${url.protocol} is not PostgreSQL; refusing to run fixture SQL`);
+    }
+    const database = decodeURIComponent(url.pathname.replace(/^\//, ""));
+    if (!/^nomi_[a-z0-9_]*_(test|e2e)$/.test(database)) {
+      throw new Error(`PSQL_URL database ${database} is not a nomi_*_test/nomi_*_e2e disposable database`);
+    }
+    if (disposable !== database) {
+      throw new Error("NOMI_TEST_DATABASE_DISPOSABLE must equal the PSQL_URL database name");
+    }
+    const host = url.hostname.toLowerCase();
+    const allowlist = (process.env.NOMI_TEST_DATABASE_HOST_ALLOWLIST || "")
+      .split(",")
+      .map((entry) => entry.trim().toLowerCase())
+      .filter(Boolean);
+    if (!["localhost", "127.0.0.1", "::1", "[::1]"].includes(host) && !allowlist.includes(host)) {
+      throw new Error(`PSQL_URL host ${host} is not local and is not in NOMI_TEST_DATABASE_HOST_ALLOWLIST`);
+    }
+    const appUrlValue = (process.env.NOMI_TEST_DATABASE_URL || "").trim();
+    if (appUrlValue) {
+      let appUrl;
+      try {
+        appUrl = new URL(appUrlValue);
+      } catch {
+        throw new Error("NOMI_TEST_DATABASE_URL cannot be parsed; refusing to run fixture SQL");
+      }
+      const appDatabase = decodeURIComponent(appUrl.pathname.replace(/^\//, ""));
+      if (
+        appUrl.hostname.toLowerCase() !== host ||
+        (appUrl.port || "5432") !== (url.port || "5432") ||
+        appDatabase !== database ||
+        decodeURIComponent(appUrl.username) !== decodeURIComponent(url.username)
+      ) {
+        throw new Error("NOMI_TEST_DATABASE_URL must point at the same host/port/database/user as PSQL_URL");
+      }
+    }
+    return { database, host };
+  }
+
+  const containerDatabase = (process.env.PSQL_DOCKER_DB || "gnb").trim().toLowerCase();
+  if (!/e2e|test/.test(container)) {
+    throw new Error(`PSQL_DOCKER_CONTAINER ${container} is not a dedicated test/e2e container`);
+  }
+  if (!/^nomi_[a-z0-9_]*_(test|e2e)$/.test(containerDatabase)) {
+    throw new Error(`PSQL_DOCKER_DB ${containerDatabase} is not a nomi_*_test/nomi_*_e2e disposable database`);
+  }
+  if (disposable !== containerDatabase) {
+    throw new Error("NOMI_TEST_DATABASE_DISPOSABLE must equal PSQL_DOCKER_DB");
+  }
+  return { database: containerDatabase, host: "docker" };
+}
+
+function runPsql(sql, execOptions = {}) {
+  requireDisposableDatabase();
+  if (process.env.PSQL_URL?.trim()) {
+    return execFileSync("psql", [process.env.PSQL_URL, "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", sql], execOptions);
+  }
+  const database = process.env.PSQL_DOCKER_DB || process.env.NOMI_TEST_DATABASE_DISPOSABLE;
+  return execFileSync(
+    "docker",
+    [
+      "exec", "-i", process.env.PSQL_DOCKER_CONTAINER,
+      "psql",
+      "-U", process.env.PSQL_DOCKER_USER || "gnb",
+      "-d", database,
+      "-X", "-qAt", "-v", "ON_ERROR_STOP=1",
+      "-c", sql,
+    ],
+    execOptions,
+  );
+}
+
+function requireIsolatedStorage() {
+  const rootValue = process.env.NOMI_TEST_STORAGE_ROOT?.trim();
+  const marker = process.env.NOMI_TEST_STORAGE_DISPOSABLE?.trim().toLowerCase();
+  const configured = process.env.PRIVATE_STORAGE_ROOT?.trim();
+  if (!rootValue || !["1", "true", "yes", "on"].includes(marker)) {
+    throw new Error("NOMI_TEST_STORAGE_ROOT and NOMI_TEST_STORAGE_DISPOSABLE=1 are required for the browser upload fixture");
+  }
+  if (!configured) {
+    throw new Error("PRIVATE_STORAGE_ROOT must be set so the E2E can prove the backend uses the disposable storage root");
+  }
+  const root = resolve(rootValue);
+  if (root !== resolve(configured)) {
+    throw new Error("NOMI_TEST_STORAGE_ROOT must equal PRIVATE_STORAGE_ROOT");
+  }
+  const normalised = root.replace(/\\/g, "/").toLowerCase();
+  if (normalised.endsWith("var/private-uploads")) {
+    throw new Error("the repository default var/private-uploads is not disposable test storage");
+  }
+  const tempRoot = resolve(tmpdir()).replace(/\\/g, "/").toLowerCase();
+  const underTemp = normalised === tempRoot || normalised.startsWith(tempRoot + "/");
+  const name = basename(root).toLowerCase();
+  const marked = name.includes(".test-") || name.startsWith("nomi-test-") || name.includes("test-storage");
+  if (!underTemp && !marked) {
+    throw new Error("test storage root must be under the system temp directory or carry a test marker");
+  }
 }
 
 const { privateKey, publicKey } = generateKeyPairSync("rsa", {
@@ -228,24 +345,6 @@ class CDP {
   }
 }
 
-
-function runPsql(sql, execOptions = {}) {
-  if (process.env.PSQL_DOCKER_CONTAINER) {
-    return execFileSync(
-      "docker",
-      [
-        "exec", "-i", process.env.PSQL_DOCKER_CONTAINER,
-        "psql",
-        "-U", process.env.PSQL_DOCKER_USER || "gnb",
-        "-d", process.env.PSQL_DOCKER_DB || "gnb",
-        "-X", "-qAt", "-v", "ON_ERROR_STOP=1",
-        "-c", sql,
-      ],
-      execOptions,
-    );
-  }
-  return execFileSync("psql", [process.env.PSQL_URL, "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", sql], execOptions);
-}
 
 function seedBrowserEnterprise(accountId) {
   assert(process.env.PSQL_URL || process.env.PSQL_DOCKER_CONTAINER, "PSQL_URL or PSQL_DOCKER_CONTAINER is required for isolated browser product seeding");
@@ -641,12 +740,14 @@ function cleanupBrowserFixture(fixture) {
       encoding: "utf8",
     });
   } catch (error) {
-    console.warn("Browser fixture cleanup warning:", error?.message || error);
+    throw new Error("Browser fixture cleanup failed; refusing to report PASS: " + (error?.message || error));
   }
 }
 
 async function main() {
   assert(chromePath, `Chrome/Chromium not found; candidates: ${chromeCandidates.join(", ")}`);
+  requireDisposableDatabase();
+  requireIsolatedStorage();
   await new Promise((resolve, reject) => {
     issuerServer.once("error", reject);
     issuerServer.listen(OIDC_PORT, "127.0.0.1", resolve);

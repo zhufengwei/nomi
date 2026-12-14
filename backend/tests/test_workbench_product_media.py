@@ -2,6 +2,7 @@ import hashlib
 import io
 from uuid import uuid4
 
+import db_guard
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -98,6 +99,7 @@ def test_clean_application_asset_can_be_bound_and_served_as_product_image(monkey
 
     monkeypatch.setattr("app.core.auth.verify_identity_token", fake_verify)
     settings = get_settings()
+    db_guard.require_isolated_storage_root(settings.private_storage_root)
     engine = create_engine(settings.database_url.replace("+asyncpg", "+psycopg"))
     storage = LocalPrivateStorage(settings.private_storage_root)
     enterprise_id = None
