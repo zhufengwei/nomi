@@ -427,8 +427,25 @@ async function main() {
     );
     assert(organizations.status === 200, `BFF -> FastAPI organizations returned ${organizations.status}`);
     assert(Array.isArray(organizations.body.items), "Organizations response has no items array");
+    assert(organizations.body.items.length === 0, "Fresh browser account unexpectedly already belongs to an enterprise");
     console.log("[browser] BFF proxy returned organizations from FastAPI");
 
+    // Exercise the real no-membership/no-invitation entry point before seeding
+    // any enterprise. Opening the enrollment route must not create membership.
+    await waitFor(async () => cdp.evaluate(
+      "Array.from(document.querySelectorAll('button')).some((item) => item.getClientRects().length > 0 && item.innerText.trim() === '申请企业入驻')"
+    ), "self-service enterprise enrollment entry");
+    await clickButtonText(cdp, "申请企业入驻");
+    await waitFor(async () => cdp.evaluate(
+      "window.location.pathname === '/enroll' && document.body.innerText.includes('供应商入库申请')"
+    ), "enterprise enrollment page");
+    const organizationsAfterEntry = await cdp.evaluate(
+      "(async () => { const r = await fetch('/api/backend/workbench/organizations', {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()"
+    );
+    assert(organizationsAfterEntry.status === 200, "Organizations endpoint failed after opening enrollment");
+    assert(organizationsAfterEntry.body.items.length === 0, "Opening enrollment unexpectedly created an enterprise membership");
+    await cdp.evaluate("window.location.assign('/workbench')");
+    await waitFor(async () => cdp.evaluate("window.location.pathname === '/workbench'"), "return to empty workbench");
 
     const seeded = seedBrowserEnterprise(session.body.account.id);
     const refreshedOrganizations = await cdp.evaluate("(async () => { const r = await fetch('/api/backend/workbench/organizations', {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
