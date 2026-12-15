@@ -176,7 +176,7 @@
 ## 7. 与现有 API 的复用清单
 
 不应重写：
-- 产品基础 CRUD、型号/variant/规格/MOQ/价格阶梯数据模型。
+- 产品基础 CRUD、型号/variant/规格/MOQ 数据模型（MOQ-only，不含价格/价格档位字段）。
 - 工厂、设备、产能列表/新增。
 - 企业目录可见性与企业/工厂/产品搜索。
 - 合作消息收件箱、详情、回复、接受/拒绝。
@@ -201,7 +201,7 @@
 - 通用文件资产 file_asset、file_asset_version、file_asset_relation 已在初始 SQL 存在；当前申请上传意图是 application 专用。
 - product_image 已存在且 GET 可读；缺写接口，且需解决 product_image.storage_key 与 file_asset/version 双轨关系。
 - enterprise_membership 已存在；成员管理 API 初版已实现。当前只支持已注册且邮箱已验证账号的站内邀请，未支持外部邮件投递和未注册邮箱邀请。
-- ProductCreate 有嵌套型号/规格/MOQ/价格阶梯，ProductUpdate 只有基础字段更新，编辑 API 需补齐。
+- ProductCreate 有嵌套型号/规格/MOQ（MOQ-only；不含价格/价格档位），ProductUpdate 只有基础字段更新，编辑 API 需补齐。
 
 
 

@@ -49,7 +49,7 @@
 ### 规则
 - 搜索仅查询 NOMI 平台内部记录。
 - 后端必须先按目录可见性和当前成员权限过滤。
-- 搜索结果不能泄露未授权联系人、商业价格、文件或内部产能。
+- 搜索结果不能泄露未授权联系人、商业条款、文件或内部产能。
 - 搜索命中不自动建立合作关系。
 
 ### 验收
@@ -74,20 +74,19 @@
 - factory_relations（至少 1 个实际工厂关系）
 - models（可多个）
 - moqs（可多个）
-- price_tiers（可选；价格默认 private，可设 platform 或 selected_partners）
+- 产品中心为 MOQ-only：请求模型不包含任何价格/价格档位字段
 
 ### 型号、规格与 MOQ
 - ProductModel：model_code、model_name。
 - ProductVariant：variant_code、variant_name。
 - Specification：attribute_name、attribute_value、unit_code、sort_order。
 - MOQ：minimum_quantity、unit_code，支持 model_index/variant_index 关联具体型号或规格。
-- 价格阶梯：数量区间、币种、价格、计价单位、可见范围、有效期。
-- 页面必须让用户清楚看到 MOQ/价格关联到哪个型号/规格，避免把产品级与型号级 MOQ 混为一谈。
+- 页面必须让用户清楚看到 MOQ 关联到哪个型号/规格，避免把产品级与型号级 MOQ 混为一谈。
 
 ### 重要边界
 - 至少关联一个实际生产工厂。
 - 产品登记不是生产真实性认证。
-- 价格默认私有，披露需显式选择授权范围。
+- 产品中心为 MOQ-only，不收集、存储、展示或披露任何产品价格/价格档位。
 - 图片上传能力需单独核实；现有产品请求模型中不能仅凭产品图片字段推断上传接口已存在。
 
 ### 验收

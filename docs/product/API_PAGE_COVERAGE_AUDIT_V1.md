@@ -54,9 +54,9 @@
 - 每个型号下多个 variant。
 - 每个 variant 下灵活规格属性（attribute_name/value/unit_code）。
 - MOQ 可关联 model_index 与 variant_index，含数量、单位、备注。
-- 价格阶梯可关联型号/variant，含数量区间、币种、价格、披露范围和有效期。
+- 产品中心采用 MOQ-only 契约：请求模型不接受任何价格/币种/价格档位字段。
 
-重要差异：产品请求模型支持型号、规格、MOQ、价格阶梯；现已新增产品图片媒体 API，但图片上传暂时复用同企业 supplier_application 的附件上传和 clean 扫描流程。当前产品主 router 仍未发现产品删除路由。
+重要差异：产品请求模型支持型号、规格、MOQ（MOQ-only，不含价格/价格档位字段）；现已新增产品图片媒体 API，但图片上传暂时复用同企业 supplier_application 的附件上传和 clean 扫描流程。当前产品主 router 仍未发现产品删除路由。
 
 ### 2.3 工厂、设备与产能
 文件：`backend/app/api/workbench_factories.py`
@@ -128,7 +128,7 @@
 | 型号 | 已见 |
 | 规格参数名称/值/单位 | 已见 |
 | MOQ 数量/单位/型号/规格关联 | 已见，使用 model_index/variant_index |
-| 价格阶梯 | 已见，且有披露范围、币种、有效期 |
+| 价格/价格档位 | 不在产品 API 契约内（产品中心 MOQ-only；遗留表 `product_price_tier` 保留弃用） |
 | 产品图片 | `workbench_product_media.py` 已实现 clean asset 绑定、排序/主图、解绑和私有内容读取；上传复用申请附件链路 |
 | 设备名称/品牌/型号/数量/状态 | 已见 |
 | 设备购买年份 | 未见，符合不采集原则 |
@@ -217,7 +217,7 @@
 - 新增 `GET /workbench/partners/{target_enterprise_id}?enterprise_id=...`，要求当前企业有效成员。
 - 详情只返回目标企业目录授权字段：name、location、business_types、products 分别受 searchable_fields 控制；工厂名称/位置也按对应授权字段返回。
 - 目标企业撤回平台目录可见性后，只有既有收藏或有效合作关系的企业仍可打开内部记录，但公开名称、地区、业务类型、产品和工厂字段均隐藏。
-- 详情只返回产品名称与工厂名称/位置，不返回联系方式、联系人、非公开价格、文件或未授权字段。
+- 详情只返回产品名称与工厂名称/位置，不返回联系方式、联系人、商业条款、文件或未授权字段。
 - 前端企业搜索、伙伴收藏和合作关系均可打开统一详情抽屉；内部收藏备注可编辑。
 - 已增加集成测试覆盖公开详情、撤回披露、内部收藏记录保留与取消收藏后访问拒绝。
 
