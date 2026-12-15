@@ -51,8 +51,8 @@ Response `200`:
       "category_id": "uuid",
       "scheme_code": "NOMI",
       "scheme_version": "v1",
-      "category_code": "APPAREL",
-      "category_name": "服装",
+      "category_code": "N02",
+      "category_name": "服装与服饰",
       "parent_id": null,
       "description": null,
       "is_active": true,
@@ -124,8 +124,8 @@ Any active member may read. Withdrawn declarations are excluded by default.
       "capability_id": "uuid",
       "enterprise_id": "uuid",
       "category_id": "uuid",
-      "category_code": "APPAREL",
-      "category_name": "服装",
+      "category_code": "N02",
+      "category_name": "服装与服饰",
       "scheme_code": "NOMI",
       "scheme_version": "v1",
       "capability_scope": "self_performed",
@@ -241,8 +241,11 @@ repairs it.
 
 - No attribute template implementation (next slice).
 - No external taxonomy import (GS1/UNSPSC/ETIM).
-- No production category seed; Gate 1 taxonomy content approval is still
-  pending. Tests create their own categories.
+- No production category seed in this slice. The bounded NOMI v1 seed (18
+  top-level + 40 child nodes and 11 attribute templates) is operated through a
+  versioned manifest and a local/dev preview/apply CLI with SHA-256 checksum
+  verification and INSERT-only semantics; applying it to a production database
+  requires separate approval. Tests create their own categories.
 - No automatic product creation from capability declarations.
 - No writes to `factory_process_capability` or `factory_capacity_record`.
 - No change to upload-intent, scan, file asset/version or private read flows.
