@@ -1,7 +1,7 @@
 "use client";
 
 import { Alert, App as AntApp, Button, Descriptions, Input, Modal, Select, Spin, Tag, Typography } from "antd";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
 import { useAuth } from "@/components/auth-provider";
 import { isEnterpriseEditCurrent } from "@/lib/enterprise-profile-edit-context";
@@ -90,6 +90,8 @@ function emptyDraft(profile: EnterpriseProfile | null): ProfileDraft {
 export default function EnterpriseProfilePage() {
   const { selectedEnterpriseId, organizations } = useAuth();
   const { message } = AntApp.useApp();
+  const selectedEnterpriseIdRef = useRef(selectedEnterpriseId);
+  selectedEnterpriseIdRef.current = selectedEnterpriseId;
   const [reloadToken, setReloadToken] = useState(0);
   const [editOpen, setEditOpen] = useState(false);
   const [editEnterpriseId, setEditEnterpriseId] = useState<string | null>(null);
@@ -205,7 +207,7 @@ export default function EnterpriseProfilePage() {
         message.success("企业档案已保存");
       }
     } catch (reason) {
-      if (editEnterpriseId === selectedEnterpriseId) message.error(apiErrorMessage(reason));
+      if (editEnterpriseId === selectedEnterpriseIdRef.current) message.error(apiErrorMessage(reason));
     } finally {
       setBusy(false);
     }
