@@ -91,7 +91,6 @@ export default function EnterpriseProfilePage() {
   const { selectedEnterpriseId, organizations } = useAuth();
   const { message } = AntApp.useApp();
   const selectedEnterpriseIdRef = useRef(selectedEnterpriseId);
-  selectedEnterpriseIdRef.current = selectedEnterpriseId;
   const [reloadToken, setReloadToken] = useState(0);
   const [editOpen, setEditOpen] = useState(false);
   const [editEnterpriseId, setEditEnterpriseId] = useState<string | null>(null);
@@ -108,6 +107,10 @@ export default function EnterpriseProfilePage() {
   const canWrite = ["owner", "admin", "editor"].includes(organization?.membership_role || "viewer");
   const { loading, profile, error, canRetry } = enterpriseProfileView(loadState, selectedEnterpriseId);
   const editContextIsCurrent = isEnterpriseEditCurrent(editEnterpriseId, selectedEnterpriseId);
+
+  useEffect(() => {
+    selectedEnterpriseIdRef.current = selectedEnterpriseId;
+  }, [selectedEnterpriseId]);
 
   useEffect(() => {
     controller.activate();
