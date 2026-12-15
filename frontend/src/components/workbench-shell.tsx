@@ -23,6 +23,7 @@ import {
 import {
   AppstoreOutlined,
   FileOutlined,
+  IdcardOutlined,
   LogoutOutlined,
   MessageOutlined,
   SearchOutlined,
@@ -39,6 +40,7 @@ import { apiErrorMessage, apiFetch } from "@/lib/api";
 
 const navigation = [
   { key: "/workbench", icon: <AppstoreOutlined />, label: "工作台概览" },
+  { key: "/workbench/enterprise", icon: <IdcardOutlined />, label: "企业档案" },
   { key: "/workbench/products", icon: <UnorderedListOutlined />, label: "产品中心" },
   { key: "/workbench/files", icon: <FileOutlined />, label: "文件中心" },
   { key: "/workbench/search", icon: <SearchOutlined />, label: "工作台搜索" },
