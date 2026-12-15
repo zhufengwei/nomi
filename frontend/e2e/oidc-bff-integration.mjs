@@ -11,12 +11,18 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
+import { deflateSync } from "node:zlib";
 
 const BASE = process.env.NOMI_TEST_FRONTEND_URL || "http://127.0.0.1:3000";
+const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
+const PYTHON_BIN = process.env.NOMI_E2E_PYTHON || "python";
+const DISPATCH_SCRIPT = join(REPO_ROOT, "backend", "scripts", "dispatch_browser_e2e_scan.py");
 const OIDC_PORT = Number(process.env.OIDC_TEST_PORT || 19090);
 const OIDC_ISSUER = `http://127.0.0.1:${OIDC_PORT}/issuer`;
 const OIDC_AUDIENCE = "nomi-browser-e2e-client";
@@ -176,14 +182,32 @@ class CDP {
     this.socket = socket;
     this.nextId = 1;
     this.pending = new Map();
+    this.handlers = new Map();
     socket.addEventListener("message", (event) => {
       const message = JSON.parse(event.data);
-      if (!message.id || !this.pending.has(message.id)) return;
-      const pending = this.pending.get(message.id);
-      this.pending.delete(message.id);
-      if (message.error) pending.reject(new Error(JSON.stringify(message.error)));
-      else pending.resolve(message.result);
+      if (message.id && this.pending.has(message.id)) {
+        const pending = this.pending.get(message.id);
+        this.pending.delete(message.id);
+        if (message.error) pending.reject(new Error(JSON.stringify(message.error)));
+        else pending.resolve(message.result);
+        return;
+      }
+      if (!message.id && message.method) {
+        for (const handler of this.handlers.get(message.method) || []) {
+          try {
+            handler(message.params || {});
+          } catch (error) {
+            console.error(`CDP event handler failed for ${message.method}:`, error?.message || error);
+          }
+        }
+      }
     });
+  }
+
+  on(method, handler) {
+    const list = this.handlers.get(method) || [];
+    list.push(handler);
+    this.handlers.set(method, list);
   }
 
   static async connect(url) {
@@ -240,11 +264,13 @@ function seedBrowserEnterprise(accountId) {
       v_outsider_owner_id uuid;
       v_factory_id uuid;
       v_facility_id uuid;
+      v_application_id uuid;
     BEGIN
       CREATE TEMP TABLE browser_fixture_result (
         enterprise_id uuid,
         factory_id uuid,
-        outsider_enterprise_id uuid
+        outsider_enterprise_id uuid,
+        application_id uuid
       );
 
       INSERT INTO enterprise (legal_name, country_code)
@@ -296,15 +322,25 @@ function seedBrowserEnterprise(accountId) {
       INSERT INTO factory_profile_facility (factory_profile_id, facility_id, relation_type)
       VALUES (v_factory_id, v_facility_id, 'production_site');
 
+      -- Product image upload reuses the supplier-application attachment scan
+      -- channel and requires a draft/supplement_required application owned by
+      -- the enterprise. Seed only this editable application; upload, scan,
+      -- bind and product-image state are all created by the application/API.
+      INSERT INTO supplier_application
+        (applicant_account_id, application_kind, enterprise_id, status)
+      VALUES ('${accountId}'::uuid, 'new_supplier', v_enterprise_id, 'draft')
+      RETURNING id INTO v_application_id;
+
       INSERT INTO browser_fixture_result
-      VALUES (v_enterprise_id, v_factory_id, v_outsider_enterprise_id);
+      VALUES (v_enterprise_id, v_factory_id, v_outsider_enterprise_id, v_application_id);
     END
     $fixture$;
 
     SELECT json_build_object(
       'enterprise_id', enterprise_id::text,
       'factory_id', factory_id::text,
-      'outsider_enterprise_id', outsider_enterprise_id::text
+      'outsider_enterprise_id', outsider_enterprise_id::text,
+      'application_id', application_id::text
     )::text
     FROM browser_fixture_result;
   `; 
@@ -328,6 +364,170 @@ async function clickButtonText(cdp, text, scope) {
 async function fillInput(cdp, selector, value) {
   const expression = "(() => { const el = document.querySelector(" + JSON.stringify(selector) + "); if (!el) return false; const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set; if (!setter) return false; setter.call(el, " + JSON.stringify(value) + "); el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); el.blur(); return true; })()";
   assert(await cdp.evaluate(expression), "Could not fill input: " + selector);
+}
+
+function crc32(buffer) {
+  let crc = 0xffffffff;
+  for (const byte of buffer) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit += 1) {
+      crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length, 0);
+  const typeBuffer = Buffer.from(type, "ascii");
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([typeBuffer, data])), 0);
+  return Buffer.concat([length, typeBuffer, data, crc]);
+}
+
+function makePng(red, green, blue) {
+  const width = 3;
+  const height = 2;
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+  const rows = [];
+  for (let y = 0; y < height; y += 1) {
+    const row = Buffer.alloc(1 + width * 3);
+    for (let x = 0; x < width; x += 1) {
+      row[1 + x * 3] = red;
+      row[2 + x * 3] = green;
+      row[3 + x * 3] = blue;
+    }
+    rows.push(row);
+  }
+  return Buffer.concat([
+    signature,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(Buffer.concat(rows))),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function queryPsqlJson(sql) {
+  assert(process.env.PSQL_URL, "PSQL_URL is required for isolated media readback");
+  const output = execFileSync(
+    "psql",
+    [process.env.PSQL_URL, "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", sql],
+    { env: process.env, encoding: "utf8" },
+  ).trim();
+  assert(output, "PostgreSQL readback returned no row");
+  return JSON.parse(output);
+}
+
+function assertUuid(value, label) {
+  assert(/^[0-9a-f-]{36}$/i.test(String(value || "")), `Unexpected UUID for ${label}`);
+}
+
+function readMediaScanState(versionId) {
+  assertUuid(versionId, "file_asset_version_id");
+  return queryPsqlJson(`
+    SELECT json_build_object(
+      'attachment_status', a.attachment_status,
+      'scan_status', a.scan_status,
+      'verified_at_present', a.verified_at IS NOT NULL,
+      'attachment_sha256', a.sha256,
+      'job_status', j.status,
+      'job_verdict', j.verdict,
+      'job_failure_code', j.failure_code,
+      'job_provider_id', j.provider_id,
+      'job_callback_event_id_present', j.callback_event_id IS NOT NULL
+    )::text
+    FROM supplier_application_attachment a
+    LEFT JOIN LATERAL (
+      SELECT status, verdict, failure_code, provider_id, callback_event_id
+      FROM supplier_attachment_scan_job
+      WHERE attachment_id = a.id
+        AND file_asset_version_id = a.file_asset_version_id
+      ORDER BY attempt_number DESC, created_at DESC
+      LIMIT 1
+    ) j ON TRUE
+    WHERE a.file_asset_version_id = '${versionId}'::uuid
+    LIMIT 1
+  `);
+}
+
+function readProductMediaState(productId, enterpriseId) {
+  assertUuid(productId, "product_id");
+  assertUuid(enterpriseId, "enterprise_id");
+  return queryPsqlJson(`
+    SELECT json_build_object(
+      'image_count', (
+        SELECT count(*) FROM product_image
+        WHERE product_id = '${productId}'::uuid
+          AND enterprise_id = '${enterpriseId}'::uuid
+      ),
+      'images', COALESCE((
+        SELECT json_agg(json_build_object(
+          'image_id', pi.id::text,
+          'file_asset_id', pi.file_asset_id::text,
+          'file_asset_version_id', pi.file_asset_version_id::text,
+          'checksum_sha256', pi.checksum_sha256,
+          'caption', pi.caption,
+          'original_filename', pi.original_filename,
+          'version_sha256', fav.sha256
+        ) ORDER BY pi.sort_order, pi.created_at)
+        FROM product_image pi
+        JOIN file_asset_version fav
+          ON fav.id = pi.file_asset_version_id AND fav.file_asset_id = pi.file_asset_id
+        WHERE pi.product_id = '${productId}'::uuid
+          AND pi.enterprise_id = '${enterpriseId}'::uuid
+      ), '[]'::json)
+    )::text
+  `);
+}
+
+function dispatchTestScannerCallback(versionId, verdict) {
+  assertUuid(versionId, "file_asset_version_id");
+  const env = {
+    ...process.env,
+    NOMI_E2E_SCANNER_TEST_ONLY: "1",
+  };
+  if (!env.DATABASE_URL && process.env.API_DATABASE_URL) {
+    env.DATABASE_URL = process.env.API_DATABASE_URL;
+  }
+  const output = execFileSync(
+    PYTHON_BIN,
+    [DISPATCH_SCRIPT, "--version-id", versionId, "--verdict", verdict],
+    { cwd: REPO_ROOT, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+  ).trim();
+  assert(output, "Test scanner dispatcher returned no output");
+  return JSON.parse(output);
+}
+
+async function fillModalFieldByLabel(cdp, modalTitle, fieldLabel, value) {
+  const expression = "(() => { const visible = (item) => item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden'; const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => visible(item) && item.innerText.includes(" + JSON.stringify(modalTitle) + ")); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes(" + JSON.stringify(fieldLabel) + ")); const el = field?.querySelector('input:not([type=file]), textarea'); if (!el) return false; const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set; if (!setter) return false; setter.call(el, " + JSON.stringify(value) + "); el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); return true; })()";
+  assert(await cdp.evaluate(expression), `Could not fill modal field: ${modalTitle} / ${fieldLabel}`);
+}
+
+async function setModalFileInput(cdp, modalTitle, filePath) {
+  const marker = "nomi-e2e-" + randomBytes(6).toString("hex");
+  const marked = await cdp.evaluate(`(() => {
+    document.querySelectorAll('[data-nomi-e2e-file-input]').forEach((item) => item.removeAttribute('data-nomi-e2e-file-input'));
+    const visible = (item) => item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden';
+    const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => visible(item) && item.innerText.includes(${JSON.stringify(modalTitle)}));
+    const input = modal?.querySelector('input[type="file"]');
+    if (!input) return false;
+    input.setAttribute('data-nomi-e2e-file-input', ${JSON.stringify(marker)});
+    return true;
+  })()`);
+  assert(marked, `Upload file input not found in modal: ${modalTitle}`);
+  const { root } = await cdp.send("DOM.getDocument", { depth: -1 });
+  const { nodeId } = await cdp.send("DOM.querySelector", {
+    nodeId: root.nodeId,
+    selector: `input[data-nomi-e2e-file-input="${marker}"]`,
+  });
+  assert(nodeId, `CDP DOM node not found for file input in modal: ${modalTitle}`);
+  await cdp.send("DOM.setFileInputFiles", { files: [filePath], nodeId });
 }
 
 /**
@@ -398,8 +598,8 @@ async function installProductUpdateRecorder(cdp) {
   assert(installed, "Could not install product update diagnostics recorder");
 }
 
-async function chooseSelectOption(cdp, fieldLabel, optionText) {
-  const openExpression = "(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.getClientRects().length > 0 && item.innerText.includes('新建产品档案')); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes(" + JSON.stringify(fieldLabel) + ")); const select = field?.querySelector('.ant-select:not(.ant-select-disabled)'); if (!select) return false; const target = select.querySelector('.ant-select-content') || select; target.dispatchEvent(new MouseEvent('mousedown', {bubbles:true, cancelable:true, view:window})); target.click(); return true; })()";
+async function chooseSelectOption(cdp, fieldLabel, optionText, modalTitle = "新建产品档案") {
+  const openExpression = "(() => { const visible = (item) => item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden'; const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => visible(item) && item.innerText.includes(" + JSON.stringify(modalTitle) + ")); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes(" + JSON.stringify(fieldLabel) + ")); const select = field?.querySelector('.ant-select:not(.ant-select-disabled)'); if (!select) return false; const target = select.querySelector('.ant-select-content') || select.querySelector('.ant-select-selector') || select; target.dispatchEvent(new MouseEvent('mousedown', {bubbles:true, cancelable:true, view:window})); target.click(); return true; })()";
   const opened = await cdp.evaluate(openExpression);
   if (!opened) {
     const diagnostic = await cdp.evaluate("(() => { const modals = Array.from(document.querySelectorAll('.ant-modal')).map((item) => ({visible: item.getClientRects().length > 0, text: item.innerText.slice(0, 500), fields: Array.from(item.querySelectorAll('.invite-field')).map((field) => ({text: field.innerText, hasSelect: Boolean(field.querySelector('.ant-select-selector')), html: field.outerHTML.slice(0, 1200)}))})); return modals; })()");
@@ -423,6 +623,7 @@ async function main() {
   });
 
   const profile = mkdtempSync(join(tmpdir(), "nomi-oidc-browser-"));
+  let mediaDir;
   const chrome = spawn(chromePath, [
     "--headless=new",
     "--no-sandbox",
@@ -627,6 +828,339 @@ async function main() {
     assert(afterOutsiderUpdate?.modelCode === "BROWSER-MODEL-01" && afterOutsiderUpdate?.variantCode === "BROWSER-VARIANT-10" && afterOutsiderUpdate?.specValue === "10", "Model/variant/spec data changed after denied cross-enterprise update attempt");
     console.log("[browser] product UI CRUD, model/variant/spec persistence and cross-enterprise denial passed");
 
+    // --- Issue #52: real workbench UI file-picker upload + production scan callback E2E ---
+    // Primary actions are real DOM clicks and CDP DOM.setFileInputFiles on the
+    // rendered upload modal. DevTools Fetch interception pauses only the
+    // UI-issued POST .../images bind request so the test-only scanner provider
+    // can claim the production scan job and deliver a signed callback through
+    // the real FastAPI callback route before the UI's bind request is allowed
+    // to reach the backend. No test code calls the bind/upload API directly;
+    // all uploaded/scan/bind states are produced by the production API path.
+    const scannerProviderId = (process.env.SUPPLIER_SCANNER_PROVIDER_ID || "").trim();
+    assert(scannerProviderId && scannerProviderId.toLowerCase() !== "unavailable", "SUPPLIER_SCANNER_PROVIDER_ID must be configured for the media UI E2E");
+    mediaDir = mkdtempSync(join(tmpdir(), "nomi-media-ui-"));
+    const mediaFixtures = [
+      {
+        verdict: "clean",
+        fileName: "browser-clean.png",
+        caption: "UI-CLEAN-CAPTION",
+        bytes: makePng(220, 40, 40),
+        expectedMessage: null,
+      },
+      {
+        verdict: "error",
+        fileName: "browser-error.png",
+        caption: "UI-ERROR-CAPTION",
+        bytes: makePng(40, 80, 220),
+        expectedMessage: "无法确认图片的安全扫描状态",
+      },
+      {
+        verdict: "malicious",
+        fileName: "browser-malicious.png",
+        caption: "UI-MALICIOUS-CAPTION",
+        bytes: makePng(40, 200, 70),
+        expectedMessage: "图片已被安全扫描隔离",
+      },
+    ];
+    for (const fixture of mediaFixtures) {
+      fixture.path = join(mediaDir, fixture.fileName);
+      fixture.sha256 = createHash("sha256").update(fixture.bytes).digest("hex");
+      writeFileSync(fixture.path, fixture.bytes);
+    }
+    const cleanFixture = mediaFixtures[0];
+    const productImagesPath = `/api/backend/workbench/products/${product.product_id}/images`;
+    const uploadAttachmentPath = `/api/backend/supplier-applications/${seeded.application_id}/attachments`;
+    const uploadModalTitle = "上传产品图片";
+
+    const mediaNetwork = [];
+    cdp.on("Network.requestWillBeSent", ({ requestId, request }) => {
+      try {
+        const url = new URL(request.url);
+        if (url.pathname.startsWith("/api/backend/")) {
+          mediaNetwork.push({ requestId, method: request.method, path: url.pathname, status: null });
+        }
+      } catch {
+        // Ignore non-URL or browser-internal requests.
+      }
+    });
+    cdp.on("Network.responseReceived", ({ requestId, response }) => {
+      const record = mediaNetwork.find((item) => item.requestId === requestId);
+      if (record) record.status = response.status;
+    });
+
+    const pausedBinds = [];
+    cdp.on("Fetch.requestPaused", (params) => {
+      const request = params.request || {};
+      let pathname = "";
+      try {
+        pathname = new URL(request.url).pathname;
+      } catch {
+        pathname = "";
+      }
+      const isBind = request.method === "POST" && /^\/api\/backend\/workbench\/products\/[^/]+\/images$/.test(pathname);
+      if (!isBind) {
+        cdp.send("Fetch.continueRequest", { requestId: params.requestId }).catch(() => {});
+        return;
+      }
+      pausedBinds.push({
+        requestId: params.requestId,
+        method: request.method,
+        pathname,
+        postData: request.postData || "",
+      });
+    });
+    await cdp.send("DOM.enable");
+    await cdp.send("Fetch.enable", {
+      patterns: [{ urlPattern: "*api/backend/workbench/products/*/images*", requestStage: "Request" }],
+    });
+
+    async function uploadModalOpen() {
+      return cdp.evaluate(`(() => {
+        const visible = (item) => item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden';
+        return Array.from(document.querySelectorAll('.ant-modal')).some((item) => visible(item) && item.innerText.includes(${JSON.stringify(uploadModalTitle)}));
+      })()`);
+    }
+
+    async function ensureUploadModalOpen() {
+      if (await uploadModalOpen()) return;
+      await clickButtonText(cdp, "上传图片", ".ant-drawer");
+      await waitFor(async () => cdp.evaluate(`(() => {
+        const visible = (item) => item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden';
+        const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => visible(item) && item.innerText.includes(${JSON.stringify(uploadModalTitle)}));
+        const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes('关联供应商申请'));
+        return Boolean(field?.querySelector('.ant-select:not(.ant-select-disabled)'));
+      })()`), "upload product image modal with enabled application select");
+      const applicationLabel = `new_supplier · draft · ${seeded.application_id.slice(0, 8)}`;
+      await chooseSelectOption(cdp, "关联供应商申请", applicationLabel, uploadModalTitle);
+      await waitFor(async () => cdp.evaluate(`(() => {
+        const visible = (item) => item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden';
+        const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => visible(item) && item.innerText.includes(${JSON.stringify(uploadModalTitle)}));
+        return Boolean(modal && modal.innerText.includes(${JSON.stringify(seeded.application_id.slice(0, 8))}));
+      })()`), "supplier application selected in upload modal");
+    }
+
+    async function runUiMediaUpload(fixture) {
+      const networkStart = mediaNetwork.length;
+      await ensureUploadModalOpen();
+      await fillModalFieldByLabel(cdp, uploadModalTitle, "图片说明", fixture.caption);
+      await setModalFileInput(cdp, uploadModalTitle, fixture.path);
+      await waitFor(async () => cdp.evaluate(`(() => {
+        const visible = (item) => item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden';
+        const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => visible(item) && item.innerText.includes(${JSON.stringify(uploadModalTitle)}));
+        return Boolean(modal && modal.innerText.includes(${JSON.stringify(fixture.fileName)}));
+      })()`), `selected file name rendered for ${fixture.fileName}`);
+
+      const beforeUi = await cdp.evaluate(`(() => {
+        const visible = (item) => item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden';
+        const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => visible(item) && item.innerText.includes(${JSON.stringify(uploadModalTitle)}));
+        return {
+          modalOpen: Boolean(modal),
+          imageCount: document.querySelectorAll('.product-image-grid img').length,
+          itemCount: document.querySelectorAll('.product-image-grid .product-image-item').length,
+        };
+      })()`);
+      assert(beforeUi.modalOpen, "Upload modal was not visible before submitting");
+      await clickButtonText(cdp, "上传并绑定", ".ant-modal");
+
+      let paused;
+      try {
+        paused = await waitFor(async () => pausedBinds.shift() || null, "paused UI product image bind request", 20000);
+      } catch (error) {
+        const pageState = await cdp.evaluate(`(() => {
+          const visible = (item) => item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden';
+          const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => visible(item) && item.innerText.includes(${JSON.stringify(uploadModalTitle)}));
+          return {
+            modalOpen: Boolean(modal),
+            modalText: modal?.innerText?.slice(0, 1200) || null,
+            messages: Array.from(document.querySelectorAll('.ant-message-notice-content')).filter(visible).map((item) => item.innerText.slice(0, 200)),
+          };
+        })()`).catch(() => null);
+        throw new Error(error.message + "; media-upload diagnostic=" + JSON.stringify({ pageState, network: mediaNetwork.slice(networkStart).slice(-12) }));
+      }
+      assert(paused.pathname === productImagesPath, "Unexpected paused bind path: " + paused.pathname);
+      const bindPayload = JSON.parse(paused.postData || "{}");
+      const versionId = bindPayload.file_asset_version_id;
+      const assetId = bindPayload.file_asset_id;
+      assertUuid(versionId, "bind payload file_asset_version_id");
+      assertUuid(assetId, "bind payload file_asset_id");
+      assert(Number.isInteger(bindPayload.sort_order), "Bind payload missing sort_order");
+
+      await waitFor(async () => {
+        const slice = mediaNetwork.slice(networkStart);
+        const intent = slice.find((item) => item.method === "POST" && item.path === `${productImagesPath}/upload-intents`);
+        const upload = slice.find((item) => item.method === "POST" && item.path === uploadAttachmentPath);
+        return Boolean(intent?.status === 201 && upload?.status === 201);
+      }, "UI upload-intent and multipart upload HTTP 201", 10000);
+
+      const stateBefore = readMediaScanState(versionId);
+      assert(stateBefore.attachment_status === "pending_validation", `Expected pending_validation before callback, got ${stateBefore.attachment_status}`);
+      assert(stateBefore.scan_status === "pending", `Expected pending scan before callback, got ${stateBefore.scan_status}`);
+      assert(stateBefore.verified_at_present === false, "Attachment must not have verified_at before a clean callback");
+      assert(stateBefore.job_status === "queued", `Expected queued scan job before claim, got ${stateBefore.job_status}`);
+      assert(stateBefore.job_provider_id === scannerProviderId, "Scan job provider does not match the configured test scanner provider");
+      assert(stateBefore.attachment_sha256 === fixture.sha256, "Server-side attachment SHA-256 does not match the uploaded file");
+      assert(beforeUi.imageCount === (fixture.verdict === "clean" ? 0 : 1), "Unexpected product image count before clean callback");
+      const uiWhileBindPaused = await cdp.evaluate("document.querySelectorAll('.product-image-grid img').length");
+      assert(uiWhileBindPaused === beforeUi.imageCount, "Image became visible before the signed scan callback");
+
+      const dispatched = dispatchTestScannerCallback(versionId, fixture.verdict);
+      assert(dispatched.status === 200, `Signed scanner callback returned HTTP ${dispatched.status}`);
+      assert(dispatched.response?.accepted === true && dispatched.response?.duplicate === false, "Unexpected scanner callback response: " + JSON.stringify(dispatched.response));
+      assert(dispatched.response?.verdict === fixture.verdict, "Scanner callback verdict mismatch");
+      assert(dispatched.file_asset_version_id === versionId && dispatched.job_id, "Dispatcher target mismatch");
+
+      const stateAfter = readMediaScanState(versionId);
+      const expectedStates = {
+        clean: { attachment_status: "available", scan_status: "clean", verified_at_present: true, job_status: "clean", job_verdict: "clean", job_failure_code: null },
+        error: { attachment_status: "pending_validation", scan_status: "error", verified_at_present: false, job_status: "error", job_verdict: "error", job_failure_code: "e2e_simulated_error" },
+        malicious: { attachment_status: "quarantined", scan_status: "infected", verified_at_present: false, job_status: "infected", job_verdict: "malicious", job_failure_code: "e2e_simulated_malware" },
+      }[fixture.verdict];
+      for (const [key, expected] of Object.entries(expectedStates)) {
+        assert(stateAfter[key] === expected, `After ${fixture.verdict} callback expected ${key}=${expected}, got ${stateAfter[key]}`);
+      }
+      assert(stateAfter.job_callback_event_id_present === true, "Scan job did not record the signed callback event");
+      const uiAfterCallbackBeforeRelease = await cdp.evaluate("document.querySelectorAll('.product-image-grid img').length");
+      assert(uiAfterCallbackBeforeRelease === beforeUi.imageCount, "UI changed before the UI bind request was allowed to complete");
+
+      await cdp.send("Fetch.continueRequest", { requestId: paused.requestId });
+      const bindResponse = await waitFor(async () => {
+        const record = mediaNetwork.slice(networkStart).find((item) => item.method === "POST" && item.path === productImagesPath && item.status !== null);
+        return record || null;
+      }, `UI bind response for ${fixture.verdict}`, 10000);
+
+      if (fixture.verdict === "clean") {
+        assert(bindResponse.status === 201, `Clean UI bind expected HTTP 201, got ${bindResponse.status}`);
+        await waitFor(async () => !(await uploadModalOpen()), "upload modal closed after clean bind");
+        const rendered = await waitFor(async () => cdp.evaluate(`(() => {
+          const grid = document.querySelector('.product-image-grid');
+          const images = Array.from(grid?.querySelectorAll('img') || []);
+          if (images.length !== 1) return null;
+          const image = images[0];
+          if (!image.complete || image.naturalWidth <= 0) return null;
+          const item = image.closest('.product-image-item');
+          return {
+            count: images.length,
+            alt: image.alt,
+            naturalWidth: image.naturalWidth,
+            itemText: item?.innerText || '',
+            src: image.getAttribute('src') || '',
+          };
+        })()`), "clean image rendered in product UI", 15000);
+        assert(rendered.count === 1 && rendered.naturalWidth > 0, "Clean image did not render in product UI");
+        assert(rendered.alt === fixture.caption && rendered.itemText.includes(fixture.caption), "Clean image caption is not rendered in product UI");
+        assert(rendered.src.includes(`/images/`) && rendered.src.includes(`/content?enterprise_id=`), "Unexpected rendered product image source");
+
+        const contentCheck = await cdp.evaluate(`(async () => {
+          const response = await fetch(${JSON.stringify(rendered.src)}, {cache: 'no-store'});
+          const buffer = await response.arrayBuffer();
+          const digest = await crypto.subtle.digest('SHA-256', buffer);
+          const sha256 = Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, '0')).join('');
+          return {
+            status: response.status,
+            bytes: buffer.byteLength,
+            sha256,
+            contentType: response.headers.get('content-type'),
+            cacheControl: response.headers.get('cache-control'),
+          };
+        })()`);
+        assert(contentCheck.status === 200, `Rendered image content returned HTTP ${contentCheck.status}`);
+        assert(contentCheck.bytes === fixture.bytes.length, "Rendered image content byte length mismatch");
+        assert(contentCheck.sha256 === fixture.sha256, "Rendered image content SHA-256 mismatch");
+        assert(String(contentCheck.contentType || "").includes("image/png"), "Rendered image content-type mismatch");
+        assert(String(contentCheck.cacheControl || "").toLowerCase().includes("no-store"), "Product image content must be no-store");
+
+        const listReadback = await cdp.evaluate("(async () => { const r = await fetch(" + JSON.stringify(productImagesPath + "?enterprise_id=" + encodeURIComponent(seeded.enterprise_id)) + ", {cache:'no-store'}); return {status:r.status, body:await r.json()}; })()");
+        assert(listReadback.status === 200, `Product image list readback returned ${listReadback.status}`);
+        assert(Array.isArray(listReadback.body.items) && listReadback.body.items.length === 1, "Product image list readback expected exactly one image");
+        const listedImage = listReadback.body.items[0];
+        assert(listedImage.checksum_sha256 === fixture.sha256, "Product image list checksum does not match uploaded SHA-256");
+        assert(listedImage.caption === fixture.caption, "Product image list caption mismatch");
+        const cleanImageId = listedImage.image_id;
+        assertUuid(cleanImageId, "clean image_id");
+
+        const productMediaState = readProductMediaState(product.product_id, seeded.enterprise_id);
+        assert(productMediaState.image_count === 1 && productMediaState.images.length === 1, "PostgreSQL product_image readback expected exactly one row");
+        assert(productMediaState.images[0].image_id === cleanImageId, "PostgreSQL product image ID mismatch");
+        assert(productMediaState.images[0].checksum_sha256 === fixture.sha256 && productMediaState.images[0].version_sha256 === fixture.sha256, "PostgreSQL checksum/version SHA-256 mismatch");
+        assert(productMediaState.images[0].caption === fixture.caption, "PostgreSQL image caption mismatch");
+
+        const cleanNetwork = mediaNetwork.slice(networkStart);
+        assert(cleanNetwork.some((item) => item.method === "POST" && item.path === `${productImagesPath}/upload-intents` && item.status === 201), "UI upload-intent HTTP 201 was not observed");
+        assert(cleanNetwork.some((item) => item.method === "POST" && item.path === uploadAttachmentPath && item.status === 201), "UI multipart upload HTTP 201 was not observed");
+        assert(cleanNetwork.some((item) => item.method === "POST" && item.path === productImagesPath && item.status === 201), "UI clean bind HTTP 201 was not observed");
+        console.log("[browser] clean UI upload -> scan callback -> render/checksum verified", JSON.stringify({ imageId: cleanImageId, sha256: fixture.sha256, contentType: contentCheck.contentType }));
+        return { verdict: fixture.verdict, versionId, assetId, imageId: cleanImageId, attachmentStatus: stateAfter.attachment_status, scanStatus: stateAfter.scan_status, jobStatus: stateAfter.job_status, checksumVerified: true };
+      }
+
+      assert(bindResponse.status === 409, `Negative ${fixture.verdict} UI bind expected HTTP 409, got ${bindResponse.status}`);
+      try {
+        await waitFor(async () => cdp.evaluate(`Array.from(document.querySelectorAll('.ant-message-notice')).some((item) => item.getClientRects().length > 0 && item.innerText.includes(${JSON.stringify(fixture.expectedMessage)}))`), `UI negative scan message for ${fixture.verdict}`, 8000);
+      } catch (error) {
+        const messageDiagnostic = await cdp.evaluate(`(() => {
+          const visible = (item) => item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden';
+          const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => visible(item) && item.innerText.includes(${JSON.stringify(uploadModalTitle)}));
+          return {
+            messages: Array.from(document.querySelectorAll('.ant-message-notice, .ant-message')).map((item) => ({cls: item.className, text: item.innerText.slice(0, 300)})),
+            modalText: modal?.innerText?.slice(0, 1000) || null,
+          };
+        })()`);
+        throw new Error(error.message + "; negative-message diagnostic=" + JSON.stringify(messageDiagnostic));
+      }
+      const negativeUi = await cdp.evaluate(`(() => {
+        const visible = (item) => item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden';
+        const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => visible(item) && item.innerText.includes(${JSON.stringify(uploadModalTitle)}));
+        const grid = document.querySelector('.product-image-grid');
+        return {
+          modalOpen: Boolean(modal),
+          imageCount: document.querySelectorAll('.product-image-grid img').length,
+          itemCount: document.querySelectorAll('.product-image-grid .product-image-item').length,
+          gridText: grid?.innerText || '',
+        };
+      })()`);
+      assert(negativeUi.modalOpen, "Upload modal should remain open after a negative scan bind failure");
+      assert(negativeUi.imageCount === 1 && negativeUi.itemCount === 1, "Negative verdict image must not render in the product UI");
+      assert(!negativeUi.gridText.includes(fixture.caption) && !negativeUi.gridText.includes(fixture.fileName), "Negative verdict image caption/filename leaked into the product UI grid");
+      const productMediaState = readProductMediaState(product.product_id, seeded.enterprise_id);
+      assert(productMediaState.image_count === 1 && productMediaState.images.length === 1, "Negative verdict image was persisted as a product_image");
+      assert(productMediaState.images[0].checksum_sha256 === cleanFixture.sha256, "Clean product image changed after negative verdict attempt");
+      console.log("[browser] negative UI scan path verified", JSON.stringify({ verdict: fixture.verdict, bindStatus: bindResponse.status, attachmentStatus: stateAfter.attachment_status, scanStatus: stateAfter.scan_status, renderedImages: negativeUi.imageCount }));
+      return { verdict: fixture.verdict, versionId, assetId, bindStatus: bindResponse.status, attachmentStatus: stateAfter.attachment_status, scanStatus: stateAfter.scan_status, jobStatus: stateAfter.job_status, renderedImages: negativeUi.imageCount };
+    }
+
+    const mediaEvidence = [];
+    for (const fixture of mediaFixtures) {
+      mediaEvidence.push(await runUiMediaUpload(fixture));
+    }
+    const cleanEvidence = mediaEvidence[0];
+    const cleanImageId = cleanEvidence.imageId;
+    assertUuid(cleanImageId, "cleanImageId");
+
+    const crossEnterpriseMedia = await cdp.evaluate(`(async () => {
+      const base = ${JSON.stringify(productImagesPath)};
+      const query = "?enterprise_id=" + encodeURIComponent(${JSON.stringify(seeded.outsider_enterprise_id)});
+      const list = await fetch(base + query, {cache: "no-store"});
+      const content = await fetch(base + "/" + ${JSON.stringify(cleanImageId)} + "/content" + query, {cache: "no-store"});
+      const intent = await fetch(base + "/upload-intents", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          enterprise_id: ${JSON.stringify(seeded.outsider_enterprise_id)},
+          application_id: ${JSON.stringify(seeded.application_id)},
+          filename: "outsider.png",
+          mime_type: "image/png",
+          size_bytes: ${cleanFixture.bytes.length},
+        }),
+      });
+      return { list: list.status, content: content.status, intent: intent.status };
+    })()`);
+    assert([403, 404].includes(crossEnterpriseMedia.list), `Cross-enterprise viewer product image list should be denied, got ${crossEnterpriseMedia.list}`);
+    assert([403, 404].includes(crossEnterpriseMedia.content), `Cross-enterprise viewer product image content should be denied, got ${crossEnterpriseMedia.content}`);
+    assert([403, 404].includes(crossEnterpriseMedia.intent), `Cross-enterprise viewer product image upload-intent should be denied, got ${crossEnterpriseMedia.intent}`);
+    const finalProductMediaState = readProductMediaState(product.product_id, seeded.enterprise_id);
+    assert(finalProductMediaState.image_count === 1 && finalProductMediaState.images.length === 1, "Product image state changed after denied cross-enterprise media attempts");
+    await cdp.send("Fetch.disable");
+    console.log("[browser] product workbench media UI upload/scan/checksum and negative paths passed");
+
     const cookies = await cdp.send("Network.getAllCookies");
     const tokenCookie = cookies.cookies.find((cookie) => cookie.name === "nomi_id_token");
     assert(tokenCookie?.httpOnly === true, "ID token cookie is not HttpOnly");
@@ -648,8 +1182,14 @@ async function main() {
         "browser updates product basics without losing saved model specifications",
         "cross-enterprise product list and detail requests are denied",
         "cross-enterprise product update request is denied and leaves product unchanged",
+        "real product workbench modal file input uploads clean image via UI upload-intent/multipart; image stays hidden until production dispatcher claim and signed scan callback before UI bind renders it",
+        "rendered clean product image content is readable through BFF and matches server-side SHA-256 checksum",
+        "real product workbench modal file input uploads error and malicious verdict images via UI; both remain unbound/not rendered and display server scan failure messages",
+        "cross-enterprise viewer is denied product image list, content and upload-intent requests",
       ],
       accountEmail: session.body.account.email,
+      mediaUiEvidence: mediaEvidence,
+      mediaCrossEnterpriseStatus: crossEnterpriseMedia,
       organizationCount: organizations.body.items.length,
     }, null, 2));
   } finally {
@@ -666,6 +1206,13 @@ async function main() {
       rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
     } catch (cleanupError) {
       console.warn("Browser profile cleanup warning:", cleanupError?.message || cleanupError);
+    }
+    if (mediaDir) {
+      try {
+        rmSync(mediaDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 });
+      } catch (cleanupError) {
+        console.warn("Media fixture cleanup warning:", cleanupError?.message || cleanupError);
+      }
     }
   }
 }
