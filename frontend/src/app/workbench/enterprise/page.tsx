@@ -1,7 +1,7 @@
 "use client";
 
 import { Alert, App as AntApp, Button, Descriptions, Input, Modal, Select, Spin, Tag, Typography } from "antd";
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
 import { useAuth } from "@/components/auth-provider";
 import { isEnterpriseEditCurrent } from "@/lib/enterprise-profile-edit-context";
@@ -108,7 +108,7 @@ export default function EnterpriseProfilePage() {
   const { loading, profile, error, canRetry } = enterpriseProfileView(loadState, selectedEnterpriseId);
   const editContextIsCurrent = isEnterpriseEditCurrent(editEnterpriseId, selectedEnterpriseId);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     selectedEnterpriseIdRef.current = selectedEnterpriseId;
   }, [selectedEnterpriseId]);
 
@@ -204,7 +204,7 @@ export default function EnterpriseProfilePage() {
           expected_updated_at: profile.updated_at || null,
         }),
       });
-      if (controller.updateProfile(enterpriseId, saved)) {
+      if (selectedEnterpriseIdRef.current === enterpriseId && controller.updateProfile(enterpriseId, saved)) {
         setEditOpen(false);
         setEditEnterpriseId(null);
         message.success("企业档案已保存");
