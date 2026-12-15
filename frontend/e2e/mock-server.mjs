@@ -77,7 +77,6 @@ const PRODUCTS = { items: [{
   model_count: 1,
   image_count: 0,
   moq_count: 0,
-  price_tier_count: 0,
   updated_at: "2026-12-12T03:00:00Z",
 }]};
 const PRODUCT_DETAIL = {
@@ -104,7 +103,6 @@ const PRODUCT_DETAIL = {
     }],
   }],
   moqs: [{ moq_id: "moq-1", model_id: "model-1", variant_id: null, minimum_quantity: 500, unit_code: "pcs", note: "外销整柜" }],
-  price_tiers: [],
   images: [],
 };
 
@@ -488,7 +486,7 @@ const server = createServer(async (req, res) => {
     const keptModel = (body.models || []).some((model) => model.model_id === "model-1");
     if (!keptModel) {
       return json(res, 409, {
-        detail: "A model referenced by group production, images, MOQ or price tiers cannot be removed",
+        detail: "A model referenced by group production, images or MOQ cannot be removed",
       });
     }
     if (body.expected_configuration_version != null && body.expected_configuration_version !== STATE.configurationVersion) {
