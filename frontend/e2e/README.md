@@ -110,3 +110,39 @@ S11 对 5 个视口逐个跑。每轮先 `POST /__reset` 再重新导航，避�
 - 属性模板在**正式分类数据**下的继承与版本（mock 只给 `N06-02-01` 配了一份模板）
 - 工艺路线持久化：PR #19/#21/#22 均无工序字段或端点，界面显式标注「暂不支持」并禁用编辑，本轮不伪造保存
 - 上传后的安全扫描状态机、大文件与异常 MIME
+
+---
+
+## 真实链路：OIDC → Next.js BFF → FastAPI → PostgreSQL 产品工作台媒体 UI E2E
+
+脚本：`e2e/oidc-bff-integration.mjs`（CI job：`.github/workflows/oidc-browser-integration.yml` 的 `oidc-browser`）。它连接真实的生产构建 Next.js、真实 FastAPI、真实 PostgreSQL 16 与真实 Chromium，不是 mock E2E。
+
+- 自动化真实产品工作台页面：DOM 点击「上传图片」→ 打开渲染的「上传产品图片」弹窗 → Ant Design Select 选择供应商草稿申请 → CDP `DOM.setFileInputFiles` 向真实 `<input type="file">` 设置图片 → 点击「上传并绑定」。
+- UI 自身调用 `/api/backend/...` 的 `upload-intents`、multipart `attachments` 与 `images` 绑定请求；测试不直接调用这些 BFF API 作为主要动作。测试使用 CDP DevTools Fetch 拦截**暂停 UI 发出的 `POST .../images` 绑定请求**，在暂停期间通过 `backend/scripts/dispatch_browser_e2e_scan.py` 执行生产 `claim_scan_jobs` 并向真实生产扫描回调路由发送签名回调；之后才放行 UI 绑定请求，以确定性验证「clean 图片仅在签名扫描回调成功后出现」。
+- 断言：clean 路径上传前/回调后但绑定放行前 UI 均不显示图片，绑定 201 后渲染 `<img>` 且 naturalWidth>0；页面读取的图片内容 SHA-256 与上传文件、后端 `product_image.checksum_sha256`/`file_asset_version.sha256` 一致。error 与 malicious 路径均经 UI 文件选择器上传，经真实生产回调后绑定返回 409、弹窗保留、UI 不渲染任何负向图片、只保留 clean 图片且页面显示对应扫描失败提示。保留并扩展跨企业 viewer 拒绝断言（产品图片 list/content/upload-intent）。
+- 隔离数据准备仅通过 `PSQL_URL` 插入测试企业/工厂/账号成员与一份 `draft` 供应商申请；所有上传、扫描、绑定、`product_image`、checksum 状态均由生产 API/回调产生，测试仅用 `psql` 做只读断言，**不作任何 SQL 状态伪造**。
+
+本地复跑所需环境变量（CI 中由 workflow 提供）：
+
+```bash
+# FastAPI 需使用隔离 PG16 并开启 test-only scanner provider：
+OIDC_ISSUER=http://127.0.0.1:19090/issuer \
+OIDC_AUDIENCE=nomi-browser-e2e-client \
+OIDC_JWKS_URL=http://127.0.0.1:19090/.well-known/jwks.json \
+OIDC_PROVIDER_ID=nomi_browser_ci \
+SUPPLIER_SCANNER_PROVIDER_ID=nomi_browser_ci_scanner \
+SUPPLIER_SCANNER_WEBHOOK_SECRET=<32+字节本地测试 secret> \
+DATABASE_URL=postgresql+asyncpg://... \
+uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+```bash
+PSQL_URL=postgresql://... API_DATABASE_URL=postgresql+asyncpg://... \
+SUPPLIER_SCANNER_PROVIDER_ID=nomi_browser_ci_scanner \
+SUPPLIER_SCANNER_WEBHOOK_SECRET=<同一测试 secret> \
+NOMI_SCANNER_CALLBACK_BASE_URL=http://127.0.0.1:8000/api/v1/internal/scanner \
+OIDC_TEST_PORT=19090 NOMI_TEST_FRONTEND_URL=http://localhost:3000 \
+CHROME_PATH=<chromium/chrome> node frontend/e2e/oidc-bff-integration.mjs
+```
+
+测试脚本只接受本地 loopback 地址与显式 `NOMI_E2E_SCANNER_TEST_ONLY=1`（Node 调用 dispatcher 时自动设置），不会连接生产或打印 cookie/token/secret。

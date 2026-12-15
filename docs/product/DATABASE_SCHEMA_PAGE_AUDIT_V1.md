@@ -13,7 +13,7 @@
 2. **通用文件资产基础表已存在**：file_asset、file_asset_version、file_asset_relation 已在初始 SQL 中创建；产品媒体初版复用申请附件上传与扫描，但通用文件中心的上传/对象授权/版本/安全下载 API 仍缺。
 3. **产品图片表已存在**：product_image 有产品/型号/variant 关联、storage_key、caption、sort_order、is_primary。已新增产品媒体 API，以 file_asset_version.storage_key 作为产品图片 storage_key，并通过 file_asset_relation 建立 product 关系；仍需旧图片存量迁移与统一文件中心设计。
 4. **企业成员关系表已存在**：enterprise_membership 已由成员管理 API 复用；一期邀请限已注册且邮箱已验证的账号，通过 membership_status='invited' 站内接受/拒绝，不新增 token 表。
-5. **产品编辑 API 已补初版**：新增 structure 与 commercial-terms 两个版本保护接口，支持稳定子对象 ID 和引用保护；产品图片另有媒体 API。
+5. **产品编辑 API 已补初版**：新增 structure 与 commercial-terms 两个版本保护接口，支持稳定子对象 ID 和引用保护；commercial-terms 仅维护 MOQ（产品中心 MOQ-only，不暴露价格/价格档位）；产品图片另有媒体 API。
 
 ## 2. 生产拼单现有表（0013_group_production）
 
@@ -79,12 +79,14 @@ enterprise_membership 已存在：
 
 ## 5. 产品目录编辑能力差异
 
-- ProductCreate 接受 models/variants/specifications/moqs/price_tiers。
+- ProductCreate 接受 models/variants/specifications/moqs（MOQ-only；不包含价格/价格档位字段）。
 - ProductUpdate 当前只接收 enterprise_id、product_name、category_name、description、material、brand_name。
-- 当前 PUT 更新 product 基础字段并替换分类关联；未见更新型号、规格、MOQ、价格阶梯的事务逻辑。
+- 当前 PUT 更新 product 基础字段并替换分类关联；未见更新型号、规格、MOQ 的事务逻辑。
 - 产品 GET 返回图片元数据；图片写接口未发现。
 
 因此产品编辑页应拆分“已支持基础字段更新”和“子对象/图片编辑待 API”两类，不应呈现会静默丢失或无法保存的假编辑控件。
+
+产品中心契约现为 MOQ-only：0011 迁移遗留的 `product_price_tier` 表保留弃用，不通过产品 API 读写，不新增迁移或 DROP；历史价格档位引用仍会阻止删除对应 model/variant（受控 409）。
 
 ## 6. 下一步代码开发前置检查
 
@@ -92,6 +94,6 @@ enterprise_membership 已存在：
 2. 拼单：基于四张现有表实现 API 和状态机；先写状态迁移/租户归属/参与方隔离测试。
 3. 文件中心：基于现有 file_asset 表实现通用上传意图与授权绑定；确认对象存储 provider 与扫描器生产配置。
 4. 成员管理：基于 enterprise_membership 实现成员查询和角色管理；补邀请 token 生命周期。
-5. 产品编辑：设计模型/variant/spec/MOQ/price tier 的完整替换或差异更新策略，需明确 ID 稳定性、删除限制和并发版本保护。
+5. 产品编辑：设计模型/variant/spec/MOQ 的完整替换或差异更新策略，需明确 ID 稳定性、删除限制和并发版本保护。
 
 **结论：本轮应优先补 API 与服务逻辑，而不是先新增数据库实体。任何需要改表的工作必须先证明现有结构无法满足，再提出独立、向前兼容的 Alembic migration。**

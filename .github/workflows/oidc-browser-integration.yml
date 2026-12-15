@@ -47,6 +47,10 @@ jobs:
       OIDC_TEST_CLIENT_ID: nomi-browser-e2e-client
       OIDC_TEST_JWKS_URL: http://127.0.0.1:19090/.well-known/jwks.json
       OIDC_TEST_PROVIDER_ID: nomi_browser_ci
+      # Test-only scanner provider used by the isolated media UI E2E. The
+      # matching secret is a local/test-only value, never a production secret.
+      SUPPLIER_SCANNER_PROVIDER_ID: nomi_browser_ci_scanner
+      SUPPLIER_SCANNER_WEBHOOK_SECRET: nomi_browser_ci_scanner_test_only_webhook_secret_2026
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -134,11 +138,12 @@ jobs:
           done
           cat /tmp/nomi-next.log
           exit 1
-      - name: Run real browser OIDC -> Next BFF -> FastAPI -> PostgreSQL scenario
+      - name: Run real browser OIDC -> Next BFF -> FastAPI -> PostgreSQL + product workbench media UI scan-callback E2E
         env:
           OIDC_TEST_PORT: "19090"
           NOMI_TEST_FRONTEND_URL: http://localhost:3000
           CHROME_PATH: ${{ steps.chrome.outputs.chrome-path }}
+          NOMI_E2E_PYTHON: python
         run: node frontend/e2e/oidc-bff-integration.mjs
       - name: Verify browser identity was persisted in PostgreSQL
         run: |
