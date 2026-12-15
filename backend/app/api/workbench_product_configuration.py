@@ -249,6 +249,7 @@ async def _variant_has_references(session: AsyncSession, variant_id: UUID) -> bo
                 EXISTS (SELECT 1 FROM group_production WHERE variant_id = :variant_id)
                 OR EXISTS (SELECT 1 FROM product_image WHERE variant_id = :variant_id)
                 OR EXISTS (SELECT 1 FROM product_moq WHERE variant_id = :variant_id)
+                OR EXISTS (SELECT 1 FROM product_price_tier WHERE variant_id = :variant_id)
             """
         ),
         {"variant_id": variant_id},
@@ -264,6 +265,7 @@ async def _model_has_references(session: AsyncSession, model_id: UUID) -> bool:
                 EXISTS (SELECT 1 FROM group_production WHERE model_id = :model_id)
                 OR EXISTS (SELECT 1 FROM product_image WHERE model_id = :model_id)
                 OR EXISTS (SELECT 1 FROM product_moq WHERE model_id = :model_id)
+                OR EXISTS (SELECT 1 FROM product_price_tier WHERE model_id = :model_id)
             """
         ),
         {"model_id": model_id},
@@ -279,7 +281,7 @@ async def _delete_variant_if_unreferenced(
     if await _variant_has_references(session, variant_id):
         raise HTTPException(
             status_code=409,
-            detail="A variant referenced by group production, images or MOQ cannot be removed",
+            detail="A variant referenced by group production, images, MOQ or legacy price-tier records cannot be removed",
         )
     await session.execute(
         text("DELETE FROM product_variant_specification WHERE variant_id = :variant_id"),
@@ -475,7 +477,7 @@ async def update_product_structure(
             if await _model_has_references(session, removed_model_id):
                 raise HTTPException(
                     status_code=409,
-                    detail="A model referenced by group production, images or MOQ cannot be removed",
+                    detail="A model referenced by group production, images, MOQ or legacy price-tier records cannot be removed",
                 )
             variants_result = await session.execute(
                 text("SELECT id FROM product_variant WHERE model_id = :model_id"),
