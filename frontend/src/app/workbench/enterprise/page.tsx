@@ -1,14 +1,12 @@
 "use client";
 
 import { Alert, App as AntApp, Button, Descriptions, Input, Modal, Select, Spin, Tag, Typography } from "antd";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
 import { useAuth } from "@/components/auth-provider";
 import {
   EnterpriseProfileRequestController,
   enterpriseProfileView,
-  initialEnterpriseProfileLoadState,
-  type EnterpriseProfileLoadState,
 } from "@/lib/enterprise-profile-request";
 
 interface EnterpriseProfile {
@@ -96,8 +94,10 @@ export default function EnterpriseProfilePage() {
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState<ProfileDraft>(emptyDraft(null));
   const [controller] = useState(() => new EnterpriseProfileRequestController<EnterpriseProfile>());
-  const [loadState, setLoadState] = useState<EnterpriseProfileLoadState<EnterpriseProfile>>(
-    initialEnterpriseProfileLoadState<EnterpriseProfile>(),
+  const loadState = useSyncExternalStore(
+    controller.subscribe,
+    controller.getState,
+    controller.getState,
   );
 
   const organization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
@@ -122,26 +122,17 @@ export default function EnterpriseProfilePage() {
       { signal: abort.signal },
     )
       .then((data) => {
-        if (!controller.succeed(token, data)) return;
-        setLoadState(controller.getState());
+        controller.succeed(token, data);
       })
       .catch((reason: unknown) => {
         if (abort.signal.aborted) return;
-        if (!controller.fail(token, apiErrorMessage(reason))) return;
-        setLoadState(controller.getState());
+        controller.fail(token, apiErrorMessage(reason));
       });
     return () => { abort.abort(); };
   }, [selectedEnterpriseId, reloadToken, controller]);
 
   function retryLoad() {
     if (!selectedEnterpriseId) return;
-    setLoadState((current) => ({
-      enterpriseId: selectedEnterpriseId,
-      status: "loading",
-      profile: null,
-      error: "",
-      attempt: current.attempt,
-    }));
     setReloadToken((value) => value + 1);
   }
 
@@ -196,7 +187,6 @@ export default function EnterpriseProfilePage() {
         }),
       });
       if (controller.updateProfile(enterpriseId, saved)) {
-        setLoadState(controller.getState());
         setEditOpen(false);
         message.success("企业档案已保存");
       }

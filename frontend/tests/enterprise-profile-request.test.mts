@@ -168,3 +168,135 @@ test("save result only updates the currently loaded enterprise", () => {
   assert.equal(controller.updateProfile("B", profileB), false);
   assert.equal(enterpriseProfileView(controller.getState(), "A").profile?.legal_name, "Alpha Saved");
 });
+
+test("clearing selection publishes idle immediately and reselecting A publishes loading before the new request resolves", () => {
+  const controller = new EnterpriseProfileRequestController<Profile>();
+  const snapshots: Array<ReturnType<typeof controller.getState>> = [];
+  const unsubscribe = controller.subscribe(() => snapshots.push(controller.getState()));
+
+  const firstA = controller.start("A");
+  assert.ok(firstA);
+  assert.equal(controller.succeed(firstA, profileA), true);
+
+  // Selection cleared: reset must publish idle synchronously so React cannot keep A/loaded.
+  controller.reset();
+  assert.equal(controller.getState().profile, null);
+  assert.equal(controller.getState().status, "idle");
+  assert.equal(snapshots.at(-1)?.status, "idle");
+  assert.deepEqual(enterpriseProfileView(controller.getState(), "A"), {
+    loading: true,
+    profile: null,
+    error: "",
+    canRetry: false,
+  });
+
+  // Re-select A: start publishes the new loading attempt synchronously, before any response.
+  const secondA = controller.start("A");
+  assert.ok(secondA);
+  assert.notEqual(secondA.attempt, firstA.attempt);
+  assert.equal(snapshots.at(-1)?.enterpriseId, "A");
+  assert.equal(snapshots.at(-1)?.status, "loading");
+  assert.equal(snapshots.at(-1)?.profile, null);
+  assert.equal(snapshots.at(-1)?.attempt, secondA.attempt);
+  assert.deepEqual(enterpriseProfileView(controller.getState(), "A"), {
+    loading: true,
+    profile: null,
+    error: "",
+    canRetry: false,
+  });
+
+  // Old A response from the previous selection/attempt is stale; only the fresh response renders.
+  assert.equal(controller.succeed(firstA, profileA), false);
+  assert.equal(enterpriseProfileView(controller.getState(), "A").profile, null);
+  assert.equal(controller.succeed(secondA, { ...profileA, legal_name: "Alpha Re-selected" }), true);
+  assert.equal(enterpriseProfileView(controller.getState(), "A").profile?.legal_name, "Alpha Re-selected");
+
+  unsubscribe();
+  const publishedBeforeUnsubscribe = snapshots.length;
+  controller.reset();
+  assert.equal(snapshots.length, publishedBeforeUnsubscribe);
+});
+
+test("A → B → A ignores delayed old A and B responses and never renders the old A profile", () => {
+  const controller = new EnterpriseProfileRequestController<Profile>();
+  const oldA = controller.start("A");
+  assert.ok(oldA);
+  assert.equal(controller.succeed(oldA, profileA), true);
+
+  // Switch A → B; B request starts and is still pending when switching back to A.
+  const pendingB = controller.start("B");
+  assert.ok(pendingB);
+  const loadingB = enterpriseProfileView(controller.getState(), "B");
+  assert.deepEqual(loadingB, { loading: true, profile: null, error: "", canRetry: false });
+
+  const newA = controller.start("A");
+  assert.ok(newA);
+  assert.notEqual(newA.attempt, oldA.attempt);
+  assert.deepEqual(enterpriseProfileView(controller.getState(), "A"), {
+    loading: true,
+    profile: null,
+    error: "",
+    canRetry: false,
+  });
+
+  // Delayed old A and pending B responses/errors are stale and must not overwrite the new A loading state.
+  assert.equal(controller.succeed(oldA, profileA), false);
+  assert.equal(controller.fail(pendingB, "B failed late"), false);
+  assert.equal(controller.succeed(pendingB, profileB), false);
+  assert.deepEqual(enterpriseProfileView(controller.getState(), "A"), {
+    loading: true,
+    profile: null,
+    error: "",
+    canRetry: false,
+  });
+
+  // Fresh A response reflects the current membership/profile state after reselection.
+  assert.equal(controller.succeed(newA, { ...profileA, legal_name: "Alpha Post-Permission Change" }), true);
+  assert.deepEqual(enterpriseProfileView(controller.getState(), "A"), {
+    loading: false,
+    profile: { ...profileA, legal_name: "Alpha Post-Permission Change" },
+    error: "",
+    canRetry: false,
+  });
+});
+
+test("A → loaded B → A hides the previously loaded A profile while the new A request is pending", () => {
+  const controller = new EnterpriseProfileRequestController<Profile>();
+  const oldA = controller.start("A");
+  assert.ok(oldA);
+  assert.equal(controller.succeed(oldA, profileA), true);
+
+  const tokenB = controller.start("B");
+  assert.ok(tokenB);
+  assert.equal(controller.succeed(tokenB, profileB), true);
+  assert.equal(enterpriseProfileView(controller.getState(), "B").profile?.legal_name, "Beta Co");
+
+  // Re-select A: B start already cleared the old A profile from the store; new A starts loading.
+  const newA = controller.start("A");
+  assert.ok(newA);
+  assert.deepEqual(enterpriseProfileView(controller.getState(), "A"), {
+    loading: true,
+    profile: null,
+    error: "",
+    canRetry: false,
+  });
+
+  // A delayed B success/failure and the original A token must not resurrect old data or errors.
+  assert.equal(controller.succeed(tokenB, profileB), false);
+  assert.equal(controller.fail(tokenB, "B late failure"), false);
+  assert.equal(controller.succeed(oldA, profileA), false);
+  assert.deepEqual(enterpriseProfileView(controller.getState(), "A"), {
+    loading: true,
+    profile: null,
+    error: "",
+    canRetry: false,
+  });
+
+  assert.equal(controller.fail(newA, "A reload failed"), true);
+  assert.deepEqual(enterpriseProfileView(controller.getState(), "A"), {
+    loading: false,
+    profile: null,
+    error: "A reload failed",
+    canRetry: true,
+  });
+});

@@ -57,19 +57,30 @@ export function enterpriseProfileView<T>(
  */
 export class EnterpriseProfileRequestController<T> {
   private state: EnterpriseProfileLoadState<T> = initialEnterpriseProfileLoadState<T>();
+  private sequence = 0;
   private disposed = false;
+  private listeners = new Set<() => void>();
 
   activate(): void {
     this.disposed = false;
   }
 
-  getState(): EnterpriseProfileLoadState<T> {
-    return this.state;
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+
+  private publish(): void {
+    for (const listener of this.listeners) listener();
   }
+
+  getState = (): EnterpriseProfileLoadState<T> => this.state;
 
   start(enterpriseId: string): EnterpriseProfileRequestToken | null {
     if (this.disposed) return null;
-    const attempt = this.state.attempt + 1;
+    // Attempts stay monotonic across resets so an old in-flight response can
+    // never match a request started after clearing and re-selecting an enterprise.
+    const attempt = ++this.sequence;
     this.state = {
       enterpriseId,
       status: "loading",
@@ -77,6 +88,7 @@ export class EnterpriseProfileRequestController<T> {
       error: "",
       attempt,
     };
+    this.publish();
     return { enterpriseId, attempt };
   }
 
@@ -95,6 +107,7 @@ export class EnterpriseProfileRequestController<T> {
       error: "",
       attempt: token.attempt,
     };
+    this.publish();
     return true;
   }
 
@@ -107,6 +120,7 @@ export class EnterpriseProfileRequestController<T> {
       error,
       attempt: token.attempt,
     };
+    this.publish();
     return true;
   }
 
@@ -114,11 +128,28 @@ export class EnterpriseProfileRequestController<T> {
     if (this.disposed) return false;
     if (this.state.enterpriseId !== enterpriseId || this.state.status !== "loaded") return false;
     this.state = { ...this.state, profile };
+    this.publish();
     return true;
   }
 
   reset(): EnterpriseProfileLoadState<T> {
-    this.state = initialEnterpriseProfileLoadState<T>();
+    if (
+      this.state.enterpriseId === null
+      && this.state.status === "idle"
+      && this.state.profile === null
+      && this.state.error === ""
+      && this.state.attempt === this.sequence
+    ) {
+      return this.state;
+    }
+    this.state = {
+      enterpriseId: null,
+      status: "idle",
+      profile: null,
+      error: "",
+      attempt: this.sequence,
+    };
+    this.publish();
     return this.state;
   }
 
