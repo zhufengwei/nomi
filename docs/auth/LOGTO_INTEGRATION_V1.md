@@ -62,7 +62,7 @@
 3. 默认角色 `nomi_user`，包含 `access` 权限。新注册用户自动获得，从而让访问令牌携带资源 audience。
 4. 单页应用 `NOMI Web (dev)`：PKCE 公共客户端、回调/登出回调/CORS、旋转刷新令牌。
 5. HTTP Email 连接器（端点 `host.docker.internal:4318/logto-email`）。
-6. **API Access token Custom JWT claims**：通过 Logto Management API `PUT /api/configs/jwt-customizer/access-token` 幂等写入 `scripts/logto-access-token-claims.mjs` 导出的脚本并设置 `blockIssuanceOnError=true`，然后回读校验脚本一致。`provision-logto.mjs` 使用刚刚登录管理控制台的会话令牌完成写入（令牌只从浏览器 localStorage 读取到内存、不打印、不落盘）。每次运行创建的临时 Chrome profile（`logto-provision-*`）在成功或失败后都会先终止并等待 Chrome 退出，再递归删除（含 Windows 文件锁重试），不残留控制台会话 cookie/令牌；清理逻辑不打印 token、cookie 或 profile 内容，测试见 `frontend/tests/logto-provisioning-cleanup.test.mts`。开发栈的一次性租户也可用 `scripts/configure-logto-dev-experience.mjs` 直接把同样的脚本写入隔离容器的 `logto_configs`（key=`jwt.accessToken`）。
+6. **API Access token Custom JWT claims**：通过 Logto Management API `PUT /api/configs/jwt-customizer/access-token` 幂等写入 `scripts/logto-access-token-claims.mjs` 导出的脚本并设置 `blockIssuanceOnError=true`，然后回读校验脚本一致。`provision-logto.mjs` 使用刚刚登录管理控制台的会话令牌完成写入（令牌只从浏览器 localStorage 读取到内存、不打印、不落盘）。每次运行创建的临时 Chrome profile（`logto-provision-*`）在成功或失败后都会先终止 Chrome 并等待**已确认的进程退出**（`exit` 或带 `exitCode`/`signalCode` 证据的 `close`；`error`、超时、`kill` 失败均不视为退出证明），确认后才递归删除（含 Windows 文件锁重试）；若终止未确认则保留 profile 并以安全方式报告错误码与剩余路径，不残留控制台会话 cookie/令牌。清理逻辑不打印 token、cookie 或 profile 内容，测试见 `frontend/tests/logto-provisioning-cleanup.test.mts`。开发栈的一次性租户也可用 `scripts/configure-logto-dev-experience.mjs` 直接把同样的脚本写入隔离容器的 `logto_configs`（key=`jwt.accessToken`）。
 
 **两个必须同时满足的条件**（排障时优先检查）：
 

@@ -56,24 +56,80 @@ function chromeHasExited(chrome) {
   );
 }
 
+function createChromeExitError(code, message, cause) {
+  const error = new Error(message, cause === undefined ? undefined : { cause });
+  error.code = code;
+  return error;
+}
+
+function createCleanupError(code, message, { cause, profileDir } = {}) {
+  const error = new Error(message, cause === undefined ? undefined : { cause });
+  error.name = "ProvisioningCleanupError";
+  error.code = code;
+  if (profileDir) {
+    error.remainingProfileDir = profileDir;
+  }
+  return error;
+}
+
 export async function waitForChromeExit(chrome, timeoutMs = DEFAULT_CHROME_EXIT_TIMEOUT_MS) {
   if (!chrome || chromeHasExited(chrome)) return;
-  await new Promise((resolveExit) => {
+  await new Promise((resolveExit, rejectExit) => {
     let settled = false;
-    const finish = () => {
+    let timer;
+    const settle = (callback, value) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      chrome.removeListener?.("exit", finish);
-      chrome.removeListener?.("close", finish);
-      chrome.removeListener?.("error", finish);
-      resolveExit();
+      chrome.removeListener?.("exit", onExit);
+      chrome.removeListener?.("close", onClose);
+      chrome.removeListener?.("error", onError);
+      callback(value);
     };
-    const timer = setTimeout(finish, Math.max(0, timeoutMs));
-    chrome.once("exit", finish);
-    chrome.once("close", finish);
-    chrome.once("error", finish);
+    const settleIfExited = () => {
+      if (!chromeHasExited(chrome)) return;
+      settle(resolveExit);
+    };
+    const onExit = () => settleIfExited();
+    const onClose = () => settleIfExited();
+    const onError = (error) => {
+      if (chromeHasExited(chrome)) {
+        settle(resolveExit);
+        return;
+      }
+      // A ChildProcess "error" event is not proof that the process exited.
+      settle(
+        rejectExit,
+        createChromeExitError(
+          "CHROME_EXIT_ERROR",
+          "Chrome emitted an error before its process exit was confirmed",
+          error,
+        ),
+      );
+    };
+    timer = setTimeout(() => {
+      if (chromeHasExited(chrome)) {
+        settle(resolveExit);
+        return;
+      }
+      settle(
+        rejectExit,
+        createChromeExitError(
+          "CHROME_EXIT_TIMEOUT",
+          `Chrome process exit was not confirmed within ${timeoutMs}ms`,
+        ),
+      );
+    }, Math.max(0, timeoutMs));
+    chrome.once("exit", onExit);
+    chrome.once("close", onClose);
+    chrome.once("error", onError);
   });
+  if (!chromeHasExited(chrome)) {
+    throw createChromeExitError(
+      "CHROME_EXIT_UNCONFIRMED",
+      "Chrome process exit could not be confirmed",
+    );
+  }
 }
 
 export async function terminateChromeProcess(
@@ -82,12 +138,34 @@ export async function terminateChromeProcess(
 ) {
   if (!chrome || chromeHasExited(chrome)) return;
   const exited = waitForChromeExit(chrome, timeoutMs);
+  let killError;
   try {
-    chrome.kill("SIGKILL");
-  } catch {
-    // The process may already have exited between the check and kill.
+    const signalled = chrome.kill("SIGKILL");
+    if (signalled === false && !chromeHasExited(chrome)) {
+      killError = createChromeExitError(
+        "CHROME_SIGNAL_FAILED",
+        "Failed to signal the Chrome process to terminate",
+      );
+    }
+  } catch (error) {
+    // The process may still be alive; only a confirmed exit counts as success.
+    killError = error;
   }
-  await exited;
+  try {
+    await exited;
+  } catch (error) {
+    if (killError !== undefined && error && typeof error === "object" && error.cause === undefined) {
+      error.cause = killError;
+    }
+    throw error;
+  }
+  if (!chromeHasExited(chrome)) {
+    throw createChromeExitError(
+      "CHROME_EXIT_UNCONFIRMED",
+      "Chrome process exit could not be confirmed",
+      killError,
+    );
+  }
 }
 
 export async function removeProfileDirectory(
@@ -126,26 +204,33 @@ export async function cleanupProvisioningSession({
   exitTimeoutMs = DEFAULT_CHROME_EXIT_TIMEOUT_MS,
   removeOptions = {},
 } = {}) {
-  let terminationError;
   try {
     await terminateChromeProcess(chrome, { timeoutMs: exitTimeoutMs });
-  } catch (error) {
-    terminationError = error;
-  }
-  let removalError;
-  try {
-    await removeProfileDirectory(profileDir, removeOptions);
-  } catch (error) {
-    removalError = error;
-  }
-  if (terminationError && removalError) {
-    throw new AggregateError(
-      [terminationError, removalError],
-      "Failed to terminate Chrome and remove the temporary Logto provisioning profile",
+  } catch (terminationError) {
+    // Never delete the temporary profile while Chrome may still be running
+    // with the Admin Console session and Management API token.
+    throw createCleanupError(
+      "CHROME_TERMINATION_UNCONFIRMED",
+      `Chrome termination could not be confirmed; temporary Logto provisioning profile was not removed and remains at ${profileDir}`,
+      { cause: terminationError, profileDir },
     );
   }
-  if (terminationError) throw terminationError;
-  if (removalError) throw removalError;
+  if (!chromeHasExited(chrome)) {
+    throw createCleanupError(
+      "CHROME_TERMINATION_UNCONFIRMED",
+      `Chrome termination could not be confirmed; temporary Logto provisioning profile was not removed and remains at ${profileDir}`,
+      { profileDir },
+    );
+  }
+  try {
+    await removeProfileDirectory(profileDir, removeOptions);
+  } catch (removalError) {
+    throw createCleanupError(
+      "PROFILE_REMOVAL_FAILED",
+      `Failed to remove temporary Logto provisioning profile at ${profileDir}`,
+      { cause: removalError, profileDir },
+    );
+  }
 }
 
 export async function runProvisioningSession({
@@ -812,8 +897,28 @@ async function configureApplication(cdp, appId) {
   console.log(`Configured application CORS origin: ${corsOrigin}`);
 }
 
+function describeProvisioningError(error) {
+  if (error instanceof AggregateError) {
+    const nested = Array.from(error.errors ?? [], describeProvisioningError).filter(Boolean);
+    return nested.length > 0 ? `${error.message}: ${nested.join("; ")}` : error.message;
+  }
+  if (error && typeof error === "object") {
+    const code = typeof error.code === "string" && error.code ? `${error.code}: ` : "";
+    const message = typeof error.message === "string" ? error.message : String(error);
+    return `${code}${message}`;
+  }
+  return String(error);
+}
+
 const invokedDirectly = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 if (invokedDirectly) {
   if (!adminPassword) throw new Error("LOGTO_ADMIN_PASSWORD is required");
-  await launchProvisioning();
+  try {
+    await launchProvisioning();
+  } catch (error) {
+    // Report only the sanitized message/code and remaining profile location;
+    // never print profile contents, cookies, tokens or credentials.
+    console.error(describeProvisioningError(error));
+    process.exitCode = 1;
+  }
 }

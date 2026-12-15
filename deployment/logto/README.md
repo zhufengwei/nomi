@@ -62,7 +62,7 @@ node scripts/provision-logto.mjs
 
 脚本输出的是**非敏感**标识（issuer、API 资源标识、SPA client id、端点 URL），可作为 NOMI 环境变量的取值。
 
-**临时登录会话清理**：每次运行都会用 `mkdtempSync(join(tmpdir(), "logto-provision-"))` 创建独立的一次性 Chrome profile（含管理控制台登录会话/Management API 令牌）。无论配置成功还是失败，`finally` 都会先终止 Chrome 并等待其进程退出，再递归强制删除本次创建的精确 profile 目录；在 Windows 上对文件锁/短暂 EBUSY 做有界重试，清理失败不会被静默忽略。脚本与清理逻辑不会打印 token、cookie、profile 内容或凭据。回归测试见 `frontend/tests/logto-provisioning-cleanup.test.mts`（覆盖成功、抛错、已退出进程及文件锁重试）。
+**临时登录会话清理**：每次运行都会用 `mkdtempSync(join(tmpdir(), "logto-provision-"))` 创建独立的一次性 Chrome profile（含管理控制台登录会话/Management API 令牌）。无论配置成功还是失败，`finally` 都会先向 Chrome 发送终止信号并等待**已确认的进程退出**（`exit` 或带 `exitCode`/`signalCode` 证据的 `close`；`error` 事件、15 秒超时、`kill` 返回 `false` 或抛错都不算退出证明），确认退出后再递归强制删除本次创建的精确 profile 目录；在 Windows 上对文件锁/短暂 EBUSY 做有界重试。若 Chrome 终止未被确认，脚本**不会删除 profile**，而是保留原始错误并以安全方式报告错误码与剩余 profile 路径；清理失败不会被静默忽略。脚本与清理日志只输出非敏感信息、错误码与 profile 路径，不会打印 token、cookie、profile 内容或凭据。回归测试见 `frontend/tests/logto-provisioning-cleanup.test.mts`（覆盖成功、抛错、已退出进程、文件锁重试，以及 `kill` 失败/抛错、超时、无退出证明的 `error`/`close` 事件不得删除 profile）。
 
 ## 开发租户：邮箱注册、邮箱验证、找回密码
 
