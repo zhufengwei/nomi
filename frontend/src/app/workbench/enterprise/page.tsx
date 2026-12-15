@@ -91,6 +91,7 @@ export default function EnterpriseProfilePage() {
   const { selectedEnterpriseId, organizations } = useAuth();
   const { message } = AntApp.useApp();
   const selectedEnterpriseIdRef = useRef(selectedEnterpriseId);
+  const [previousSelectedEnterpriseId, setPreviousSelectedEnterpriseId] = useState(selectedEnterpriseId);
   const [reloadToken, setReloadToken] = useState(0);
   const [editOpen, setEditOpen] = useState(false);
   const [editEnterpriseId, setEditEnterpriseId] = useState<string | null>(null);
@@ -108,6 +109,13 @@ export default function EnterpriseProfilePage() {
   const { loading, profile, error, canRetry } = enterpriseProfileView(loadState, selectedEnterpriseId);
   const editContextIsCurrent = isEnterpriseEditCurrent(editEnterpriseId, selectedEnterpriseId);
 
+  if (previousSelectedEnterpriseId !== selectedEnterpriseId) {
+    setPreviousSelectedEnterpriseId(selectedEnterpriseId);
+    setEditOpen(false);
+    setEditEnterpriseId(null);
+    setDraft(emptyDraft(null));
+  }
+
   useLayoutEffect(() => {
     selectedEnterpriseIdRef.current = selectedEnterpriseId;
   }, [selectedEnterpriseId]);
@@ -117,13 +125,6 @@ export default function EnterpriseProfilePage() {
     return () => controller.dispose();
   }, [controller]);
 
-  useEffect(() => {
-    if (editEnterpriseId && editEnterpriseId !== selectedEnterpriseId) {
-      setEditOpen(false);
-      setEditEnterpriseId(null);
-      setDraft(emptyDraft(null));
-    }
-  }, [editEnterpriseId, selectedEnterpriseId]);
 
   useEffect(() => {
     if (!selectedEnterpriseId) {
