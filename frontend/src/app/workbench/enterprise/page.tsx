@@ -4,6 +4,7 @@ import { Alert, App as AntApp, Button, Descriptions, Input, Modal, Select, Spin,
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
 import { useAuth } from "@/components/auth-provider";
+import { isEnterpriseEditCurrent } from "@/lib/enterprise-profile-edit-context";
 import {
   EnterpriseProfileRequestController,
   enterpriseProfileView,
@@ -91,6 +92,7 @@ export default function EnterpriseProfilePage() {
   const { message } = AntApp.useApp();
   const [reloadToken, setReloadToken] = useState(0);
   const [editOpen, setEditOpen] = useState(false);
+  const [editEnterpriseId, setEditEnterpriseId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState<ProfileDraft>(emptyDraft(null));
   const [controller] = useState(() => new EnterpriseProfileRequestController<EnterpriseProfile>());
@@ -103,11 +105,20 @@ export default function EnterpriseProfilePage() {
   const organization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
   const canWrite = ["owner", "admin", "editor"].includes(organization?.membership_role || "viewer");
   const { loading, profile, error, canRetry } = enterpriseProfileView(loadState, selectedEnterpriseId);
+  const editContextIsCurrent = isEnterpriseEditCurrent(editEnterpriseId, selectedEnterpriseId);
 
   useEffect(() => {
     controller.activate();
     return () => controller.dispose();
   }, [controller]);
+
+  useEffect(() => {
+    if (editEnterpriseId && editEnterpriseId !== selectedEnterpriseId) {
+      setEditOpen(false);
+      setEditEnterpriseId(null);
+      setDraft(emptyDraft(null));
+    }
+  }, [editEnterpriseId, selectedEnterpriseId]);
 
   useEffect(() => {
     if (!selectedEnterpriseId) {
@@ -139,6 +150,7 @@ export default function EnterpriseProfilePage() {
   function openEdit() {
     if (!profile) return;
     setDraft(emptyDraft(profile));
+    setEditEnterpriseId(profile.enterprise_id);
     setEditOpen(true);
   }
 
@@ -147,8 +159,9 @@ export default function EnterpriseProfilePage() {
   }
 
   async function saveProfile() {
-    if (!selectedEnterpriseId || !profile) return;
-    const enterpriseId = selectedEnterpriseId;
+    if (!selectedEnterpriseId || !profile || !editContextIsCurrent) return;
+    const enterpriseId = editEnterpriseId;
+    if (!enterpriseId || profile.enterprise_id !== enterpriseId || enterpriseId !== selectedEnterpriseId) return;
     if (!draft.legal_name.trim()) {
       message.warning("请填写企业法定名称");
       return;
@@ -168,7 +181,7 @@ export default function EnterpriseProfilePage() {
       const saved = await apiFetch<EnterpriseProfile>("workbench/enterprise-profile", {
         method: "PUT",
         body: JSON.stringify({
-          enterprise_id: selectedEnterpriseId,
+          enterprise_id: enterpriseId,
           legal_name: draft.legal_name.trim(),
           country_code: draft.country_code.trim().toUpperCase(),
           registration_authority: draft.registration_authority.trim() || null,
@@ -188,10 +201,11 @@ export default function EnterpriseProfilePage() {
       });
       if (controller.updateProfile(enterpriseId, saved)) {
         setEditOpen(false);
+        setEditEnterpriseId(null);
         message.success("企业档案已保存");
       }
     } catch (reason) {
-      message.error(apiErrorMessage(reason));
+      if (editEnterpriseId === selectedEnterpriseId) message.error(apiErrorMessage(reason));
     } finally {
       setBusy(false);
     }
@@ -259,8 +273,8 @@ export default function EnterpriseProfilePage() {
 
       <Modal
         title="编辑企业档案"
-        open={editOpen}
-        onCancel={() => setEditOpen(false)}
+        open={editOpen && editContextIsCurrent}
+        onCancel={() => { setEditOpen(false); setEditEnterpriseId(null); }}
         onOk={() => void saveProfile()}
         confirmLoading={busy}
         okText="保存"
