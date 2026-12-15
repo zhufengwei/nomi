@@ -9,4 +9,6 @@ test("edit context is current only for the same selected enterprise", () => {
   assert.equal(isEnterpriseEditCurrent("enterprise-a", null), false);
   assert.equal(isEnterpriseEditCurrent(null, "enterprise-a"), false);
   assert.equal(isEnterpriseEditCurrent(null, null), false);
+  assert.equal(isEnterpriseEditCurrent("", ""), false);
+  assert.equal(isEnterpriseEditCurrent("enterprise-a", ""), false);
 });
