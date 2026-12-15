@@ -3,5 +3,5 @@ export function isEnterpriseEditCurrent(
   editEnterpriseId: string | null,
   selectedEnterpriseId: string | null,
 ): boolean {
-  return editEnterpriseId !== null && editEnterpriseId === selectedEnterpriseId;
+  return Boolean(editEnterpriseId && selectedEnterpriseId && editEnterpriseId === selectedEnterpriseId);
 }
