@@ -8,7 +8,7 @@ from app.core.identity import VerifiedIdentity
 from app.main import create_app
 
 
-def test_product_center_creates_models_specs_moq_and_private_price_tiers(monkeypatch) -> None:
+def test_product_center_creates_models_specs_and_moq_without_price_fields(monkeypatch) -> None:
     subject = f"product-owner-{uuid4()}"
     other_subject = f"product-viewer-{uuid4()}"
     subjects = {
@@ -171,18 +171,6 @@ def test_product_center_creates_models_specs_moq_and_private_price_tiers(monkeyp
                             "note": "Per selected variant",
                         }
                     ],
-                    "price_tiers": [
-                        {
-                            "model_index": 0,
-                            "variant_index": 0,
-                            "minimum_quantity": 100,
-                            "maximum_quantity": 999,
-                            "currency_code": "usd",
-                            "price_amount": 1.25,
-                            "price_unit_code": "piece",
-                            "visibility_scope": "private",
-                        }
-                    ],
                 },
             )
             assert created.status_code == 201, created.text
@@ -203,8 +191,18 @@ def test_product_center_creates_models_specs_moq_and_private_price_tiers(monkeyp
                 "Inner diameter"
             )
             assert str(body["moqs"][0]["minimum_quantity"]) == "100.000000"
-            assert body["price_tiers"][0]["currency_code"] == "USD"
-            assert body["price_tiers"][0]["visibility_scope"] == "private"
+            assert "price_tiers" not in body
+            assert "price_tier_count" not in body
+            for forbidden in ("price", "currency", "amount"):
+                assert not [key for key in body if forbidden in key.lower()], forbidden
+            with engine.begin() as connection:
+                stored_price_tiers = connection.execute(
+                    text(
+                        "SELECT count(*) FROM product_price_tier WHERE product_id = CAST(:id AS uuid)"
+                    ),
+                    {"id": product_id},
+                ).scalar_one()
+            assert stored_price_tiers == 0
 
             listed = client.get(
                 "/api/v1/workbench/products",
@@ -214,6 +212,11 @@ def test_product_center_creates_models_specs_moq_and_private_price_tiers(monkeyp
             assert listed.status_code == 200
             assert listed.json()["items"][0]["product_id"] == product_id
             assert listed.json()["items"][0]["model_count"] == 1
+            assert listed.json()["items"][0]["moq_count"] == 1
+            assert "price_tier_count" not in listed.json()["items"][0]
+            assert not [
+                key for key in listed.json()["items"][0] if "price" in key.lower()
+            ]
 
             updated = client.put(
                 f"/api/v1/workbench/products/{product_id}",
@@ -229,6 +232,77 @@ def test_product_center_creates_models_specs_moq_and_private_price_tiers(monkeyp
             )
             assert updated.status_code == 200, updated.text
             assert updated.json()["product_name"] == "Industrial Sealing Ring V2"
+
+            # MOQ-only contract: price data must be rejected on every product write path.
+            price_create = client.post(
+                "/api/v1/workbench/products",
+                headers=headers,
+                json={
+                    "enterprise_id": str(enterprise_id),
+                    "product_name": "Product With Price",
+                    "factory_relations": [
+                        {
+                            "factory_id": str(factory_id),
+                            "production_relation_type": "self_manufactured",
+                        }
+                    ],
+                    "price_tiers": [
+                        {
+                            "minimum_quantity": 10,
+                            "currency_code": "USD",
+                            "price_amount": "2.50",
+                            "price_unit_code": "piece",
+                        }
+                    ],
+                },
+            )
+            assert price_create.status_code == 422, price_create.text
+
+            price_update = client.put(
+                f"/api/v1/workbench/products/{product_id}",
+                headers=headers,
+                json={
+                    "enterprise_id": str(enterprise_id),
+                    "product_name": "Product With Price",
+                    "category_name": None,
+                    "description": None,
+                    "material": None,
+                    "brand_name": None,
+                    "price_tiers": [],
+                },
+            )
+            assert price_update.status_code == 422, price_update.text
+
+            current_version = client.get(
+                f"/api/v1/workbench/products/{product_id}",
+                params={"enterprise_id": str(enterprise_id)},
+                headers=headers,
+            ).json()["configuration_version"]
+            price_terms = client.put(
+                f"/api/v1/workbench/products/{product_id}/commercial-terms",
+                headers=headers,
+                json={
+                    "enterprise_id": str(enterprise_id),
+                    "expected_configuration_version": current_version,
+                    "moqs": [],
+                    "price_tiers": [
+                        {
+                            "minimum_quantity": 10,
+                            "currency_code": "USD",
+                            "price_amount": "2.50",
+                            "price_unit_code": "piece",
+                        }
+                    ],
+                },
+            )
+            assert price_terms.status_code == 422, price_terms.text
+            unchanged = client.get(
+                f"/api/v1/workbench/products/{product_id}",
+                params={"enterprise_id": str(enterprise_id)},
+                headers=headers,
+            ).json()
+            assert unchanged["configuration_version"] == current_version
+            assert "price_tiers" not in unchanged
 
             # A member of another enterprise must not enumerate or address this product.
             other_headers = {"Authorization": "Bearer other-enterprise-token"}

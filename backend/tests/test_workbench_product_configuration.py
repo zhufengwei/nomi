@@ -9,7 +9,6 @@ from sqlalchemy import create_engine, text
 
 from app.api.workbench_product_configuration import (
     ProductCommercialTermsUpdate,
-    ProductPriceTierConfiguration,
     ProductStructureUpdate,
 )
 from app.core.config import get_settings
@@ -20,12 +19,19 @@ from app.main import create_app
 
 def test_product_configuration_schemas_reject_invalid_terms() -> None:
     with pytest.raises(ValidationError):
-        ProductPriceTierConfiguration(
-            minimum_quantity=100,
-            maximum_quantity=10,
-            currency_code="USD",
-            price_amount=5,
-            price_unit_code="pcs",
+        ProductCommercialTermsUpdate.model_validate(
+            {
+                "enterprise_id": str(uuid4()),
+                "expected_configuration_version": 1,
+                "price_tiers": [
+                    {
+                        "minimum_quantity": 100,
+                        "currency_code": "USD",
+                        "price_amount": "5",
+                        "price_unit_code": "pcs",
+                    }
+                ],
+            }
         )
 
     with pytest.raises(ValidationError):
@@ -277,18 +283,6 @@ def test_product_structure_and_commercial_terms_lifecycle(monkeypatch) -> None:
                             "note": "Initial production minimum",
                         }
                     ],
-                    "price_tiers": [
-                        {
-                            "model_id": str(model_id),
-                            "variant_id": str(variant_id),
-                            "minimum_quantity": 100,
-                            "maximum_quantity": 499,
-                            "currency_code": "usd",
-                            "price_amount": "2.50",
-                            "price_unit_code": "pcs",
-                            "visibility_scope": "private",
-                        }
-                    ],
                 },
             )
             assert terms.status_code == 200, terms.text
@@ -302,8 +296,15 @@ def test_product_structure_and_commercial_terms_lifecycle(monkeypatch) -> None:
                 "attribute_value"
             ] == "12"
             assert len(updated.json()["moqs"]) == 1
-            assert len(updated.json()["price_tiers"]) == 1
-            assert updated.json()["price_tiers"][0]["currency_code"] == "USD"
+            assert "price_tiers" not in terms.json()
+            assert "price_tiers" not in updated.json()
+            assert not [key for key in updated.json() if "price" in key.lower()]
+            with engine.begin() as connection:
+                stored_price_tiers = connection.execute(
+                    text("SELECT count(*) FROM product_price_tier WHERE product_id = :product_id"),
+                    {"product_id": product_id},
+                ).scalar_one()
+            assert stored_price_tiers == 0
 
             stale = client.put(
                 f"{detail_url}/structure",

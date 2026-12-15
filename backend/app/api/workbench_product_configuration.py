@@ -1,7 +1,5 @@
-import re
-from datetime import date
 from decimal import Decimal
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -105,66 +103,18 @@ class ProductMoqConfiguration(BaseModel):
         return self
 
 
-class ProductPriceTierConfiguration(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    price_tier_id: UUID | None = None
-    model_id: UUID | None = None
-    variant_id: UUID | None = None
-    minimum_quantity: Decimal = Field(gt=0, max_digits=20, decimal_places=6)
-    maximum_quantity: Decimal | None = Field(default=None, gt=0, max_digits=20, decimal_places=6)
-    currency_code: str = Field(min_length=3, max_length=3)
-    price_amount: Decimal = Field(gt=0, max_digits=20, decimal_places=6)
-    price_unit_code: str = Field(min_length=1, max_length=48)
-    visibility_scope: Literal["private", "platform", "selected_partners"] = "private"
-    valid_from: date | None = None
-    valid_until: date | None = None
-
-    @field_validator("currency_code")
-    @classmethod
-    def normalize_currency_code(cls, value: str) -> str:
-        normalized = value.strip().upper()
-        if not re.fullmatch(r"[A-Z]{3}", normalized):
-            raise ValueError("currency_code must be a three-letter ISO code")
-        return normalized
-
-    @field_validator("price_unit_code")
-    @classmethod
-    def normalize_price_unit_code(cls, value: str) -> str:
-        normalized = value.strip()
-        if not normalized:
-            raise ValueError("price_unit_code cannot be blank")
-        return normalized
-
-    @model_validator(mode="after")
-    def validate_tier(self):
-        if self.variant_id is not None and self.model_id is None:
-            raise ValueError("variant_id requires model_id")
-        if self.maximum_quantity is not None and self.maximum_quantity < self.minimum_quantity:
-            raise ValueError("maximum_quantity cannot be less than minimum_quantity")
-        if self.valid_from and self.valid_until and self.valid_until < self.valid_from:
-            raise ValueError("valid_until cannot be earlier than valid_from")
-        return self
-
-
 class ProductCommercialTermsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enterprise_id: UUID
     expected_configuration_version: int = Field(ge=1)
     moqs: list[ProductMoqConfiguration] = Field(default_factory=list)
-    price_tiers: list[ProductPriceTierConfiguration] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def reject_duplicate_term_ids(self):
         moq_ids = [item.moq_id for item in self.moqs if item.moq_id is not None]
-        tier_ids = [
-            item.price_tier_id for item in self.price_tiers if item.price_tier_id is not None
-        ]
         if len(moq_ids) != len(set(moq_ids)):
             raise ValueError("Duplicate MOQ IDs are not allowed")
-        if len(tier_ids) != len(set(tier_ids)):
-            raise ValueError("Duplicate price tier IDs are not allowed")
         return self
 
 
@@ -299,7 +249,6 @@ async def _variant_has_references(session: AsyncSession, variant_id: UUID) -> bo
                 EXISTS (SELECT 1 FROM group_production WHERE variant_id = :variant_id)
                 OR EXISTS (SELECT 1 FROM product_image WHERE variant_id = :variant_id)
                 OR EXISTS (SELECT 1 FROM product_moq WHERE variant_id = :variant_id)
-                OR EXISTS (SELECT 1 FROM product_price_tier WHERE variant_id = :variant_id)
             """
         ),
         {"variant_id": variant_id},
@@ -315,7 +264,6 @@ async def _model_has_references(session: AsyncSession, model_id: UUID) -> bool:
                 EXISTS (SELECT 1 FROM group_production WHERE model_id = :model_id)
                 OR EXISTS (SELECT 1 FROM product_image WHERE model_id = :model_id)
                 OR EXISTS (SELECT 1 FROM product_moq WHERE model_id = :model_id)
-                OR EXISTS (SELECT 1 FROM product_price_tier WHERE model_id = :model_id)
             """
         ),
         {"model_id": model_id},
@@ -331,7 +279,7 @@ async def _delete_variant_if_unreferenced(
     if await _variant_has_references(session, variant_id):
         raise HTTPException(
             status_code=409,
-            detail="A variant referenced by group production, images, MOQ or price tiers cannot be removed",
+            detail="A variant referenced by group production, images or MOQ cannot be removed",
         )
     await session.execute(
         text("DELETE FROM product_variant_specification WHERE variant_id = :variant_id"),
@@ -527,7 +475,7 @@ async def update_product_structure(
             if await _model_has_references(session, removed_model_id):
                 raise HTTPException(
                     status_code=409,
-                    detail="A model referenced by group production, images, MOQ or price tiers cannot be removed",
+                    detail="A model referenced by group production, images or MOQ cannot be removed",
                 )
             variants_result = await session.execute(
                 text("SELECT id FROM product_variant WHERE model_id = :model_id"),
@@ -662,83 +610,9 @@ async def update_product_commercial_terms(
                 {"moq_id": removed_moq_id, "product_id": product_id},
             )
 
-        existing_tier_result = await session.execute(
-            text("SELECT id FROM product_price_tier WHERE product_id = :product_id"),
-            {"product_id": product_id},
-        )
-        existing_tier_ids = set(existing_tier_result.scalars().all())
-        submitted_tier_ids = {
-            item.price_tier_id for item in payload.price_tiers if item.price_tier_id is not None
-        }
-        if not submitted_tier_ids.issubset(existing_tier_ids):
-            raise HTTPException(status_code=422, detail="A price tier ID does not belong to this product")
-
-        tier_rows: list[dict[str, Any]] = []
-        for tier in payload.price_tiers:
-            await _assert_model_variant(
-                session, product_id, tier.model_id, tier.variant_id
-            )
-            values = {
-                "product_id": product_id,
-                "model_id": tier.model_id,
-                "variant_id": tier.variant_id,
-                "minimum_quantity": tier.minimum_quantity,
-                "maximum_quantity": tier.maximum_quantity,
-                "currency_code": tier.currency_code,
-                "price_amount": tier.price_amount,
-                "price_unit_code": tier.price_unit_code,
-                "visibility_scope": tier.visibility_scope,
-                "valid_from": tier.valid_from,
-                "valid_until": tier.valid_until,
-            }
-            if tier.price_tier_id is None:
-                result = await session.execute(
-                    text(
-                        """
-                        INSERT INTO product_price_tier
-                            (product_id, model_id, variant_id, minimum_quantity, maximum_quantity,
-                             currency_code, price_amount, price_unit_code, visibility_scope,
-                             valid_from, valid_until)
-                        VALUES
-                            (:product_id, :model_id, :variant_id, :minimum_quantity, :maximum_quantity,
-                             :currency_code, :price_amount, :price_unit_code, :visibility_scope,
-                             :valid_from, :valid_until)
-                        RETURNING id
-                        """
-                    ),
-                    values,
-                )
-                tier_id = result.scalar_one()
-            else:
-                tier_id = tier.price_tier_id
-                await session.execute(
-                    text(
-                        """
-                        UPDATE product_price_tier
-                        SET model_id = :model_id, variant_id = :variant_id,
-                            minimum_quantity = :minimum_quantity, maximum_quantity = :maximum_quantity,
-                            currency_code = :currency_code, price_amount = :price_amount,
-                            price_unit_code = :price_unit_code, visibility_scope = :visibility_scope,
-                            valid_from = :valid_from, valid_until = :valid_until, updated_at = now()
-                        WHERE id = :price_tier_id AND product_id = :product_id
-                        """
-                    ),
-                    {**values, "price_tier_id": tier_id},
-                )
-            tier_rows.append({"price_tier_id": str(tier_id)})
-
-        for removed_tier_id in existing_tier_ids - submitted_tier_ids:
-            await session.execute(
-                text(
-                    "DELETE FROM product_price_tier WHERE id = :tier_id AND product_id = :product_id"
-                ),
-                {"tier_id": removed_tier_id, "product_id": product_id},
-            )
-
         return {
             "product_id": str(product_id),
             "updated_at": claimed_version["updated_at"],
             "configuration_version": claimed_version["configuration_version"],
             "moqs": moq_rows,
-            "price_tiers": tier_rows,
         }

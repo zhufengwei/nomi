@@ -1,4 +1,3 @@
-from datetime import date
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -73,39 +72,6 @@ class ProductMoqInput(BaseModel):
         return self
 
 
-class ProductPriceTierInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    model_index: int | None = Field(default=None, ge=0)
-    variant_index: int | None = Field(default=None, ge=0)
-    minimum_quantity: Decimal = Field(gt=0)
-    maximum_quantity: Decimal | None = Field(default=None, gt=0)
-    currency_code: str = Field(min_length=3, max_length=3)
-    price_amount: Decimal = Field(gt=0)
-    price_unit_code: str = Field(min_length=1, max_length=48)
-    visibility_scope: Literal["private", "platform", "selected_partners"] = "private"
-    valid_from: date | None = None
-    valid_until: date | None = None
-
-    @field_validator("currency_code")
-    @classmethod
-    def normalize_currency_code(cls, value: str) -> str:
-        normalized = value.strip().upper()
-        if len(normalized) != 3 or not normalized.isalpha():
-            raise ValueError("Currency code must be a three-letter ISO code")
-        return normalized
-
-    @model_validator(mode="after")
-    def validate_tier(self):
-        if self.variant_index is not None and self.model_index is None:
-            raise ValueError("variant_index requires model_index")
-        if self.maximum_quantity is not None and self.maximum_quantity < self.minimum_quantity:
-            raise ValueError("maximum_quantity cannot be less than minimum_quantity")
-        if self.valid_from and self.valid_until and self.valid_until < self.valid_from:
-            raise ValueError("valid_until cannot be earlier than valid_from")
-        return self
-
-
 class ProductCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -118,7 +84,6 @@ class ProductCreate(BaseModel):
     factory_relations: list[FactoryProductRelation] = Field(min_length=1)
     models: list[ProductModelInput] = Field(default_factory=list)
     moqs: list[ProductMoqInput] = Field(default_factory=list)
-    price_tiers: list[ProductPriceTierInput] = Field(default_factory=list)
 
     @field_validator("product_name")
     @classmethod
@@ -244,8 +209,7 @@ async def list_products(
                 COALESCE(factories.items, '[]'::jsonb) AS factories,
                 (SELECT count(*) FROM product_model pm WHERE pm.product_id = p.id) AS model_count,
                 (SELECT count(*) FROM product_image pi WHERE pi.product_id = p.id) AS image_count,
-                (SELECT count(*) FROM product_moq moq WHERE moq.product_id = p.id) AS moq_count,
-                (SELECT count(*) FROM product_price_tier tier WHERE tier.product_id = p.id) AS price_tier_count
+                (SELECT count(*) FROM product_moq moq WHERE moq.product_id = p.id) AS moq_count
             FROM product p
             LEFT JOIN LATERAL (
                 SELECT epc.category_name
@@ -478,45 +442,6 @@ async def create_product(
                 },
             )
 
-        for tier in payload.price_tiers:
-            model_id = None
-            variant_id = None
-            if tier.model_index is not None:
-                if tier.model_index >= len(model_ids):
-                    raise HTTPException(status_code=422, detail="Price tier model_index is out of range")
-                model_id = model_ids[tier.model_index]
-            if tier.variant_index is not None:
-                variant_id = variant_ids.get((tier.model_index, tier.variant_index))
-                if variant_id is None:
-                    raise HTTPException(status_code=422, detail="Price tier variant_index is out of range")
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO product_price_tier
-                        (product_id, model_id, variant_id, minimum_quantity, maximum_quantity,
-                         currency_code, price_amount, price_unit_code, visibility_scope,
-                         valid_from, valid_until)
-                    VALUES
-                        (CAST(:product_id AS uuid), CAST(:model_id AS uuid),
-                         CAST(:variant_id AS uuid), :minimum_quantity, :maximum_quantity,
-                         :currency_code, :price_amount, :price_unit_code, :visibility_scope,
-                         :valid_from, :valid_until)
-                    """
-                ),
-                {
-                    "product_id": product_id,
-                    "model_id": model_id,
-                    "variant_id": variant_id,
-                    "minimum_quantity": tier.minimum_quantity,
-                    "maximum_quantity": tier.maximum_quantity,
-                    "currency_code": tier.currency_code,
-                    "price_amount": tier.price_amount,
-                    "price_unit_code": tier.price_unit_code,
-                    "visibility_scope": tier.visibility_scope,
-                    "valid_from": tier.valid_from,
-                    "valid_until": tier.valid_until,
-                },
-            )
     return {"product_id": product_id}
 
 
@@ -665,22 +590,6 @@ async def get_product(
         {"product_id": product_id},
     )
     data["moqs"] = [dict(row) for row in moqs.mappings().all()]
-
-    tiers = await session.execute(
-        text(
-            """
-            SELECT id::text AS price_tier_id, model_id::text AS model_id,
-                   variant_id::text AS variant_id, minimum_quantity, maximum_quantity,
-                   currency_code, price_amount, price_unit_code, visibility_scope,
-                   valid_from, valid_until
-            FROM product_price_tier
-            WHERE product_id = :product_id
-            ORDER BY model_id NULLS FIRST, variant_id NULLS FIRST, minimum_quantity
-            """
-        ),
-        {"product_id": product_id},
-    )
-    data["price_tiers"] = [dict(row) for row in tiers.mappings().all()]
 
     images = await session.execute(
         text(
