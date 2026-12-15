@@ -4,6 +4,12 @@ import { Alert, App as AntApp, Button, Descriptions, Input, Modal, Select, Spin,
 import { useEffect, useState } from "react";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
 import { useAuth } from "@/components/auth-provider";
+import {
+  EnterpriseProfileRequestController,
+  enterpriseProfileView,
+  initialEnterpriseProfileLoadState,
+  type EnterpriseProfileLoadState,
+} from "@/lib/enterprise-profile-request";
 
 interface EnterpriseProfile {
   enterprise_id: string;
@@ -85,36 +91,59 @@ function emptyDraft(profile: EnterpriseProfile | null): ProfileDraft {
 export default function EnterpriseProfilePage() {
   const { selectedEnterpriseId, organizations } = useAuth();
   const { message } = AntApp.useApp();
-  const [profile, setProfile] = useState<EnterpriseProfile | null>(null);
-  const [loadedEnterpriseId, setLoadedEnterpriseId] = useState<string | null>(null);
-  const [error, setError] = useState("");
+  const [reloadToken, setReloadToken] = useState(0);
   const [editOpen, setEditOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [draft, setDraft] = useState<ProfileDraft>(emptyDraft(null));
+  const [controller] = useState(() => new EnterpriseProfileRequestController<EnterpriseProfile>());
+  const [loadState, setLoadState] = useState<EnterpriseProfileLoadState<EnterpriseProfile>>(
+    initialEnterpriseProfileLoadState<EnterpriseProfile>(),
+  );
 
   const organization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
   const canWrite = ["owner", "admin", "editor"].includes(organization?.membership_role || "viewer");
-  const loading = Boolean(selectedEnterpriseId && loadedEnterpriseId !== selectedEnterpriseId);
+  const { loading, profile, error, canRetry } = enterpriseProfileView(loadState, selectedEnterpriseId);
 
   useEffect(() => {
-    if (!selectedEnterpriseId) return;
-    let active = true;
+    controller.activate();
+    return () => controller.dispose();
+  }, [controller]);
+
+  useEffect(() => {
+    if (!selectedEnterpriseId) {
+      controller.reset();
+      return;
+    }
+    const token = controller.start(selectedEnterpriseId);
+    if (!token) return;
+    const abort = new AbortController();
     apiFetch<EnterpriseProfile>(
       `workbench/enterprise-profile?enterprise_id=${encodeURIComponent(selectedEnterpriseId)}`,
+      { signal: abort.signal },
     )
       .then((data) => {
-        if (!active) return;
-        setProfile(data);
-        setLoadedEnterpriseId(selectedEnterpriseId);
-        setError("");
+        if (!controller.succeed(token, data)) return;
+        setLoadState(controller.getState());
       })
       .catch((reason: unknown) => {
-        if (!active) return;
-        setProfile(null);
-        setError(apiErrorMessage(reason));
+        if (abort.signal.aborted) return;
+        if (!controller.fail(token, apiErrorMessage(reason))) return;
+        setLoadState(controller.getState());
       });
-    return () => { active = false; };
-  }, [selectedEnterpriseId]);
+    return () => { abort.abort(); };
+  }, [selectedEnterpriseId, reloadToken, controller]);
+
+  function retryLoad() {
+    if (!selectedEnterpriseId) return;
+    setLoadState((current) => ({
+      enterpriseId: selectedEnterpriseId,
+      status: "loading",
+      profile: null,
+      error: "",
+      attempt: current.attempt,
+    }));
+    setReloadToken((value) => value + 1);
+  }
 
   function openEdit() {
     if (!profile) return;
@@ -128,6 +157,7 @@ export default function EnterpriseProfilePage() {
 
   async function saveProfile() {
     if (!selectedEnterpriseId || !profile) return;
+    const enterpriseId = selectedEnterpriseId;
     if (!draft.legal_name.trim()) {
       message.warning("请填写企业法定名称");
       return;
@@ -165,10 +195,11 @@ export default function EnterpriseProfilePage() {
           expected_updated_at: profile.updated_at || null,
         }),
       });
-      setProfile(saved);
-      setLoadedEnterpriseId(selectedEnterpriseId);
-      setEditOpen(false);
-      message.success("企业档案已保存");
+      if (controller.updateProfile(enterpriseId, saved)) {
+        setLoadState(controller.getState());
+        setEditOpen(false);
+        message.success("企业档案已保存");
+      }
     } catch (reason) {
       message.error(apiErrorMessage(reason));
     } finally {
@@ -194,7 +225,16 @@ export default function EnterpriseProfilePage() {
           <Button type="primary" onClick={openEdit}>编辑企业档案</Button>
         )}
       </div>
-      {error && <Alert className="page-error" type="error" showIcon message={error} />}
+      {!loading && error && (
+        <Alert
+          className="page-error"
+          type="error"
+          showIcon
+          message="企业档案加载失败"
+          description={error}
+          action={canRetry ? <Button size="small" onClick={retryLoad}>重试</Button> : undefined}
+        />
+      )}
       {loading ? <Spin /> : profile ? (
         <div className="content-panel">
           <Descriptions size="small" bordered column={{ xs: 1, sm: 2 }} items={[
