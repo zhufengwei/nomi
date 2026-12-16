@@ -59,7 +59,11 @@ cd nomi
 # 部署分支合并前先切到部署分支；合并后使用 main
 git checkout ops/fnos-production-deployment-v1
 cd deployment/fnos
+chmod 755 *.sh   # 部分 NAS（如 fnOS）git 检出后文件显示 000 权限，脚本需显式加执行位
 ```
+
+> 镜像构建内已通过 `chmod -R a+rX` 归一化权限，避免 mode-000 的检出文件导致
+> 非 root 运行用户（uid 10001）无法读取源码/配置。
 
 ## 2. 生成环境变量
 
