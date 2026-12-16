@@ -113,11 +113,12 @@ async def _dispatch(args: argparse.Namespace) -> dict[str, object]:
         payload: dict[str, object] = {
             "event_id": f"nomi-browser-e2e-{uuid4()}",
             "job_id": str(job["id"]),
-            "attachment_id": str(job["attachment_id"]),
             "file_asset_version_id": str(job["file_asset_version_id"]),
             "object_sha256": str(job["object_sha256"]),
             "verdict": args.verdict,
         }
+        if job["attachment_id"] is not None:
+            payload["attachment_id"] = str(job["attachment_id"])
         if args.verdict != "clean":
             payload["failure_code"] = args.failure_code or (
                 "e2e_simulated_malware" if args.verdict == "malicious" else "e2e_simulated_error"
@@ -139,7 +140,9 @@ async def _dispatch(args: argparse.Namespace) -> dict[str, object]:
             "status": status_code,
             "response": response_body,
             "job_id": str(job["id"]),
-            "attachment_id": str(job["attachment_id"]),
+            "attachment_id": (
+                str(job["attachment_id"]) if job["attachment_id"] is not None else None
+            ),
             "file_asset_version_id": str(job["file_asset_version_id"]),
             "verdict": args.verdict,
         }

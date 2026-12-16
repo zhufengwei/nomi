@@ -125,7 +125,10 @@ services:
       PRIVATE_STORAGE_ROOT: /app/var/private-uploads
       SUPPLIER_ATTACHMENT_MAX_BYTES: ${SUPPLIER_ATTACHMENT_MAX_BYTES:-20971520}
       SUPPLIER_UPLOAD_INTENT_TTL_SECONDS: ${SUPPLIER_UPLOAD_INTENT_TTL_SECONDS:-600}
+      # 扫描器 fail-closed：PROVIDER_ID 留空/ unavailable 时不创建 scan job、不伪造 clean；
+      # 本 compose 无 dispatcher/worker，接入真实扫描需另行部署受控 worker（见 README §8）。
       SUPPLIER_SCANNER_PROVIDER_ID: ${SUPPLIER_SCANNER_PROVIDER_ID:-}
+      # 回调 HMAC 密钥，至少 32 字节；未配置/过短时回调按未配置处理（404）。
       SUPPLIER_SCANNER_WEBHOOK_SECRET: ${SUPPLIER_SCANNER_WEBHOOK_SECRET:-}
       TZ: ${TZ:-Asia/Shanghai}
     ports:

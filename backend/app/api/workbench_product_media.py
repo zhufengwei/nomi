@@ -11,6 +11,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import StreamingResponse
 
 from app.api.supplier_attachments import UploadIntentCreate, create_supplier_upload_intent
+from app.api.upload_sessions import assert_model_variant, create_upload_session
 from app.api.workbench_products import _require_writer
 from app.core.auth import get_current_account
 from app.core.config import get_settings
@@ -26,11 +27,19 @@ class ProductImageUploadIntent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enterprise_id: UUID
-    application_id: UUID
+    application_id: UUID | None = None
+    model_id: UUID | None = None
+    variant_id: UUID | None = None
     filename: str = Field(min_length=1, max_length=255)
     mime_type: Literal["image/jpeg", "image/png"]
     size_bytes: int = Field(gt=0, le=20 * 1024 * 1024)
     sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def validate_variant_parent(self):
+        if self.variant_id is not None and self.model_id is None:
+            raise ValueError("variant_id requires model_id")
+        return self
 
 
 class ProductImageBind(BaseModel):
@@ -111,37 +120,64 @@ async def _product_row(
 
 
 
+_IMAGE_OWNERSHIP_SQL = """
+    (
+        fa.owner_enterprise_id = :enterprise_id
+        OR (
+            fa.owner_enterprise_id IS NULL
+            AND legacy.attachment_status IS NOT NULL
+        )
+    )
+"""
+
+
 async def _get_clean_image_asset(
     session: AsyncSession,
     enterprise_id: UUID,
     file_asset_id: UUID,
     file_asset_version_id: UUID,
-    *,
-    for_update: bool = False,
 ) -> dict[str, Any]:
-    lock = "FOR UPDATE OF a, fa" if for_update else ""
     result = await session.execute(
         text(
             f"""
             SELECT fa.id, fav.id AS version_id, fav.storage_key,
                    fa.original_name, fa.mime_type, fav.byte_size, fav.sha256,
-                   a.detected_mime_type
-            FROM supplier_application_attachment a
-            JOIN supplier_application sa ON sa.id = a.application_id
-            JOIN file_asset fa ON fa.id = a.file_asset_id
+                   COALESCE(fav.detected_mime_type, legacy.detected_mime_type) AS detected_mime_type
+            FROM file_asset fa
             JOIN file_asset_version fav
-              ON fav.id = a.file_asset_version_id AND fav.file_asset_id = fa.id
-            WHERE sa.enterprise_id = :enterprise_id
-              AND a.file_asset_id = :file_asset_id
-              AND a.file_asset_version_id = :version_id
-              AND a.deleted_at IS NULL
-              AND a.attachment_status = 'available'
-              AND a.scan_status = 'clean'
-              AND a.detected_mime_type IN ('image/jpeg', 'image/png')
+              ON fav.file_asset_id = fa.id AND fav.id = :version_id
+            LEFT JOIN file_asset_version_scan_state ss
+              ON ss.file_asset_version_id = fav.id
+            LEFT JOIN LATERAL (
+                SELECT a.detected_mime_type, a.attachment_status, a.scan_status, a.deleted_at
+                FROM supplier_application_attachment a
+                JOIN supplier_application sa ON sa.id = a.application_id
+                WHERE a.file_asset_id = fa.id
+                  AND a.file_asset_version_id = fav.id
+                  AND sa.enterprise_id = :enterprise_id
+                ORDER BY a.created_at DESC, a.id DESC
+                LIMIT 1
+            ) legacy ON TRUE
+            WHERE fa.id = :file_asset_id
               AND fa.ownership_scope = 'enterprise_owned'
               AND fa.archived_at IS NULL
+              AND {_IMAGE_OWNERSHIP_SQL}
+              AND (
+                  (
+                      ss.file_asset_version_id IS NOT NULL
+                      AND ss.scan_status = 'clean'
+                      AND ss.availability_status = 'available'
+                  )
+                  OR (
+                      ss.file_asset_version_id IS NULL
+                      AND legacy.attachment_status = 'available'
+                      AND legacy.scan_status = 'clean'
+                      AND legacy.deleted_at IS NULL
+                  )
+              )
+              AND COALESCE(fav.detected_mime_type, legacy.detected_mime_type)
+                  IN ('image/jpeg', 'image/png')
             LIMIT 1
-            {lock}
             """
         ),
         {
@@ -155,14 +191,42 @@ async def _get_clean_image_asset(
         state_result = await session.execute(
             text(
                 """
-                SELECT a.attachment_status, a.scan_status
-                FROM supplier_application_attachment a
-                JOIN supplier_application sa ON sa.id = a.application_id
-                WHERE sa.enterprise_id = :enterprise_id
-                  AND a.file_asset_id = :file_asset_id
-                  AND a.file_asset_version_id = :version_id
-                  AND a.deleted_at IS NULL
-                ORDER BY a.created_at DESC, a.id DESC
+                SELECT COALESCE(ss.scan_status, legacy.scan_status) AS scan_status,
+                       CASE
+                           WHEN ss.file_asset_version_id IS NOT NULL THEN
+                               CASE ss.availability_status
+                                   WHEN 'available' THEN 'available'
+                                   WHEN 'quarantined' THEN 'quarantined'
+                                   ELSE 'pending_validation'
+                               END
+                           ELSE legacy.attachment_status
+                       END AS attachment_status
+                FROM file_asset fa
+                JOIN file_asset_version fav
+                  ON fav.file_asset_id = fa.id AND fav.id = :version_id
+                LEFT JOIN file_asset_version_scan_state ss
+                  ON ss.file_asset_version_id = fav.id
+                LEFT JOIN LATERAL (
+                    SELECT a.attachment_status, a.scan_status
+                    FROM supplier_application_attachment a
+                    JOIN supplier_application sa ON sa.id = a.application_id
+                    WHERE a.file_asset_id = fa.id
+                      AND a.file_asset_version_id = fav.id
+                      AND sa.enterprise_id = :enterprise_id
+                      AND a.deleted_at IS NULL
+                    ORDER BY a.created_at DESC, a.id DESC
+                    LIMIT 1
+                ) legacy ON TRUE
+                WHERE fa.id = :file_asset_id
+                  AND fa.ownership_scope = 'enterprise_owned'
+                  AND fa.archived_at IS NULL
+                  AND (
+                      fa.owner_enterprise_id = :enterprise_id
+                      OR (
+                          fa.owner_enterprise_id IS NULL
+                          AND legacy.attachment_status IS NOT NULL
+                      )
+                  )
                 LIMIT 1
                 """
             ),
@@ -197,28 +261,7 @@ async def _assert_model_variant(
     model_id: UUID | None,
     variant_id: UUID | None,
 ) -> None:
-    if model_id is None:
-        if variant_id is not None:
-            raise HTTPException(status_code=422, detail="variant_id requires model_id")
-        return
-    model = await session.execute(
-        text("SELECT 1 FROM product_model WHERE id = :model_id AND product_id = :product_id"),
-        {"model_id": model_id, "product_id": product_id},
-    )
-    if model.scalar_one_or_none() is None:
-        raise HTTPException(status_code=422, detail="model_id does not belong to this product")
-    if variant_id is not None:
-        variant = await session.execute(
-            text(
-                """
-                SELECT 1 FROM product_variant
-                WHERE id = :variant_id AND model_id = :model_id AND product_id = :product_id
-                """
-            ),
-            {"variant_id": variant_id, "model_id": model_id, "product_id": product_id},
-        )
-        if variant.scalar_one_or_none() is None:
-            raise HTTPException(status_code=422, detail="variant_id does not belong to this model")
+    await assert_model_variant(session, product_id, model_id, variant_id)
 
 
 @router.post("/{product_id}/images/upload-intents", status_code=status.HTTP_201_CREATED)
@@ -228,6 +271,31 @@ async def create_product_image_upload_intent(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
+    if payload.application_id is None:
+        result = await create_upload_session(
+            session,
+            account["id"],
+            enterprise_id=payload.enterprise_id,
+            purpose="product_image",
+            product_id=product_id,
+            model_id=payload.model_id,
+            variant_id=payload.variant_id,
+            filename=payload.filename,
+            mime_type=payload.mime_type,
+            size_bytes=payload.size_bytes,
+            sha256=payload.sha256,
+        )
+        return {
+            **result,
+            "upload_instructions": (
+                "Upload the image to upload_path with the X-Upload-Token header. "
+                "After the scan status becomes clean, bind the returned file_asset_id and "
+                "file_asset_version_id to this product."
+            ),
+        }
+
+    # Legacy compatibility: an explicit supplier application keeps using the
+    # application-bound intent while existing clients migrate.
     await _require_writer(session, account["id"], payload.enterprise_id)
     await _product_row(session, product_id, payload.enterprise_id)
     application = await session.execute(
@@ -302,7 +370,6 @@ async def bind_product_image(
             payload.enterprise_id,
             payload.file_asset_id,
             payload.file_asset_version_id,
-            for_update=True,
         )
         duplicate = await session.execute(
             text("SELECT 1 FROM product_image WHERE file_asset_id = :file_asset_id"),
@@ -413,18 +480,58 @@ async def list_product_images(
               AND fa.ownership_scope = 'enterprise_owned'
               AND fa.archived_at IS NULL
               AND (:is_manager OR fa.visibility <> 'restricted')
-              AND EXISTS (
-                  SELECT 1
-                  FROM supplier_application_attachment a
-                  JOIN supplier_application sa ON sa.id = a.application_id
-                  WHERE a.file_asset_id = fa.id
-                    AND a.file_asset_version_id = fav.id
-                    AND sa.enterprise_id = :enterprise_id
-                    AND a.attachment_status = 'available'
-                    AND a.scan_status = 'clean'
-                    AND a.deleted_at IS NULL
+              AND (
+                  EXISTS (
+                      SELECT 1 FROM file_asset_version_scan_state ss
+                      WHERE ss.file_asset_version_id = fav.id
+                        AND ss.scan_status = 'clean'
+                        AND ss.availability_status = 'available'
+                        AND COALESCE(
+                            fav.detected_mime_type,
+                            (SELECT a.detected_mime_type
+                             FROM supplier_application_attachment a
+                             WHERE a.file_asset_id = fa.id
+                               AND a.file_asset_version_id = fav.id
+                               AND a.deleted_at IS NULL
+                             ORDER BY a.created_at DESC, a.id DESC
+                             LIMIT 1)
+                        ) IN ('image/jpeg', 'image/png')
+                  )
+                  OR (
+                      NOT EXISTS (
+                          SELECT 1 FROM file_asset_version_scan_state ss
+                          WHERE ss.file_asset_version_id = fav.id
+                      )
+                      AND EXISTS (
+                          SELECT 1
+                          FROM supplier_application_attachment a
+                          JOIN supplier_application sa ON sa.id = a.application_id
+                          WHERE a.file_asset_id = fa.id
+                            AND a.file_asset_version_id = fav.id
+                            AND sa.enterprise_id = :enterprise_id
+                            AND a.attachment_status = 'available'
+                            AND a.scan_status = 'clean'
+                            AND a.deleted_at IS NULL
+                            AND a.detected_mime_type IN ('image/jpeg', 'image/png')
+                      )
+                  )
               )
-            ORDER BY pi.sort_order, pi.created_at
+              AND (
+                  fa.owner_enterprise_id = :enterprise_id
+                  OR (
+                      fa.owner_enterprise_id IS NULL
+                      AND EXISTS (
+                          SELECT 1
+                          FROM supplier_application_attachment owner_attachment
+                          JOIN supplier_application owner_application
+                            ON owner_application.id = owner_attachment.application_id
+                          WHERE owner_attachment.file_asset_id = fa.id
+                            AND owner_attachment.file_asset_version_id = fav.id
+                            AND owner_application.enterprise_id = :enterprise_id
+                            AND owner_attachment.deleted_at IS NULL
+                      )
+                  )
+              )
             """
         ),
         {
@@ -550,16 +657,57 @@ async def download_product_image(
               AND pi.enterprise_id = :enterprise_id
               AND fa.ownership_scope = 'enterprise_owned'
               AND fa.archived_at IS NULL
-              AND EXISTS (
-                  SELECT 1
-                  FROM supplier_application_attachment a
-                  JOIN supplier_application sa ON sa.id = a.application_id
-                  WHERE a.file_asset_id = fa.id
-                    AND a.file_asset_version_id = fav.id
-                    AND sa.enterprise_id = :enterprise_id
-                    AND a.attachment_status = 'available'
-                    AND a.scan_status = 'clean'
-                    AND a.deleted_at IS NULL
+              AND (
+                  EXISTS (
+                      SELECT 1 FROM file_asset_version_scan_state ss
+                      WHERE ss.file_asset_version_id = fav.id
+                        AND ss.scan_status = 'clean'
+                        AND ss.availability_status = 'available'
+                        AND COALESCE(
+                            fav.detected_mime_type,
+                            (SELECT a.detected_mime_type
+                             FROM supplier_application_attachment a
+                             WHERE a.file_asset_id = fa.id
+                               AND a.file_asset_version_id = fav.id
+                               AND a.deleted_at IS NULL
+                             ORDER BY a.created_at DESC, a.id DESC
+                             LIMIT 1)
+                        ) IN ('image/jpeg', 'image/png')
+                  )
+                  OR (
+                      NOT EXISTS (
+                          SELECT 1 FROM file_asset_version_scan_state ss
+                          WHERE ss.file_asset_version_id = fav.id
+                      )
+                      AND EXISTS (
+                          SELECT 1
+                          FROM supplier_application_attachment a
+                          JOIN supplier_application sa ON sa.id = a.application_id
+                          WHERE a.file_asset_id = fa.id
+                            AND a.file_asset_version_id = fav.id
+                            AND sa.enterprise_id = :enterprise_id
+                            AND a.attachment_status = 'available'
+                            AND a.scan_status = 'clean'
+                            AND a.deleted_at IS NULL
+                            AND a.detected_mime_type IN ('image/jpeg', 'image/png')
+                      )
+                  )
+              )
+              AND (
+                  fa.owner_enterprise_id = :enterprise_id
+                  OR (
+                      fa.owner_enterprise_id IS NULL
+                      AND EXISTS (
+                          SELECT 1
+                          FROM supplier_application_attachment owner_attachment
+                          JOIN supplier_application owner_application
+                            ON owner_application.id = owner_attachment.application_id
+                          WHERE owner_attachment.file_asset_id = fa.id
+                            AND owner_attachment.file_asset_version_id = fav.id
+                            AND owner_application.enterprise_id = :enterprise_id
+                            AND owner_attachment.deleted_at IS NULL
+                      )
+                  )
               )
             """
         ),

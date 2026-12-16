@@ -981,10 +981,8 @@ async function scenario6(cdp, tmp) {
   const pngPath = join(tmp, "e2e-fixture.png");
   writeFileSync(pngPath, png);
 
-  const appPick = await selectOption(
-    cdp,
-    `Array.from(document.querySelectorAll(".ant-modal .invite-field")).find((f) => f.innerText.includes("关联供应商申请"))`,
-    "new_supplier",
+  const hasApplicationField = await cdp.eval(
+    `Array.from(document.querySelectorAll(".ant-modal .invite-field")).some((f) => f.innerText.includes("关联供应商申请"))`,
   );
   await cdp.send("DOM.enable");
   const doc = await cdp.send("DOM.getDocument", { depth: -1, pierce: true });
@@ -1006,15 +1004,16 @@ async function scenario6(cdp, tmp) {
   const intentKeys = intent && intent.body ? Object.keys(intent.body).sort().join(",") : "";
   record(
     "S6 图片上传协议：intent → 带 token 的二进制上传 → 绑定，三段路径与字段正确",
-    openUpload === "ok" && appPick === "ok" && confirm === "ok"
-      && intentKeys === "application_id,enterprise_id,filename,mime_type,size_bytes"
+    openUpload === "ok" && hasApplicationField === false && confirm === "ok"
+      && intentKeys === "enterprise_id,filename,mime_type,model_id,size_bytes,variant_id"
+      && !("application_id" in (intent && intent.body ? intent.body : {}))
       && intent.path === "/api/v1/workbench/products/prod-1/images/upload-intents"
       && binary && binary.uploadToken === "mock-upload-token-1"
       && binary.hasPngSignature === true && binary.bytes > 0
       && bind && bind.body && bind.body.file_asset_id === "file-asset-1"
       && bind.body.file_asset_version_id === "file-asset-version-1",
     {
-      openUpload, appPick, confirm,
+      openUpload, hasApplicationField, confirm,
       intentPath: intent && intent.path,
       intentKeys,
       binary: binary ? { token: binary.uploadToken, bytes: binary.bytes, png: binary.hasPngSignature } : null,

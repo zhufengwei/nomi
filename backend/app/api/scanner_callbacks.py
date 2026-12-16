@@ -1,14 +1,13 @@
 """Authenticated scanner callback endpoint with durable replay and object binding."""
 
 import hashlib
-from datetime import UTC, datetime
+import json
 from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -23,7 +22,7 @@ class ScannerCallback(BaseModel):
 
     event_id: str = Field(min_length=1, max_length=160, pattern=r"^\S+$")
     job_id: UUID
-    attachment_id: UUID
+    attachment_id: UUID | None = None
     file_asset_version_id: UUID
     object_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     verdict: Literal["clean", "malicious", "error"]
@@ -67,155 +66,60 @@ async def receive_scanner_callback(
 
     body_sha256 = hashlib.sha256(body).hexdigest()
     issued_at = int(timestamp)
-    try:
-        async with session.begin():
-            existing_event = await session.execute(
-                text(
-                    """
-                    SELECT id, callback_body_sha256, callback_timestamp
-                    FROM supplier_attachment_scan_job
-                    WHERE callback_event_id = :event_id
-                    """
-                ),
-                {"event_id": callback.event_id},
-            )
-            replay = existing_event.mappings().one_or_none()
-            if replay is not None:
-                if (
-                    str(replay["id"]) == str(callback.job_id)
-                    and replay["callback_body_sha256"] == body_sha256
-                    and replay["callback_timestamp"] == issued_at
-                ):
-                    return {"accepted": True, "duplicate": True}
-                raise HTTPException(status_code=409, detail="Scanner event ID was already used")
 
-            job_result = await session.execute(
-                text(
-                    """
-                    SELECT id, attachment_id, file_asset_version_id, object_sha256,
-                           provider_id, status, lease_expires_at
-                    FROM supplier_attachment_scan_job
-                    WHERE id = :job_id
-                    FOR UPDATE
-                    """
-                ),
-                {"job_id": callback.job_id},
-            )
-            job = job_result.mappings().one_or_none()
-            if job is None:
-                raise HTTPException(status_code=404, detail="Scan job not found")
-            if (
-                job["provider_id"] != configured_provider
-                or job["provider_id"] != provider_id
-                or str(job["attachment_id"]) != str(callback.attachment_id)
-                or str(job["file_asset_version_id"]) != str(callback.file_asset_version_id)
-                or job["object_sha256"] != callback.object_sha256
-            ):
-                raise HTTPException(status_code=409, detail="Scanner callback does not match the scan job")
-            if (
-                job["status"] != "submitted"
-                or job["lease_expires_at"] is None
-                or job["lease_expires_at"] <= datetime.now(UTC)
-            ):
-                raise HTTPException(status_code=409, detail="Scan job is not awaiting a live dispatch lease")
+    async with session.begin():
+        result = await session.execute(
+            text(
+                """
+                SELECT nomi_apply_scan_verdict(
+                    :provider_id,
+                    CAST(:job_id AS uuid),
+                    CAST(:attachment_id AS uuid),
+                    CAST(:version_id AS uuid),
+                    :object_sha256,
+                    :verdict,
+                    :failure_code,
+                    :event_id,
+                    CAST(:callback_timestamp AS bigint),
+                    :body_sha256
+                )::text AS outcome
+                """
+            ),
+            {
+                "provider_id": configured_provider,
+                "job_id": callback.job_id,
+                "attachment_id": callback.attachment_id,
+                "version_id": callback.file_asset_version_id,
+                "object_sha256": callback.object_sha256,
+                "verdict": callback.verdict,
+                "failure_code": callback.failure_code,
+                "event_id": callback.event_id,
+                "callback_timestamp": issued_at,
+                "body_sha256": body_sha256,
+            },
+        )
+        outcome = json.loads(result.scalar_one())
 
-            attachment_result = await session.execute(
-                text(
-                    """
-                    SELECT id, attachment_status, scan_status
-                    FROM supplier_application_attachment
-                    WHERE id = :attachment_id
-                      AND file_asset_version_id = :version_id
-                      AND sha256 = :object_sha256
-                      AND deleted_at IS NULL
-                    FOR UPDATE
-                    """
-                ),
-                {
-                    "attachment_id": callback.attachment_id,
-                    "version_id": callback.file_asset_version_id,
-                    "object_sha256": callback.object_sha256,
-                },
-            )
-            attachment = attachment_result.mappings().one_or_none()
-            if (
-                attachment is None
-                or attachment["attachment_status"] != "pending_validation"
-                or attachment["scan_status"] != "pending"
-            ):
-                raise HTTPException(status_code=409, detail="Attachment is not awaiting this scan result")
-
-            if callback.verdict == "clean":
-                job_status, attachment_status, scan_status, verdict = (
-                    "clean", "available", "clean", "clean"
-                )
-            elif callback.verdict == "malicious":
-                job_status, attachment_status, scan_status, verdict = (
-                    "infected", "quarantined", "infected", "malicious"
-                )
-            else:
-                job_status, attachment_status, scan_status, verdict = (
-                    "error", "pending_validation", "error", "error"
-                )
-
-            await session.execute(
-                text(
-                    """
-                    UPDATE supplier_attachment_scan_job
-                    SET status = :status, verdict = :verdict, failure_code = :failure_code,
-                        callback_event_id = :event_id, callback_received_at = now(),
-                        callback_timestamp = :callback_timestamp,
-                        callback_body_sha256 = :body_sha256, lease_expires_at = NULL, updated_at = now()
-                    WHERE id = :job_id
-                    """
-                ),
-                {
-                    "status": job_status,
-                    "verdict": verdict,
-                    "failure_code": callback.failure_code,
-                    "event_id": callback.event_id,
-                    "callback_timestamp": issued_at,
-                    "body_sha256": body_sha256,
-                    "job_id": callback.job_id,
-                },
-            )
-            attachment_update = await session.execute(
-                text(
-                    """
-                    UPDATE supplier_application_attachment
-                    SET attachment_status = :attachment_status,
-                        scan_status = :scan_status,
-                        verified_at = CASE WHEN :is_clean THEN now() ELSE NULL END
-                    WHERE id = :attachment_id
-                      AND file_asset_version_id = :version_id
-                      AND sha256 = :object_sha256
-                    RETURNING id
-                    """
-                ),
-                {
-                    "attachment_status": attachment_status,
-                    "scan_status": scan_status,
-                    # A separate boolean bind keeps the CASE condition unambiguously
-                    # boolean for asyncpg; :scan_status is only assigned to a varchar
-                    # column, so PostgreSQL never has to reconcile two inferred types.
-                    "is_clean": callback.verdict == "clean",
-                    "attachment_id": callback.attachment_id,
-                    "version_id": callback.file_asset_version_id,
-                    "object_sha256": callback.object_sha256,
-                },
-            )
-            updated_attachment_ids = attachment_update.scalars().all()
-            if (
-                attachment_update.rowcount != 1
-                or len(updated_attachment_ids) != 1
-                or str(updated_attachment_ids[0]) != str(callback.attachment_id)
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail="Attachment is no longer awaiting this scan result",
-                )
-    except IntegrityError as exc:
-        await session.rollback()
-        raise HTTPException(status_code=409, detail="Scanner event conflicts with existing evidence") from exc
-
+    code = outcome.get("code")
+    if code == "duplicate":
+        return {"accepted": True, "duplicate": True}
+    if code == "event_conflict":
+        raise HTTPException(status_code=409, detail="Scanner event ID was already used")
+    if code == "evidence_conflict":
+        raise HTTPException(status_code=409, detail="Scanner event conflicts with existing evidence")
+    if code == "not_found":
+        raise HTTPException(status_code=404, detail="Scan job not found")
+    if code == "mismatch":
+        raise HTTPException(status_code=409, detail="Scanner callback does not match the scan job")
+    if code == "not_awaiting":
+        raise HTTPException(status_code=409, detail="Scan job is not awaiting a live dispatch lease")
+    if code == "attachment_not_awaiting":
+        raise HTTPException(status_code=409, detail="Attachment is not awaiting this scan result")
+    if code == "attachment_state":
+        raise HTTPException(
+            status_code=409,
+            detail="Attachment is no longer awaiting this scan result",
+        )
+    if code != "ok":
+        raise HTTPException(status_code=500, detail="Scanner verdict could not be applied")
     return {"accepted": True, "duplicate": False, "verdict": callback.verdict}

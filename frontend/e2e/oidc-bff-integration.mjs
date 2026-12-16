@@ -880,26 +880,44 @@ function readMediaScanState(versionId) {
   assertUuid(versionId, "file_asset_version_id");
   return queryPsqlJson(`
     SELECT json_build_object(
-      'attachment_status', a.attachment_status,
-      'scan_status', a.scan_status,
-      'verified_at_present', a.verified_at IS NOT NULL,
-      'attachment_sha256', a.sha256,
+      'attachment_status', CASE
+        WHEN ss.file_asset_version_id IS NOT NULL THEN
+          CASE ss.availability_status
+            WHEN 'available' THEN 'available'
+            WHEN 'quarantined' THEN 'quarantined'
+            ELSE 'pending_validation'
+          END
+        ELSE a.attachment_status
+      END,
+      'scan_status', COALESCE(ss.scan_status, a.scan_status),
+      'availability_status', ss.availability_status,
+      'verified_at_present', COALESCE(ss.verified_at, a.verified_at) IS NOT NULL,
+      'attachment_sha256', fav.sha256,
       'job_status', j.status,
       'job_verdict', j.verdict,
       'job_failure_code', j.failure_code,
       'job_provider_id', j.provider_id,
       'job_callback_event_id_present', j.callback_event_id IS NOT NULL
     )::text
-    FROM supplier_application_attachment a
+    FROM file_asset_version fav
+    LEFT JOIN file_asset_version_scan_state ss
+      ON ss.file_asset_version_id = fav.id
+    LEFT JOIN LATERAL (
+      SELECT a.attachment_status, a.scan_status, a.verified_at
+      FROM supplier_application_attachment a
+      WHERE a.file_asset_version_id = fav.id
+        AND a.deleted_at IS NULL
+      ORDER BY a.created_at DESC, a.id DESC
+      LIMIT 1
+    ) a ON TRUE
     LEFT JOIN LATERAL (
       SELECT status, verdict, failure_code, provider_id, callback_event_id
       FROM supplier_attachment_scan_job
-      WHERE attachment_id = a.id
-        AND file_asset_version_id = a.file_asset_version_id
+      WHERE file_asset_version_id = fav.id
       ORDER BY attempt_number DESC, created_at DESC
       LIMIT 1
     ) j ON TRUE
-    WHERE a.file_asset_version_id = '${versionId}'::uuid
+    WHERE fav.id = '${versionId}'::uuid
     LIMIT 1
   `);
 }
@@ -1077,37 +1095,56 @@ function psqlJson(sql) {
   return JSON.parse(output);
 }
 
-function latestAttachment(applicationId, filename) {
+function latestUploadedVersion(filename) {
   return psqlJson(`
     SELECT json_build_object(
-      'attachment_id', a.id::text,
-      'file_asset_id', a.file_asset_id::text,
-      'file_asset_version_id', a.file_asset_version_id::text,
-      'attachment_status', a.attachment_status,
-      'scan_status', a.scan_status,
-      'sha256', a.sha256
+      'file_asset_id', fav.file_asset_id::text,
+      'file_asset_version_id', fav.id::text,
+      'attachment_status', CASE
+        WHEN ss.file_asset_version_id IS NOT NULL THEN
+          CASE ss.availability_status
+            WHEN 'available' THEN 'available'
+            WHEN 'quarantined' THEN 'quarantined'
+            ELSE 'pending_validation'
+          END
+        ELSE a.attachment_status
+      END,
+      'scan_status', COALESCE(ss.scan_status, a.scan_status),
+      'sha256', fav.sha256
     )::text
-    FROM supplier_application_attachment a
-    WHERE a.application_id = ${sqlLiteral(applicationId)}::uuid
-      AND a.file_name = ${sqlLiteral(filename)}
-      AND a.deleted_at IS NULL
-    ORDER BY a.created_at DESC, a.id DESC
+    FROM file_asset_version fav
+    JOIN file_asset fa ON fa.id = fav.file_asset_id
+    LEFT JOIN file_asset_version_scan_state ss
+      ON ss.file_asset_version_id = fav.id
+    LEFT JOIN LATERAL (
+      SELECT a.attachment_status
+      FROM supplier_application_attachment a
+      WHERE a.file_asset_version_id = fav.id
+        AND a.deleted_at IS NULL
+      ORDER BY a.created_at DESC, a.id DESC
+      LIMIT 1
+    ) a ON TRUE
+    WHERE fav.original_name = ${sqlLiteral(filename)}
+      AND fa.storage_key LIKE 'enterprise-uploads/%'
+    ORDER BY fav.created_at DESC, fav.id DESC
     LIMIT 1;
   `);
 }
 
 /**
- * Explicit CI-only scanner fixture. The production scanner writes these same
- * columns after inspecting the stored object; this helper never fakes a
- * production scan result outside the disposable browser database.
+ * Explicit CI-only scanner fixture for the canonical scan state. The
+ * production scanner writes these same columns through the signed callback;
+ * this helper never fakes a production scan result outside the disposable
+ * browser database.
  */
-function setAttachmentState(attachmentId, attachmentStatus, scanStatus) {
+function setVersionScanState(versionId, scanStatus, availabilityStatus) {
   runPsql(
-    `UPDATE supplier_application_attachment
-     SET attachment_status = ${sqlLiteral(attachmentStatus)},
-         scan_status = ${sqlLiteral(scanStatus)},
-         verified_at = CASE WHEN ${sqlLiteral(scanStatus)} = 'clean' THEN now() ELSE NULL END
-     WHERE id = ${sqlLiteral(attachmentId)}::uuid;`,
+    `UPDATE file_asset_version_scan_state
+     SET scan_status = ${sqlLiteral(scanStatus)},
+         availability_status = ${sqlLiteral(availabilityStatus)},
+         verified_at = CASE WHEN ${sqlLiteral(scanStatus)} = 'clean' THEN now() ELSE NULL END,
+         updated_at = now()
+     WHERE file_asset_version_id = ${sqlLiteral(versionId)}::uuid;`,
     { env: process.env, encoding: "utf8" },
   );
 }
@@ -1139,16 +1176,50 @@ function cleanupBrowserFixture(fixture) {
       v_facility_ids uuid[];
     BEGIN
       PERFORM set_config('lock_timeout', '5s', true);
-      SELECT array_agg(file_asset_id) INTO v_asset_ids
-      FROM supplier_application_attachment
-      WHERE application_id IN (
-        ${sqlLiteral(applicationId)}::uuid,
-        ${sqlLiteral(outsiderApplicationId)}::uuid
-      );
+      SELECT array_agg(DISTINCT fa.id) INTO v_asset_ids
+      FROM file_asset fa
+      WHERE fa.id IN (
+          SELECT file_asset_id FROM supplier_application_attachment
+          WHERE application_id IN (
+            ${sqlLiteral(applicationId)}::uuid,
+            ${sqlLiteral(outsiderApplicationId)}::uuid
+          )
+        )
+        OR fa.owner_enterprise_id IN (
+          ${sqlLiteral(enterpriseId)}::uuid,
+          ${sqlLiteral(outsiderId)}::uuid,
+          ${sqlLiteral(thirdId)}::uuid
+        )
+        OR fa.id IN (
+          SELECT consumed_asset_id FROM upload_session
+          WHERE owner_enterprise_id IN (
+            ${sqlLiteral(enterpriseId)}::uuid,
+            ${sqlLiteral(outsiderId)}::uuid,
+            ${sqlLiteral(thirdId)}::uuid
+          )
+            AND consumed_asset_id IS NOT NULL
+        )
+        OR fa.id IN (
+          SELECT file_asset_id FROM product_image
+          WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid
+        );
+
+      DELETE FROM upload_session
+      WHERE owner_enterprise_id IN (
+          ${sqlLiteral(enterpriseId)}::uuid,
+          ${sqlLiteral(outsiderId)}::uuid,
+          ${sqlLiteral(thirdId)}::uuid
+        )
+        OR application_id IN (
+          ${sqlLiteral(applicationId)}::uuid,
+          ${sqlLiteral(outsiderApplicationId)}::uuid
+        )
+        OR (v_asset_ids IS NOT NULL AND consumed_asset_id = ANY(v_asset_ids));
 
       DELETE FROM product_image WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid;
       DELETE FROM file_asset_relation
-      WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid);
+      WHERE product_id IN (SELECT id FROM product WHERE enterprise_id = ${sqlLiteral(enterpriseId)}::uuid)
+         OR (v_asset_ids IS NOT NULL AND file_asset_id = ANY(v_asset_ids));
       DELETE FROM supplier_attachment_upload_intent
       WHERE application_id IN (
         ${sqlLiteral(applicationId)}::uuid,
@@ -1161,7 +1232,10 @@ function cleanupBrowserFixture(fixture) {
           ${sqlLiteral(applicationId)}::uuid,
           ${sqlLiteral(outsiderApplicationId)}::uuid
         )
-      );
+      )
+      OR (v_asset_ids IS NOT NULL AND file_asset_version_id IN (
+        SELECT id FROM file_asset_version WHERE file_asset_id = ANY(v_asset_ids)
+      ));
       DELETE FROM supplier_application_attachment
       WHERE application_id IN (
         ${sqlLiteral(applicationId)}::uuid,
@@ -1524,7 +1598,7 @@ async function main() {
     }
     const cleanFixture = mediaFixtures[0];
     const productImagesPath = `/api/backend/workbench/products/${product.product_id}/images`;
-    const uploadAttachmentPath = `/api/backend/supplier-applications/${seeded.application_id}/attachments`;
+    const uploadContentPathPattern = /^\/api\/backend\/workbench\/upload-sessions\/[^/]+\/content$/;
     const uploadModalTitle = "上传产品图片";
 
     const mediaNetwork = [];
@@ -1532,7 +1606,13 @@ async function main() {
       try {
         const url = new URL(request.url);
         if (url.pathname.startsWith("/api/backend/")) {
-          mediaNetwork.push({ requestId, method: request.method, path: url.pathname, status: null });
+          mediaNetwork.push({
+            requestId,
+            method: request.method,
+            path: url.pathname,
+            status: null,
+            postData: request.postData || null,
+          });
         }
       } catch {
         // Ignore non-URL or browser-internal requests.
@@ -1582,16 +1662,14 @@ async function main() {
       await waitFor(async () => cdp.evaluate(`(() => {
         const visible = (item) => item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden';
         const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => visible(item) && item.innerText.includes(${JSON.stringify(uploadModalTitle)}));
-        const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes('关联供应商申请'));
-        return Boolean(field?.querySelector('.ant-select:not(.ant-select-disabled)'));
-      })()`), "upload product image modal with enabled application select");
-      const applicationLabel = `new_supplier · draft · ${seeded.application_id.slice(0, 8)}`;
-      await chooseSelectOption(cdp, "关联供应商申请", applicationLabel, uploadModalTitle);
-      await waitFor(async () => cdp.evaluate(`(() => {
+        return Boolean(modal);
+      })()`), "upload product image modal");
+      const hasApplicationField = await cdp.evaluate(`(() => {
         const visible = (item) => item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden';
         const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => visible(item) && item.innerText.includes(${JSON.stringify(uploadModalTitle)}));
-        return Boolean(modal && modal.innerText.includes(${JSON.stringify(seeded.application_id.slice(0, 8))}));
-      })()`), "supplier application selected in upload modal");
+        return Array.from(modal?.querySelectorAll('.invite-field') || []).some((item) => item.innerText.includes('关联供应商申请'));
+      })()`);
+      assert(hasApplicationField === false, "Product image upload modal must not require a supplier application");
     }
 
     async function runUiMediaUpload(fixture) {
@@ -1643,13 +1721,14 @@ async function main() {
       await waitFor(async () => {
         const slice = mediaNetwork.slice(networkStart);
         const intent = slice.find((item) => item.method === "POST" && item.path === `${productImagesPath}/upload-intents`);
-        const upload = slice.find((item) => item.method === "POST" && item.path === uploadAttachmentPath);
+        const upload = slice.find((item) => item.method === "POST" && uploadContentPathPattern.test(item.path));
         return Boolean(intent?.status === 201 && upload?.status === 201);
-      }, "UI upload-intent and multipart upload HTTP 201", 10000);
+      }, "UI generic upload-intent and upload content HTTP 201", 10000);
 
       const stateBefore = readMediaScanState(versionId);
       assert(stateBefore.attachment_status === "pending_validation", `Expected pending_validation before callback, got ${stateBefore.attachment_status}`);
       assert(stateBefore.scan_status === "pending", `Expected pending scan before callback, got ${stateBefore.scan_status}`);
+      assert(stateBefore.availability_status === "unavailable", `Expected unavailable before callback, got ${stateBefore.availability_status}`);
       assert(stateBefore.verified_at_present === false, "Attachment must not have verified_at before a clean callback");
       assert(stateBefore.job_status === "queued", `Expected queued scan job before claim, got ${stateBefore.job_status}`);
       assert(stateBefore.job_provider_id === scannerProviderId, "Scan job provider does not match the configured test scanner provider");
@@ -1666,9 +1745,9 @@ async function main() {
 
       const stateAfter = readMediaScanState(versionId);
       const expectedStates = {
-        clean: { attachment_status: "available", scan_status: "clean", verified_at_present: true, job_status: "clean", job_verdict: "clean", job_failure_code: null },
-        error: { attachment_status: "pending_validation", scan_status: "error", verified_at_present: false, job_status: "error", job_verdict: "error", job_failure_code: "e2e_simulated_error" },
-        malicious: { attachment_status: "quarantined", scan_status: "infected", verified_at_present: false, job_status: "infected", job_verdict: "malicious", job_failure_code: "e2e_simulated_malware" },
+        clean: { attachment_status: "available", scan_status: "clean", availability_status: "available", verified_at_present: true, job_status: "clean", job_verdict: "clean", job_failure_code: null },
+        error: { attachment_status: "pending_validation", scan_status: "error", availability_status: "unavailable", verified_at_present: false, job_status: "error", job_verdict: "error", job_failure_code: "e2e_simulated_error" },
+        malicious: { attachment_status: "quarantined", scan_status: "infected", availability_status: "quarantined", verified_at_present: false, job_status: "infected", job_verdict: "malicious", job_failure_code: "e2e_simulated_malware" },
       }[fixture.verdict];
       for (const [key, expected] of Object.entries(expectedStates)) {
         assert(stateAfter[key] === expected, `After ${fixture.verdict} callback expected ${key}=${expected}, got ${stateAfter[key]}`);
@@ -1740,8 +1819,12 @@ async function main() {
         assert(productMediaState.images[0].caption === fixture.caption, "PostgreSQL image caption mismatch");
 
         const cleanNetwork = mediaNetwork.slice(networkStart);
-        assert(cleanNetwork.some((item) => item.method === "POST" && item.path === `${productImagesPath}/upload-intents` && item.status === 201), "UI upload-intent HTTP 201 was not observed");
-        assert(cleanNetwork.some((item) => item.method === "POST" && item.path === uploadAttachmentPath && item.status === 201), "UI multipart upload HTTP 201 was not observed");
+        const cleanIntent = cleanNetwork.find((item) => item.method === "POST" && item.path === `${productImagesPath}/upload-intents` && item.status === 201);
+        assert(cleanIntent, "UI upload-intent HTTP 201 was not observed");
+        const cleanIntentBody = JSON.parse(cleanIntent.postData || "{}");
+        assert(cleanIntentBody.enterprise_id === seeded.enterprise_id, "UI upload intent enterprise mismatch: " + JSON.stringify(cleanIntentBody));
+        assert(!("application_id" in cleanIntentBody), "UI generic upload intent must not include application_id: " + JSON.stringify(cleanIntentBody));
+        assert(cleanNetwork.some((item) => item.method === "POST" && uploadContentPathPattern.test(item.path) && item.status === 201), "UI generic upload content HTTP 201 was not observed");
         assert(cleanNetwork.some((item) => item.method === "POST" && item.path === productImagesPath && item.status === 201), "UI clean bind HTTP 201 was not observed");
         console.log("[browser] clean UI upload -> scan callback -> render/checksum verified", JSON.stringify({ imageId: cleanImageId, sha256: fixture.sha256, contentType: contentCheck.contentType }));
         return { verdict: fixture.verdict, versionId, assetId, imageId: cleanImageId, attachmentStatus: stateAfter.attachment_status, scanStatus: stateAfter.scan_status, jobStatus: stateAfter.job_status, checksumVerified: true };
@@ -1800,7 +1883,6 @@ async function main() {
         headers: {"Content-Type": "application/json"},
         body: JSON.stringify({
           enterprise_id: ${JSON.stringify(seeded.outsider_enterprise_id)},
-          application_id: ${JSON.stringify(seeded.application_id)},
           filename: "outsider.png",
           mime_type: "image/png",
           size_bytes: ${cleanFixture.bytes.length},
@@ -1821,16 +1903,13 @@ async function main() {
     const imageFilename = "browser-product.png";
     await clickButtonText(cdp, "上传图片", ".ant-drawer");
     await waitFor(async () => cdp.evaluate("Array.from(document.querySelectorAll('.ant-modal')).some((item) => item.innerText.includes('上传产品图片') && item.getClientRects().length > 0 && getComputedStyle(item).visibility !== 'hidden')"), "product image modal");
-    // The application options load asynchronously; the select is disabled until
-    // the fetch resolves, so wait for it to become actionable before opening it.
-    await waitFor(async () => cdp.evaluate("(() => { const modal = Array.from(document.querySelectorAll('.ant-modal')).find((item) => item.getClientRects().length > 0 && item.innerText.includes('上传产品图片')); const field = Array.from(modal?.querySelectorAll('.invite-field') || []).find((item) => item.innerText.includes('关联供应商申请')); const select = field?.querySelector('.ant-select'); return Boolean(select && !select.classList.contains('ant-select-disabled')); })()"), "image application options loaded");
-    await chooseSelectOption(cdp, "关联供应商申请", seeded.application_id.slice(0, 8), "上传产品图片");
+    assert(await cdp.evaluate("Array.from(document.querySelectorAll('.ant-modal .invite-field')).some((item) => item.innerText.includes('关联供应商申请'))") === false, "Product image upload modal must not require a supplier application");
     await setFileInput(cdp, ".ant-modal input[type=file]", imageFixturePath);
     await clickButtonText(cdp, "上传并绑定", ".ant-modal");
     await waitFor(async () => cdp.evaluate("document.body.innerText.includes('等待安全扫描')"), "pending image binding rejected");
-    const pendingAttachment = latestAttachment(seeded.application_id, imageFilename);
+    const pendingAttachment = latestUploadedVersion(imageFilename);
     assert(pendingAttachment.scan_status === "pending", "Uploaded image should start in pending scan state");
-    console.log("[browser] image upload created pending scan attachment", pendingAttachment.attachment_id);
+    console.log("[browser] image upload created pending version scan state", pendingAttachment.file_asset_version_id);
 
     const imageBindUrl = "/api/backend/workbench/products/" + product.product_id + "/images";
     const bindImage = (assetId, versionId) => cdp.evaluate(
@@ -1840,19 +1919,17 @@ async function main() {
     const pendingBind = await bindImage(pendingAttachment.file_asset_id, pendingAttachment.file_asset_version_id);
     assert(pendingBind.status === 409 && /awaiting the security scan/.test(String(pendingBind.body?.detail)), "Pending image binding was not rejected: " + JSON.stringify(pendingBind));
 
-    setAttachmentState(pendingAttachment.attachment_id, "quarantined", "infected");
+    setVersionScanState(pendingAttachment.file_asset_version_id, "infected", "quarantined");
     const infectedBind = await bindImage(pendingAttachment.file_asset_id, pendingAttachment.file_asset_version_id);
     assert(infectedBind.status === 409 && /quarantined/.test(String(infectedBind.body?.detail)), "Infected image binding was not rejected: " + JSON.stringify(infectedBind));
 
-    setAttachmentState(pendingAttachment.attachment_id, "pending_validation", "error");
+    setVersionScanState(pendingAttachment.file_asset_version_id, "error", "unavailable");
     const errorBind = await bindImage(pendingAttachment.file_asset_id, pendingAttachment.file_asset_version_id);
     assert(errorBind.status === 409 && /could not be confirmed/.test(String(errorBind.body?.detail)), "Unknown scan state binding was not rejected: " + JSON.stringify(errorBind));
 
-    setAttachmentState(pendingAttachment.attachment_id, "rejected", "clean");
-    const rejectedBind = await bindImage(pendingAttachment.file_asset_id, pendingAttachment.file_asset_version_id);
-    assert(rejectedBind.status === 409 && /rejected by security validation/.test(String(rejectedBind.body?.detail)), "Rejected image binding was not rejected: " + JSON.stringify(rejectedBind));
-
-    setAttachmentState(pendingAttachment.attachment_id, "available", "clean");
+    // Canonical scan state has no "rejected" state (that remains a legacy
+    // attachment projection covered by the backend PG16 regression test).
+    setVersionScanState(pendingAttachment.file_asset_version_id, "clean", "available");
     const boundImage = await bindImage(pendingAttachment.file_asset_id, pendingAttachment.file_asset_version_id);
     assert(boundImage.status === 201 && boundImage.body?.image_id, "Clean image could not be bound: " + JSON.stringify(boundImage));
     const imageId = boundImage.body.image_id;
@@ -1874,10 +1951,11 @@ async function main() {
       SELECT json_build_object(
         'image_count', count(*),
         'relation_count', (SELECT count(*) FROM file_asset_relation WHERE product_id = ${sqlLiteral(product.product_id)}::uuid AND file_asset_id = ${sqlLiteral(pendingAttachment.file_asset_id)}::uuid AND relation_type = 'product_image'),
-        'scan_status', max(a.scan_status)
+        'scan_status', max(COALESCE(ss.scan_status, a.scan_status))
       )::text
       FROM product_image pi
-      JOIN supplier_application_attachment a ON a.file_asset_id = pi.file_asset_id AND a.file_asset_version_id = pi.file_asset_version_id
+      JOIN file_asset_version_scan_state ss ON ss.file_asset_version_id = pi.file_asset_version_id
+      LEFT JOIN supplier_application_attachment a ON a.file_asset_id = pi.file_asset_id AND a.file_asset_version_id = pi.file_asset_version_id
       WHERE pi.id = ${sqlLiteral(imageId)}::uuid AND pi.product_id = ${sqlLiteral(product.product_id)}::uuid;
     `);
     assert(Number(dbImageState.image_count) === 1, "PostgreSQL product_image row missing");

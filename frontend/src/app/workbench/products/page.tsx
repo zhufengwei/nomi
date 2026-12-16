@@ -64,7 +64,6 @@ interface FactoryOption {
   relation_type?: string | null;
   profile_status?: string | null;
 }
-interface ApplicationOption { id: string; enterprise_id?: string | null; status: string; application_kind: string; }
 interface UploadedAsset { file_asset_id: string; file_asset_version_id: string; }
 interface PendingImage {
   enterpriseId: string;
@@ -207,10 +206,6 @@ export default function ProductsPage() {
   const [editDescription, setEditDescription] = useState("");
   const [imageModalOpen, setImageModalOpen] = useState(false);
   const [imageContextEnterpriseId, setImageContextEnterpriseId] = useState<string | null>(null);
-  const [imageApplicationsState, setImageApplicationsState] = useState<{ enterpriseId: string | null; items: ApplicationOption[] }>({ enterpriseId: null, items: [] });
-  const imageApplications = imageApplicationsState.enterpriseId === selectedEnterpriseId ? imageApplicationsState.items : [];
-  const [imageApplicationId, setImageApplicationId] = useState<string>();
-  const [imageApplicationsLoading, setImageApplicationsLoading] = useState(false);
   const [imageFile, setImageFile] = useState<File | null>(null);
   const [imageCaption, setImageCaption] = useState("");
   const [imageModelId, setImageModelId] = useState<string>();
@@ -938,29 +933,15 @@ export default function ProductsPage() {
     }
   }
 
-  async function openImageUpload() {
+  function openImageUpload() {
     if (!selectedEnterpriseId || !detail) return;
-    const enterpriseId = selectedEnterpriseId;
-    setImageContextEnterpriseId(enterpriseId);
-    setImageApplicationsState({ enterpriseId, items: [] });
-    setImageApplicationId(undefined);
+    setImageContextEnterpriseId(selectedEnterpriseId);
     setImageFile(null);
     setImageCaption("");
     setImageModelId(undefined);
     setImageVariantId(undefined);
     setImagePrimary(false);
     setImageModalOpen(true);
-    setImageApplicationsLoading(true);
-    try {
-      const result = await apiFetch<{ items: ApplicationOption[] }>("supplier-applications");
-      setImageApplicationsState((current) => current.enterpriseId === enterpriseId
-        ? { enterpriseId, items: (result.items || []).filter((item) => item.enterprise_id === enterpriseId && ["draft", "supplement_required"].includes(item.status)) }
-        : current);
-    } catch (reason) {
-      message.error(apiErrorMessage(reason));
-    } finally {
-      setImageApplicationsLoading(false);
-    }
   }
 
   async function bindImageAsset(pending: PendingImage) {
@@ -980,8 +961,8 @@ export default function ProductsPage() {
   }
 
   async function submitImageUpload() {
-    if (!selectedEnterpriseId || imageContextEnterpriseId !== selectedEnterpriseId || !detail || !imageApplicationId || !imageFile) {
-      message.warning("请选择当前企业的申请和图片文件");
+    if (!selectedEnterpriseId || imageContextEnterpriseId !== selectedEnterpriseId || !detail || !imageFile) {
+      message.warning("请选择图片文件");
       return;
     }
     if (!["image/jpeg", "image/png"].includes(imageFile.type)) {
@@ -1000,7 +981,8 @@ export default function ProductsPage() {
           method: "POST",
           body: JSON.stringify({
             enterprise_id: selectedEnterpriseId,
-            application_id: imageApplicationId,
+            model_id: imageModelId || null,
+            variant_id: imageVariantId || null,
             filename: imageFile.name,
             mime_type: imageFile.type,
             size_bytes: imageFile.size,
@@ -1257,7 +1239,7 @@ export default function ProductsPage() {
             <section>
               <Space style={{ width: "100%", justifyContent: "space-between" }}>
                 <Typography.Title level={5}>产品图片</Typography.Title>
-                {canWrite && <Button onClick={() => void openImageUpload()}>上传图片</Button>}
+                {canWrite && <Button onClick={() => openImageUpload()}>上传图片</Button>}
               </Space>
               <div className="product-image-grid">
                 {detail.images.map((item) => (
@@ -1394,16 +1376,6 @@ export default function ProductsPage() {
         confirmLoading={imageBusy}
         okText="上传并绑定"
       >
-        {!imageApplicationsLoading && imageApplications.length === 0 && (
-          <Alert type="warning" showIcon message="当前企业没有可用的草稿或待补充申请"
-            description="产品图片上传目前复用入库申请附件的安全扫描通道；请先创建或恢复一份草稿/待补充申请。独立企业文件上传仍在后续开发计划中。" />
-        )}
-        <div className="invite-field">
-          <Typography.Text strong>关联供应商申请</Typography.Text>
-          <Select loading={imageApplicationsLoading} disabled={imageApplicationsLoading || imageApplications.length === 0}
-            style={{ width: "100%" }} value={imageApplicationId} onChange={setImageApplicationId}
-            options={imageApplications.map((item) => ({ value: item.id, label: `${item.application_kind} · ${item.status} · ${item.id.slice(0, 8)}` }))} />
-        </div>
         <div className="invite-field">
           <Typography.Text strong>选择图片（JPEG/PNG，最大 20 MB）</Typography.Text>
           <input className="file-input" type="file" accept="image/jpeg,image/png" onChange={(event) => setImageFile(event.target.files?.[0] || null)} />
@@ -1430,7 +1402,7 @@ export default function ProductsPage() {
         <div className="invite-field">
           <label className="inline-checkbox"><input type="checkbox" checked={imagePrimary} onChange={(event) => setImagePrimary(event.target.checked)} /> 设为产品主图</label>
         </div>
-        <Typography.Paragraph className="page-note">上传后必须通过安全扫描才可绑定和展示。图片由企业自主提交，不代表平台核验产品真实性。</Typography.Paragraph>
+        <Typography.Paragraph className="page-note">上传使用企业通用上传会话，不依赖供应商申请；图片必须通过安全扫描才可绑定和展示。图片由企业自主提交，不代表平台核验产品真实性。</Typography.Paragraph>
       </Modal>
       <Modal
         title="确认设为平台主分类"

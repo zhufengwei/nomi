@@ -12,15 +12,16 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import StreamingResponse
 
+from app.api.upload_errors import upload_http_error
 from app.core.auth import get_current_account
 from app.core.config import get_settings
 from app.db.session import get_db_session
 from app.storage.local import LocalPrivateStorage
-from app.storage.scan_jobs import enqueue_scan_job
 
 router = APIRouter(prefix="/supplier-applications", tags=["supplier-attachments"])
 
@@ -267,9 +268,6 @@ async def upload_supplier_attachment(
     settings = get_settings()
     token_hash = hashlib.sha256(upload_token.encode("utf-8")).hexdigest()
     stored_key: str | None = None
-    attachment_id = uuid4()
-    asset_id = uuid4()
-    version_id = uuid4()
     detected_mime: str | None = None
     actual_sha256 = hashlib.sha256()
     actual_size = 0
@@ -403,96 +401,47 @@ async def upload_supplier_attachment(
                 if stored.size_bytes != actual_size or stored.sha256 != digest:
                     raise HTTPException(status_code=500, detail="Stored file integrity verification failed")
 
-                await session.execute(
-                    text(
-                        """
-                        INSERT INTO file_asset
-                            (id, storage_key, original_name, mime_type, byte_size, sha256,
-                             uploaded_by_account_id, ownership_scope, visibility)
-                        VALUES
-                            (:id, :storage_key, :filename, :mime_type, :size_bytes, :sha256,
-                             CAST(:account_id AS uuid), :ownership_scope, 'private')
-                        """
-                    ),
-                    {
-                        "id": asset_id,
-                        "storage_key": stored_key,
-                        "filename": intent["original_filename"],
-                        "mime_type": detected_mime,
-                        "size_bytes": actual_size,
-                        "sha256": digest,
-                        "account_id": account["id"],
-                        "ownership_scope": (
-                            "enterprise_owned" if intent["enterprise_id"] is not None else "applicant_owned"
+                try:
+                    created_result = await session.execute(
+                        text(
+                            """
+                            SELECT asset_id::text AS asset_id,
+                                   version_id::text AS version_id,
+                                   attachment_id::text AS attachment_id
+                            FROM nomi_complete_legacy_attachment_upload(
+                                :raw_token,
+                                CAST(:account_id AS uuid),
+                                CAST(:application_id AS uuid),
+                                :provider_id,
+                                :storage_key,
+                                :object_sha256,
+                                :byte_size,
+                                :detected_mime_type,
+                                :original_name
+                            )
+                            """
                         ),
-                    },
-                )
-                await session.execute(
-                    text(
-                        """
-                        INSERT INTO file_asset_version
-                            (id, file_asset_id, version_no, storage_key, sha256, byte_size)
-                        VALUES (:id, :asset_id, 1, :storage_key, :sha256, :size_bytes)
-                        """
-                    ),
-                    {
-                        "id": version_id,
-                        "asset_id": asset_id,
-                        "storage_key": stored_key,
-                        "sha256": digest,
-                        "size_bytes": actual_size,
-                    },
-                )
-                await session.execute(
-                    text(
-                        """
-                        INSERT INTO supplier_application_attachment
-                            (id, application_id, step_code, storage_key, file_name, mime_type,
-                             file_size_bytes, uploaded_by_account_id, file_asset_id,
-                             file_asset_version_id, attachment_category, attachment_status,
-                             declared_mime_type, detected_mime_type, sha256, scan_status)
-                        VALUES
-                            (:id, :application_id, :step_code, :storage_key, :filename, :mime_type,
-                             :size_bytes, CAST(:account_id AS uuid), :asset_id,
-                             :version_id, 'evidence', 'pending_validation',
-                             :declared_mime, :detected_mime, :sha256, 'pending')
-                        """
-                    ),
-                    {
-                        "id": attachment_id,
-                        "application_id": application_id,
-                        "step_code": intent["step_code"],
-                        "storage_key": stored_key,
-                        "filename": intent["original_filename"],
-                        "mime_type": detected_mime,
-                        "size_bytes": actual_size,
-                        "account_id": account["id"],
-                        "asset_id": asset_id,
-                        "version_id": version_id,
-                        "declared_mime": intent["declared_mime_type"],
-                        "detected_mime": detected_mime,
-                        "sha256": digest,
-                    },
-                )
-                if settings.supplier_scanner_provider_id.strip():
-                    await enqueue_scan_job(
-                        session,
-                        attachment_id=attachment_id,
-                        file_asset_version_id=version_id,
-                        object_sha256=digest,
-                        provider_id=settings.supplier_scanner_provider_id,
+                        {
+                            "raw_token": upload_token,
+                            "account_id": account["id"],
+                            "application_id": application_id,
+                            "provider_id": settings.supplier_scanner_provider_id.strip(),
+                            "storage_key": stored_key,
+                            "object_sha256": digest,
+                            "byte_size": actual_size,
+                            "detected_mime_type": detected_mime,
+                            "original_name": intent["original_filename"],
+                        },
                     )
-
-                await session.execute(
-                    text(
-                        """
-                        UPDATE supplier_attachment_upload_intent
-                        SET consumed_at = now(), consumed_attachment_id = :attachment_id
-                        WHERE id = :intent_id AND consumed_at IS NULL AND revoked_at IS NULL
-                        """
-                    ),
-                    {"intent_id": intent["id"], "attachment_id": attachment_id},
-                )
+                except SQLAlchemyError as exc:
+                    mapped = upload_http_error(exc)
+                    if mapped is not None:
+                        raise mapped from exc
+                    raise
+                created = created_result.mappings().one()
+                attachment_id = UUID(created["attachment_id"])
+                asset_id = UUID(created["asset_id"])
+                version_id = UUID(created["version_id"])
                 await _audit(
                     session,
                     account_id=account["id"],

@@ -251,9 +251,36 @@ jobs:
           END $$;
           SQL
           }
-          psql_cli < backend/scripts/upload_session_acl_fixture.sql
+          # Real Alembic migrations (0031) already created upload_session; keep
+          # the PR #8 fixture only as a fallback for pre-0031 databases.
+          if [ "$(psql_cli -tAc "SELECT to_regclass('public.upload_session') IS NOT NULL")" != "t" ]; then
+            psql_cli < backend/scripts/upload_session_acl_fixture.sql
+          fi
           psql_cli < backend/scripts/grant_runtime_role.sql
           assert_upload_session_acl
+          psql_cli <<'SQL'
+          DO $$
+          BEGIN
+            IF NOT has_function_privilege(
+                 'nomi_runtime',
+                 'public.nomi_complete_upload_session(text, uuid, text, text, bigint, text, text)',
+                 'EXECUTE')
+               OR NOT has_function_privilege(
+                 'nomi_runtime',
+                 'public.nomi_apply_scan_verdict(text, uuid, uuid, uuid, text, text, text, text, bigint, text)',
+                 'EXECUTE')
+            THEN
+              RAISE EXCEPTION 'runtime lost controlled upload/scan function EXECUTE';
+            END IF;
+            IF has_function_privilege(
+                 'nomi_runtime',
+                 'public.nomi_insert_upload_objects(text, text, uuid, uuid, text, text, uuid, text, text, text, bigint, text, text)',
+                 'EXECUTE')
+            THEN
+              RAISE EXCEPTION 'runtime can execute the internal upload helper';
+            END IF;
+          END $$;
+          SQL
           # Negative proof 1: table-level over-grant applied after the script
           # must be seen by the same effective-privilege check F.5 uses.
           psql_cli -c 'GRANT DELETE ON upload_session TO nomi_runtime'
