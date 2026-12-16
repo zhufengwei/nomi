@@ -14,7 +14,7 @@ if [ -f .env ]; then
 fi
 
 PUBLIC_HOST="${NOMI_PUBLIC_HOST:-192.168.100.133}"
-PG_VOLUME="${NOMI_PG_VOLUME:-nomi_postgres_data}"
+PG_VOLUME="${NOMI_PG_VOLUME:-nomi_prod_postgres_data}"
 LEGACY_ENV="${NOMI_LEGACY_ENV:-}"
 rand() {
   openssl rand -hex 16
