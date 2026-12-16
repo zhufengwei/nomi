@@ -163,10 +163,13 @@ docker compose up -d logto frontend   # 重建容器以加载最终端点与 cli
   - **Sign-in experience**：注册标识 `Email` + 邮箱验证码；登录 `Email + Password`；
     忘记密码 `Email verification code`（与开发脚本
     `scripts/configure-logto-dev-experience.mjs --show` 展示的目标一致）。
-  - **Connectors → Email**：把占位的 HTTP Email connector 替换为真实 **SMTP**
-    连接器（或部署一个接收 HTTP 回调并转发 SMTP 的本地中继）。**未配置真实
-    邮件投递前，新用户无法完成邮箱验证，自助创建企业会被后端 403
-    `verified_email_required` 拒绝**；登录/只读工作台仍可用。
+  - **Connectors → Email**：provision 脚本会创建指向 `http://mail-relay:4318/logto-email`
+    的 HTTP Email connector；`mail-relay` 容器（`mail_relay.py`，仅 Docker 内网）
+    把 Logto 的验证码邮件经 `.env` 中的 SMTP 设置发出。在 `.env` 填写
+    `SMTP_HOST`、`SMTP_PORT`（默认 587）、`SMTP_SECURITY`（`starttls`/`ssl`/`none`）、
+    `SMTP_USERNAME`、`SMTP_PASSWORD`、`SMTP_FROM`、`SMTP_FROM_NAME` 后执行
+    `docker compose up -d mail-relay`。**未配置 SMTP 前，新用户无法完成邮箱验证，
+    自助创建企业会被后端 403 `verified_email_required` 拒绝**；登录/只读工作台仍可用。
   - Custom JWT claims（`email`/`email_verified`/`name`）已由 provision 脚本写入，
     不要在控制台清除；`email_verified` 仅在用户主邮箱通过验证后为 `true`。
 - 首位平台管理员：普通注册后，由具备数据库访问权限的运维按
