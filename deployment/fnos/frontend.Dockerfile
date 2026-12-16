@@ -27,6 +27,9 @@ COPY --from=build --chown=app:app /app/node_modules ./node_modules
 COPY --from=build --chown=app:app /app/package.json ./package.json
 COPY --from=build --chown=app:app /app/package-lock.json ./package-lock.json
 COPY --from=build --chown=app:app /app/next.config.ts ./next.config.ts
+# Normalize permissions for files copied from build contexts that may report
+# restrictive modes (e.g. mode-000 git checkouts on some NAS filesystems).
+RUN chmod -R a+rX /app
 USER 10001:10001
 EXPOSE 3000
 CMD ["npm", "run", "start"]
