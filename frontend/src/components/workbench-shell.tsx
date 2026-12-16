@@ -5,6 +5,7 @@ import {
   Alert,
   Avatar,
   Button,
+  Drawer,
   Dropdown,
   Divider,
   Empty,
@@ -25,6 +26,7 @@ import {
   FileOutlined,
   IdcardOutlined,
   LogoutOutlined,
+  MenuOutlined,
   MessageOutlined,
   SearchOutlined,
   ContactsOutlined,
@@ -34,7 +36,7 @@ import {
   UserOutlined,
 } from "@ant-design/icons";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useAuth } from "@/components/auth-provider";
 import { apiErrorMessage, apiFetch } from "@/lib/api";
 
@@ -50,6 +52,25 @@ const navigation = [
   { key: "/workbench/partners", icon: <ContactsOutlined />, label: "客户与合作伙伴" },
   { key: "/workbench/members", icon: <UserOutlined />, label: "组织成员" },
 ];
+
+/**
+ * 移动端导航断点与 globals.css 的 @media (max-width: 900px) 保持一致。
+ * 用 useSyncExternalStore 读 matchMedia，避免在 effect 里同步 setState
+ * （react-hooks/set-state-in-effect）以及「首帧渲染桌面侧栏、之后再改」的闪烁。
+ * 服务器快照固定 false（SSR 输出桌面形态，hydration 后由客户端快照校正）。
+ */
+const MOBILE_NAV_QUERY = "(max-width: 900px)";
+function subscribeMobileNav(onStoreChange: () => void) {
+  const media = window.matchMedia(MOBILE_NAV_QUERY);
+  media.addEventListener("change", onStoreChange);
+  return () => media.removeEventListener("change", onStoreChange);
+}
+function getMobileNavSnapshot() {
+  return window.matchMedia(MOBILE_NAV_QUERY).matches;
+}
+function getMobileNavServerSnapshot() {
+  return false;
+}
 
 interface PendingInvitation {
   membership_id: string;
@@ -434,6 +455,8 @@ export function WorkbenchShell({ children }: { children: React.ReactNode }) {
   const [platformReviewAccess, setPlatformReviewAccess] = useState(false);
   const [platformOperatorAccess, setPlatformOperatorAccess] = useState(false);
   const [platformAccessChecked, setPlatformAccessChecked] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const isMobile = useSyncExternalStore(subscribeMobileNav, getMobileNavSnapshot, getMobileNavServerSnapshot);
 
   useEffect(() => {
     if (loading || !account) return;
@@ -498,91 +521,131 @@ export function WorkbenchShell({ children }: { children: React.ReactNode }) {
 
   const accountLabel = account.display_name || account.email || "企业用户";
   const organization = organizations.find((item) => item.enterprise_id === selectedEnterpriseId);
+  const navOpen = isMobile && mobileNavOpen;
+  const menuItems = [
+    ...navigation,
+    ...(platformReviewAccess ? [{ key: "/platform/review", icon: <UnorderedListOutlined />, label: "平台入库审核" }] : []),
+    ...(platformOperatorAccess ? [{ key: "/platform-admin/overview", icon: <UnorderedListOutlined />, label: "平台管理后台" }] : []),
+  ];
+
+  function handleNavigate(key: string) {
+    router.push(key);
+    setMobileNavOpen(false);
+  }
 
   return (
-    <Layout className="app-shell">
-      <Layout.Sider width={228} breakpoint="lg" collapsedWidth={0} className="app-sider">
-        <div className="brand">
-          <div className="brand-mark">N</div>
-          <div>
-            <div className="brand-name">NOMI</div>
-            <div className="brand-sub">SUPPLIER NETWORK</div>
-          </div>
-        </div>
-        <div className="sider-caption">企业工作台</div>
-        <Menu
-          theme="dark"
-          mode="inline"
-          selectedKeys={[pathname]}
-          items={[
-            ...navigation,
-            ...(platformReviewAccess ? [{ key: "/platform/review", icon: <UnorderedListOutlined />, label: "平台入库审核" }] : []),
-            ...(platformOperatorAccess ? [{ key: "/platform-admin/overview", icon: <UnorderedListOutlined />, label: "平台管理后台" }] : []),
-          ]}
-          onClick={({ key }) => {
-            if (key.startsWith("/platform-admin")) {
-              router.push(key);
-              return;
-            }
-            router.push(key);
-          }}
-          className="workbench-menu"
-        />
-        <div className="sider-footer">企业资料由企业自主维护</div>
-      </Layout.Sider>
-      <Layout>
-        <header className="app-topbar">
-          <div className="topbar-left">
-            <Button type="link" onClick={() => router.push("/enroll")}>入库申请</Button>
-            <span className="topbar-label">当前企业</span>
-            <Select
-              className="enterprise-select"
-              value={selectedEnterpriseId || undefined}
-              options={organizations.map((item) => ({
-                value: item.enterprise_id,
-                label:
-                  item.review_status && item.review_status !== "approved"
-                    ? `${item.legal_name}（${reviewStatusLabel(item.review_status)}）`
-                    : item.legal_name,
-              }))}
-              onChange={setSelectedEnterpriseId}
-              aria-label="切换当前企业"
+    <>
+      <Layout className="app-shell">
+        {!isMobile && (
+          <Layout.Sider width={228} breakpoint="lg" collapsedWidth={0} className="app-sider">
+            <div className="brand">
+              <div className="brand-mark">N</div>
+              <div>
+                <div className="brand-name">NOMI</div>
+                <div className="brand-sub">SUPPLIER NETWORK</div>
+              </div>
+            </div>
+            <div className="sider-caption">企业工作台</div>
+            <Menu
+              theme="dark"
+              mode="inline"
+              selectedKeys={[pathname]}
+              items={menuItems}
+              onClick={({ key }) => handleNavigate(key)}
+              className="workbench-menu"
             />
-          </div>
-          <Dropdown
-            menu={{ items: [{ key: "logout", icon: <LogoutOutlined />, label: "退出登录" }], onClick: handleLogout }}
-            trigger={["click"]}
-          >
-            <Button type="text" className="account-button">
-              <Space>
-                <Avatar size="small" icon={<UserOutlined />} />
-                <span>{accountLabel}</span>
-                {organization && <Tag>{organization.membership_role}</Tag>}
-              </Space>
-            </Button>
-          </Dropdown>
-        </header>
-        <Layout.Content className="app-content">
-          {organization && organization.review_status && organization.review_status !== "approved" ? (
-            <Alert
-              type={organization.review_status === "rejected" ? "error" : "warning"}
-              showIcon
-              style={{ marginBottom: 16 }}
-              message={
-                organization.review_status === "rejected"
-                  ? "企业入驻资料审核未通过（非认证）"
-                  : "企业入驻资料待平台审核（非认证）"
-              }
-              description={
-                organization.review_status === "rejected"
-                  ? "你可以继续在有限范围内维护企业内部资料；平台目录展示与对外披露受限。该状态不代表通过审核、认证或 NOMI 担保。"
-                  : "资料审核期间可使用有限的企业内部工作台能力；对外展示与部分功能受限。待平台审核不代表已通过审核或获得 NOMI 认证、担保。"
-              }
-            />
-          ) : null}
-          {organization ? children : <Empty description="请选择一个企业" />}
-        </Layout.Content>
+            <div className="sider-footer">企业资料由企业自主维护</div>
+          </Layout.Sider>
+        )}
+        <Layout>
+          <header className="app-topbar">
+            <div className="topbar-left">
+              {isMobile && (
+                <button
+                  type="button"
+                  className="mobile-nav-trigger"
+                  aria-label={navOpen ? "关闭企业工作台导航" : "打开企业工作台导航"}
+                  aria-expanded={navOpen}
+                  aria-controls="workbench-nav-mobile"
+                  onClick={() => setMobileNavOpen((open) => !open)}
+                >
+                  <MenuOutlined aria-hidden="true" />
+                  <span className="mobile-nav-trigger-text">导航</span>
+                </button>
+              )}
+              <Button type="link" onClick={() => router.push("/enroll")}>入库申请</Button>
+              <span className="topbar-label">当前企业</span>
+              <Select
+                className="enterprise-select"
+                value={selectedEnterpriseId || undefined}
+                options={organizations.map((item) => ({
+                  value: item.enterprise_id,
+                  label:
+                    item.review_status && item.review_status !== "approved"
+                      ? `${item.legal_name}（${reviewStatusLabel(item.review_status)}）`
+                      : item.legal_name,
+                }))}
+                onChange={setSelectedEnterpriseId}
+                aria-label="切换当前企业"
+              />
+            </div>
+            <Dropdown
+              menu={{ items: [{ key: "logout", icon: <LogoutOutlined />, label: "退出登录" }], onClick: handleLogout }}
+              trigger={["click"]}
+            >
+              <Button type="text" className="account-button">
+                <Space>
+                  <Avatar size="small" icon={<UserOutlined />} />
+                  <span>{accountLabel}</span>
+                  {organization && <Tag>{organization.membership_role}</Tag>}
+                </Space>
+              </Button>
+            </Dropdown>
+          </header>
+          <Layout.Content className="app-content">
+            {organization && organization.review_status && organization.review_status !== "approved" ? (
+              <Alert
+                type={organization.review_status === "rejected" ? "error" : "warning"}
+                showIcon
+                style={{ marginBottom: 16 }}
+                message={
+                  organization.review_status === "rejected"
+                    ? "企业入驻资料审核未通过（非认证）"
+                    : "企业入驻资料待平台审核（非认证）"
+                }
+                description={
+                  organization.review_status === "rejected"
+                    ? "你可以继续在有限范围内维护企业内部资料；平台目录展示与对外披露受限。该状态不代表通过审核、认证或 NOMI 担保。"
+                    : "资料审核期间可使用有限的企业内部工作台能力；对外展示与部分功能受限。待平台审核不代表已通过审核或获得 NOMI 认证、担保。"
+                }
+              />
+            ) : null}
+            {organization ? children : <Empty description="请选择一个企业" />}
+          </Layout.Content>
+        </Layout>
       </Layout>
-    </Layout>
+      {isMobile && (
+        <Drawer
+          placement="left"
+          width={228}
+          open={navOpen}
+          onClose={() => setMobileNavOpen(false)}
+          title="企业工作台"
+          rootClassName="mobile-nav-drawer"
+          styles={{ body: { padding: 0 } }}
+        >
+          <nav id="workbench-nav-mobile" className="mobile-nav" aria-label="企业工作台一级导航">
+            <Menu
+              theme="dark"
+              mode="inline"
+              selectedKeys={[pathname]}
+              items={menuItems}
+              onClick={({ key }) => handleNavigate(key)}
+              className="workbench-menu"
+            />
+          </nav>
+        </Drawer>
+      )}
+    </>
   );
 }
