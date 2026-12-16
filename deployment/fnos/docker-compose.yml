@@ -148,6 +148,8 @@ services:
 
   logto-postgres:
     image: postgres:16-alpine
+    # 固定容器名，兼容 scripts/configure-logto-dev-experience.mjs 的默认 LOGTO_PG_CONTAINER。
+    container_name: nomi-logto-postgres
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${LOGTO_DB_NAME:-logto}
