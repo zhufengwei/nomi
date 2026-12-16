@@ -4,7 +4,7 @@
 - 审计对象（运行代码）：`fix/nomi-core-acceptance-v1` @ `569ea27a267a26bc0af42a4d52124cdba8fc2c9a`（PR #6）；V2.1 增量：`feat/enterprise-upload-lifecycle-v1`（基于 main `6769d4ce15ff8f66aad0dfb554d649e84e3815e3`，Issue #7 通用上传生命周期，Draft PR 待审查）
 - 上游基线：`design/page-inventory-v1` @ `2e40d6261fa408ab2f6070c1145cb94410404a4b`（PR #2），base `main`
 - 文档所在分支：`design/page-inventory-v1`（PR #2，仍为 Draft）；本 V2.1 更新在 `feat/enterprise-upload-lifecycle-v1`
-- 关联设计：PR #8 `design/enterprise-upload-lifecycle-v1` @ `52d1a2ac6276d635ba93bd8a17cedb480fa6133f`（设计提案）；Issue #7 通用上传生命周期已按最小风险方案实现迁移 `0031_enterprise_upload_lifecycle`（扫描 worker/对象存储适配器已实现可选组件，真实环境仍未部署验证）
+- 关联设计：PR #8 `design/enterprise-upload-lifecycle-v1` @ `52d1a2ac6276d635ba93bd8a17cedb480fa6133f`（设计提案）；Issue #7 通用上传生命周期已按最小风险方案实现迁移 `0031_enterprise_upload_lifecycle` 与文件版本替换迁移 `0032_file_version_lifecycle`（扫描 worker/对象存储适配器已实现可选组件，真实环境仍未部署验证）
 - 对应页面清单：`docs/product/PAGE_DESIGN_INVENTORY_V1.md`
 - 文档用途：区分“页面存在”“API 存在”“业务闭环已实现”三种状态，并固定当前代码事实。
 - 证据边界：V2.0 为源码静态审计；V2.1 增量基于本地隔离 PG16 集成测试与代码实现记录，未在生产 OIDC/真实 scanner/对象存储环境运行，未在真实部署执行迁移。状态表示“代码路径存在”，不表示环境已配置或业务已验收。
@@ -69,7 +69,7 @@ PR #6 叠加在 PR #2 之上，因此运行代码 = PR #6 HEAD `569ea27`。本�
 | 平台供应商目录管理 | 无平台企业/工厂/产品目录 CRUD 或检索路由；平台侧只有入库审核（`platform_supplier_applications.py`） | 企业自助目录资料、入库审核 |
 | 平台审计检索 | 只有 `platform_audit_event` 写入（`platform_access.py:158,236`、`platform_supplier_applications.py:116`、`platform_supplier_attachments.py:43`、`supplier_attachments.py:149`），无查询端点 | 审核事件、审核详情 |
 | 平台运营统计 | 无平台 dashboard / 聚合 API；`GET /workbench/summary`（`workbench.py:86`）仅统计**当前企业**数据 | 企业工作台首页 |
-| 独立文件生命周期 | 通用上传会话与 canonical scan state 已实现（迁移 0031、`upload_sessions.py`、`upload_session`、`file_asset_version_scan_state`）；**版本替换仍缺**；文件中心/产品图片上传不再要求 `application_id` | 申请附件兼容投影、产品图片、文件中心 |
+| 独立文件生命周期 | 通用上传会话、canonical scan state 与文件版本替换已实现（迁移 0031/0032、`upload_sessions.py`、`upload_session`、`file_asset_version_scan_state`）；文件中心/产品图片上传不再要求 `application_id` | 申请附件兼容投影、产品图片、文件中心 |
 
 ## 3. 页面与 API 覆盖矩阵
 
@@ -112,7 +112,7 @@ PR #6 叠加在 PR #2 之上，因此运行代码 = PR #6 HEAD `569ea27`。本�
 | WB-17 | 产能申报 | 已实现且有 API | `GET/POST /{id}/capacity`（502/612）、`PUT`（529）；`factories/page.tsx:299` | factory_capacity_record | 企业自述，不推算 |
 | WB-18 | 客户与合作伙伴列表 | 已实现且有 API | `GET /workbench/partners`（460）、`POST/DELETE`（683/749）；`partners/page.tsx:50/81` | enterprise_partner_bookmark、enterprise_cooperation_relationship | 收藏 + 有效合作关系；不是 CRM/联系人管理 |
 | WB-19 | 合作伙伴详情 | 已实现且有 API | `GET /workbench/partners/{id}`（532）；`components/partner-detail-drawer.tsx` | enterprise、directory profile、relationship | 按披露字段返回；联系人字段未暴露 |
-| WB-20~21 | 资料与文件中心 | 部分实现（配置阻塞：真实 scanner） | `workbench_files.py:319/359/397/514/627/680/720`；`upload_sessions.py`；`files/page.tsx:98/174/206/245/349` | file_asset、version、scan_state、relation、upload_session | 通用上传/关系/披露/下载/版本列表已接入；上传不再依赖供应商申请（仍兼容显式 application_id）；无版本替换 API；未配置真实 scanner 时不可下载 |
+| WB-20~21 | 资料与文件中心 | 部分实现（配置阻塞：真实 scanner） | `workbench_files.py`；`upload_sessions.py`；`files/page.tsx` | file_asset、version、scan_state、relation、upload_session | 通用上传/版本替换/关系/披露/下载/版本列表已接入；上传不再依赖供应商申请（仍兼容显式 application_id）；未配置真实 scanner 时不可下载 |
 | WB-22~24 | 组织成员、邀请、角色 | 已实现且有 API | `workbench_members.py:118/154/291/352/376/417/459`；`members/page.tsx:68/99/117`；`workbench-shell.tsx:68/81` | enterprise_membership、user_account | 站内邀请；pending 邀请可在工作台外壳接受/拒绝 |
 | WB-25 | 企业/工厂上下文切换 | 部分实现 | `GET /workbench/organizations`（139）+ 外壳企业下拉；工厂上下文由各页面局部选择 | enterprise_membership、factory_profile | 企业切换已实现；无全局工厂上下文切换 |
 
@@ -139,7 +139,7 @@ PR #6 叠加在 PR #2 之上，因此运行代码 = PR #6 HEAD `569ea27`。本�
 | 平台供应商目录管理 | 未实现 | 平台侧仅审核路由；`supplier_admission` 表未被代码引用；企业目录资料由企业自维护（`workbench.py:175/208`） | 审核通过 ≠ 入库；企业自报资料 ≠ 平台维护目录 | 最小：平台只读检索已通过申请的企业/工厂/产品摘要 + 状态筛选；不编辑企业自报数据，不新增核验结论 | ADM 权限、supplier_admission 语义定义 | 3 |
 | 平台审计检索 | 部分实现（仅写入） | 写入见 §2.1；无查询端点 | 审核详情是业务事件视图，不等于审计检索 | 最小：`GET /platform/audit-events`，按 actor/action/resource/time 过滤 + 分页；只读、平台权限；不做导出 | 平台权限、索引/保留策略 | 1（风险最低，复用现有表） |
 | 平台运营统计 | 未实现 | 无平台聚合 API；`/workbench/summary`（`workbench.py:86`）仅企业维度 | 企业工作台统计不能冒充平台运营 KPI | 最小：只读聚合（待审数量、按状态分布、平均审核时长），全部来自真实表；无虚构指标 | 平台权限、统计口径 | 2 |
-| 文件中心与独立文件生命周期 | 部分实现 | `workbench_files.py` + `files/page.tsx` + `upload_sessions.py`；通用上传会话/canonical scan state 已实现（迁移 0031），对象存储适配器已实现（默认 local/可选 S3 兼容），版本替换仍缺 | 申请附件是入库材料；文件中心是通用资产；旧附件保留为兼容投影 | 最小：先把“独立上传会话 + canonical scan state + 版本替换”作为单一受控路径；Issue #7 已完成上传会话/canonical scan state 与产品图片/文件中心接入，版本替换仍未实施 | 真实环境部署验证（scanner worker/provider、S3 兼容对象存储） | 4（真实扫描/对象存储部署验证仍待完成） |
+| 文件中心与独立文件生命周期 | 部分实现 | `workbench_files.py` + `files/page.tsx` + `upload_sessions.py`；通用上传会话/canonical scan state（迁移 0031）与不可变版本替换（迁移 0032）已实现，对象存储适配器已实现（默认 local/可选 S3 兼容） | 申请附件是入库材料；文件中心是通用资产；旧附件保留为兼容投影 | 最小：独立上传会话 + canonical scan state + 版本替换单一受控路径已实现；剩余真实环境部署验证 | 真实环境部署验证（scanner worker/provider、S3 兼容对象存储） | 4（真实扫描/对象存储部署验证仍待完成） |
 
 ## 5. 业务对象边界
 
@@ -150,7 +150,7 @@ PR #6 叠加在 PR #2 之上，因此运行代码 = PR #6 HEAD `569ea27`。本�
 | 拼单参与意向 | `group_production_participant`（`0013_group_production.py:115`；状态 `pending/confirmed/rejected/withdrawn`） | 已实现 | 意向不是订单；确认参与后仍需单独创建订单（`workbench_group_productions.py:888`） |
 | 客户线索 | 无表/路由 | 未实现 | 不是供应商申请、不是企业收藏、不是合作消息 |
 | 企业供应商档案 | `supplier_application` + steps/revisions（`0003_003...sql:9-46`）、`enterprise_directory_profile`（`workbench.py:175/208`）、`enterprise`/`factory_profile`/`product` | 已实现（企业自报 + 审核状态） | `supplier_admission` 表存在但未被代码写入/读取，审核通过不会生成 admission；档案不是线索，也不是平台维护目录 |
-| 文件资产 | `file_asset`（含 `owner_enterprise_id`）、`file_asset_version`、`file_asset_version_scan_state`、`file_asset_relation`（`0003_003...sql:119-137`）、`upload_session`（0031）、`supplier_application_attachment` 兼容投影 | 部分实现（Issue #7：通用上传与 canonical 状态已实现；版本替换未实现） | 文件存在不等于可下载；仅 canonical clean/available（或旧投影回退）可下载/绑定；旧申请附件路径保留 |
+| 文件资产 | `file_asset`（含 `owner_enterprise_id`）、`file_asset_version`、`file_asset_version_scan_state`、`file_asset_relation`（`0003_003...sql:119-137`）、`upload_session`（0031/0032）、`supplier_application_attachment` 兼容投影 | 部分实现（Issue #7：通用上传、canonical 状态与不可变版本替换已实现；真实环境扫描/对象存储待验证） | 文件存在不等于可下载；仅 canonical clean/available（或旧投影回退）可下载/绑定；旧申请附件路径保留 |
 
 ## 6. 未实现能力的最小可交付范围与顺序
 
@@ -159,7 +159,7 @@ PR #6 叠加在 PR #2 之上，因此运行代码 = PR #6 HEAD `569ea27`。本�
 | 1 | 平台审计检索 | 只读列表 + 过滤 + 分页 | 平台审计页（表格/筛选） | `GET /platform/audit-events` + 权限码 | `platform_audit_event` | 导出、修改、删除 |
 | 2 | 平台运营统计 | 真实计数与状态分布 | 平台首页卡片/表格 | 只读聚合端点 | application/review/audit | 虚构 KPI、预测 |
 | 3 | 平台供应商目录（只读） | 已通过申请的企业/工厂/产品摘要 | 平台目录列表/详情 | 只读检索 + 平台权限 | application、enterprise、factory、product | 编辑企业自报数据、认证标签 |
-| 4 | 独立文件生命周期 | 上传会话 + canonical scan state + 版本替换 | 文件中心上传/版本 UI | 迁移 0031 + `upload_sessions.py` + `nomi_*` 受控函数（通用上传/canonical/存储适配器已实现）；版本替换待实现 | file_asset/version、scan_state、scan job、scanner worker、对象存储 | 版本替换需另行设计；真实环境部署验证（scanner worker/对象存储 bucket）仍未完成 |
+| 4 | 独立文件生命周期 | 上传会话 + canonical scan state + 版本替换 | 文件中心上传/版本 UI（已实现） | 迁移 0031/0032 + `upload_sessions.py` + `nomi_*` 受控函数（通用上传/canonical/版本替换/存储适配器已实现） | file_asset/version、scan_state、scan job、scanner worker、对象存储 | 真实环境部署验证（scanner worker/对象存储 bucket）仍未完成 |
 | 5 | 官网线索中心 | 提交 + 平台只读列表 | 官网表单 + 平台线索页 | 提交 API、线索查询 API | 新线索表、隐私/留存策略 | CRM 漏斗、营销自动化 |
 | 6 | 采购寻源 | 需求记录 + 列表/详情 | 采购方工作台（另立范围） | 需求 CRUD + 消息关联 | 新需求表、采购方权限 | 报价、撮合、合同、支付 |
 

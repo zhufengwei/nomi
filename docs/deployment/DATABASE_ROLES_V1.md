@@ -44,7 +44,7 @@
     | `file_asset_version_scan_state` | SELECT |
     | `supplier_application_attachment` | hardened schema：SELECT + UPDATE(`revision_id`)；legacy schema 保留 INSERT/UPDATE/DELETE（当前上传 API 直接写投影） |
     | `enterprise_upload_session` | SELECT + INSERT + UPDATE(`revoked_at`)（旧设计名；存在时同样受保护） |
-    | `upload_session` | SELECT + INSERT + UPDATE(`revoked_at`)（迁移 0031 通用上传会话表；runtime 不能直接写其他列/DELETE） |
+    | `upload_session` | SELECT + INSERT + UPDATE(`revoked_at`)（迁移 0031 通用上传会话表、0032 新增可空 `target_file_asset_id` 列；runtime 不能直接写其他列/DELETE） |
     | `enterprise_membership` | hardened（PR #8 E.11 受控写函数存在时）：仅 SELECT；legacy 窗口保留 INSERT/UPDATE/DELETE（当前成员 API 直写） |
     | `enterprise_membership_event` | hardened：仅 SELECT（append-only，由受控函数写入）；legacy 窗口保留 INSERT |
     | `scan_job_dispatch_proof` | 无 |
@@ -57,9 +57,9 @@
 - 当 `file_asset_version_scan_state`、`enterprise_upload_session` 或 `upload_session` 存在（upload-lifecycle schema 已启用；迁移 0031 创建 `upload_session` 与 `file_asset_version_scan_state`）时，脚本不再授予 scan job 的 INSERT/UPDATE；job 创建/领取/判定只走受控函数。
 - 对已存在的 bootstrap 表（如 schema-test 直接执行 SQL），同样运行 `grant_runtime_role.sql`。
 - runtime 不获得 `CREATE` on schema、`TRUNCATE`、DDL、角色管理或 `BYPASSRLS`。
-- 函数默认由 PUBLIC 执行；迁移 0031 与脚本创建/校验的受控函数遵循 `REVOKE ALL FROM PUBLIC` 并只向 `nomi_runtime` 授予 API 所需 EXECUTE：
-  - 可执行：`nomi_guard_upload_session(trigger)`、`nomi_complete_upload_session(...)`、`nomi_complete_legacy_attachment_upload(...)`、`nomi_apply_scan_verdict(...)`、`nomi_enqueue_scan_job(...)`、`nomi_claim_scan_jobs(...)`、`nomi_release_scan_job_dispatch_failure(...)`；
-  - 不可执行：内部辅助 `nomi_insert_upload_objects(...)`（脚本自检显式拒绝 runtime 对其的 EXECUTE，并检查 API 函数可执行）。
+- 函数默认由 PUBLIC 执行；迁移 0031/0032 与脚本创建/校验的受控函数遵循 `REVOKE ALL FROM PUBLIC` 并只向 `nomi_runtime` 授予 API 所需 EXECUTE：
+  - 可执行：`nomi_guard_upload_session(trigger)`、`nomi_guard_upload_session_update(trigger)`（迁移 0032，SECURITY INVOKER UPDATE guard）、`nomi_guard_upload_session_target(trigger)`（迁移 0032）、`nomi_complete_upload_session(...)`（0032 更新为同时支持 `enterprise_file_version` 追加不可变版本）、`nomi_complete_legacy_attachment_upload(...)`、`nomi_apply_scan_verdict(...)`、`nomi_enqueue_scan_job(...)`、`nomi_claim_scan_jobs(...)`、`nomi_release_scan_job_dispatch_failure(...)`；
+  - 不可执行：内部辅助 `nomi_insert_upload_objects(...)`（脚本自检显式拒绝 runtime 对其的 EXECUTE，并检查 API 函数与目标 guard 可执行）。
 - upload-lifecycle 迁移落地后 `compose-ci`/`database-schema` 的真实迁移步骤会创建实际表结构；`compose-ci` 仅在 `public.upload_session` 不存在时才回退执行 `upload_session_acl_fixture.sql`，随后仍运行 `grant_runtime_role.sql`、列级 ACL 正反向探针与函数 EXECUTE 边界断言。旧 fixture 漂移 gate 仍保留但实际迁移路径不再依赖 fixture。
 - 可选 scanner worker（`app.storage.scanner_worker`）复用 `nomi_runtime` 连接，只执行已授权的 `nomi_claim_scan_jobs` / `nomi_release_scan_job_dispatch_failure` 等受控函数并 `SELECT` 读取版本元数据；不新增表级直写权限。worker 容器对本地存储只读挂载、对 S3 后端使用只读适配器包装，扫描结果经签名回调路由进入 `nomi_apply_scan_verdict`；未启动 worker 或未配置 provider 时 API 保持 fail-closed。
 - 对象存储后端（`local` 默认 / 可选 S3 兼容）只改变物理对象读写位置，`storage_key` 保持不透明字符串语义，不改表结构、不新增迁移或数据库权限；S3 凭证属于部署 secrets，不写入数据库。
@@ -111,4 +111,5 @@ CI：
 - 迁移角色仍拥有对象；生产环境应禁止 runtime 与 migration 角色互相 `SET ROLE`，并把迁移凭据仅注入一次性 Job。
 - 每次迁移后都必须运行 `grant_runtime_role.sql`（compose 的 `db-grants` 已自动执行）；否则新业务表只有 SELECT，没有 DML。
 - 迁移 0031 已在真实迁移中落地 `upload_session`、`file_asset_version_scan_state` 与受控写入/扫描函数；此后 scan job 的 INSERT/UPDATE 由脚本自动撤销，改由受控函数处理，DELETE/TRUNCATE 始终拒绝。
-- 迁移 0031 的 `downgrade()` 为结构性回退并在存在版本级扫描任务（`attachment_id IS NULL`）时 fail-closed；生产回退优先使用升级前备份恢复，任何降级/恢复后都必须重跑 `grant_runtime_role.sql`。
+- 迁移 0032 在 `upload_session` 增加可空 `target_file_asset_id` 与 `enterprise_file_version` 约束、新增目标 guard 与 SECURITY INVOKER UPDATE guard（修复 runtime 调用 SECURITY DEFINER 完成函数时被 0031 `session_user` 比较误拒），并更新 `nomi_complete_upload_session`；runtime 表级 SELECT/INSERT 权限自动覆盖新列，列级 UPDATE 仍仅 `revoked_at`，脚本自检会拒绝新列上的残留 UPDATE 权限且校验目标/UPDATE guard EXECUTE。
+- 迁移 0031 的 `downgrade()` 为结构性回退并在存在版本级扫描任务（`attachment_id IS NULL`）时 fail-closed；迁移 0032 的 `downgrade()` 在存在 `enterprise_file_version` 上传会话时 fail-closed，否则恢复 0031 函数/约束并移除新列；生产回退优先使用升级前备份恢复，任何降级/恢复后都必须重跑 `grant_runtime_role.sql`。

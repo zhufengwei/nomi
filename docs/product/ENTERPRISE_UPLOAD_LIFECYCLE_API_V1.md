@@ -1,8 +1,10 @@
 # NOMI 企业通用上传生命周期 API 契约 V1.0
 
-- 状态：已实现（分支 `feat/enterprise-upload-lifecycle-v1`，Draft PR 待独立审查）
+- 状态：已实现（分支 `feat/enterprise-upload-lifecycle-v1`，Draft PR 待独立审查；文件版本替换堆叠在 `feat/file-version-replacement-v1`，Draft PR 待独立审查）
 - 数据库迁移：`backend/alembic/versions/0031_enterprise_upload_lifecycle.py`
-  （revision `0031_enterprise_upload_lifecycle`，down_revision `0030_self_service_enterprise`）
+  （revision `0031_enterprise_upload_lifecycle`，down_revision `0030_self_service_enterprise`）；
+  文件版本替换：`backend/alembic/versions/0032_file_version_lifecycle.py`
+  （revision `0032_file_version_lifecycle`，down_revision `0031_enterprise_upload_lifecycle`）
 - 代码：`backend/app/api/upload_sessions.py`、`upload_errors.py`、
   `workbench_product_media.py`、`workbench_files.py`、`supplier_attachments.py`、
   `scanner_callbacks.py`、`backend/app/storage/scan_jobs.py`、
@@ -37,9 +39,10 @@
 | `id` | UUID 主键（session id） |
 | `owner_kind` | `enterprise` / `applicant`（通用会话仅创建 `enterprise`；`applicant` 保留给后续旧申请适配） |
 | `owner_enterprise_id` | 企业归属；复合外键保证产品属于该企业 |
-| `purpose` | `product_image` / `enterprise_file`（预留 `supplier_application_attachment` 内部用途） |
+| `purpose` | `product_image` / `enterprise_file` / `enterprise_file_version`（预留 `supplier_application_attachment` 内部用途） |
 | `product_id` / `model_id` / `variant_id` | 产品图片目标；复合外键校验产品/型号/规格层级 |
-| `step_code` | 文件类别（enterprise/factory/products/equipment_capacity/quality_qualification/site_media） |
+| `target_file_asset_id` | 仅 `enterprise_file_version` 使用（迁移 0032）；指向同企业 active 的 `file_asset(id) ON DELETE RESTRICT`，创建后不可变 |
+| `step_code` | 文件类别（enterprise/factory/products/equipment_capacity/quality_qualification/site_media）；版本替换必须为 NULL |
 | `application_id` / `attachment_category` | 仅内部/旧投影用途；通用会话必须为 NULL |
 | `token_hash` | 唯一，raw bearer token 的 SHA-256 hex；明文 token 只在创建响应返回一次 |
 | `provider_id` | 创建时冻结的 scanner provider id；未配置/`unavailable` 时为空字符串 |
@@ -54,14 +57,23 @@
 - `token_hash`、`expected_sha256`、`consumed_object_sha256` 必须为 64 位小写 hex；
 - `expected_size_bytes > 0`；`expires_at > created_at`；
 - `product_image` 仅允许 JPEG/PNG，`enterprise_file` 不允许产品 ID；
+- `enterprise_file_version` 必须 `owner_kind='enterprise'`、带非空 `target_file_asset_id`，且产品/型号/规格/申请/step_code/attachment_category 均为 NULL；其它用途必须 `target_file_asset_id IS NULL`；
 - `variant_id` 必须伴随 `model_id`；
 - `consumed_at` 与 `consumed_*` 字段必须同时为空或同时存在；`supplier_application_attachment`
   用途必须带 `consumed_attachment_id`，通用用途必须为空。
 
 触发器 `trg_guard_upload_session`（函数 `nomi_guard_upload_session`，SECURITY DEFINER）：
 - INSERT 时校验企业 active、创建人是企业有效 writer（owner/admin/editor）成员、产品归属；
-- UPDATE 时只有表 owner/迁移角色可改意图不可变字段；非 owner（runtime）只能单向写入
-  `revoked_at`，不能修改 token 哈希、目标、期望内容或消费字段。
+- 迁移 0032 将 UPDATE 规则移到独立的 `trg_guard_upload_session_update`（函数
+  `nomi_guard_upload_session_update`，SECURITY INVOKER）：只有表 owner/迁移角色
+  （即 SECURITY DEFINER 完成函数执行时的 `current_user`）可改意图不可变字段；直接以
+  runtime `current_user` 更新时拒绝；runtime 仅可单向下写 `revoked_at`。这修复了 0031
+  用 `session_user` 比较导致 runtime 调用完成函数更新 `consumed_*` 被误拒的问题；
+  INSERT 校验仍留在 SECURITY DEFINER guard（需要对 enterprise/membership 行加锁）。
+- 迁移 0032 新增 `trg_guard_upload_session_target`（函数 `nomi_guard_upload_session_target`）：
+  目标 `target_file_asset_id` 创建后不可变；INSERT 时在 `FOR SHARE` 下校验目标
+  `file_asset` 属于 session 企业、canonical `owner_enterprise_id` 匹配、
+  `ownership_scope='enterprise_owned'`、未归档，restricted 目标要求 active owner/admin 成员。
 - runtime DB 角色仅有 `upload_session` SELECT/INSERT 与 `UPDATE(revoked_at)`，
   不能直接 DELETE/TRUNCATE 或其他列 UPDATE。
 
@@ -95,7 +107,7 @@
 - `product_image` 触发器函数更新为接受 canonical `scan_state clean/available`
   （或当版本没有 canonical 行时回退旧附件投影），并要求企业归属与 JPEG/PNG 检测 MIME。
 - 受控 SECURITY DEFINER 函数（`search_path = pg_catalog, public`，`PUBLIC` 全部撤销 EXECUTE）：
-  - `nomi_complete_upload_session(...)`：一次性消费通用会话并创建资产/版本/scan_state/可选 job；
+  - `nomi_complete_upload_session(...)`：一次性消费通用会话；`enterprise_file` / `product_image` 创建资产+版本 1+scan_state/可选 job，`enterprise_file_version` 锁定目标资产并追加不可变版本 `MAX(version_no)+1`+scan_state/可选 job（不新建 `file_asset`）；
   - `nomi_complete_legacy_attachment_upload(...)`：旧申请附件上传的兼容写入路径；
   - `nomi_insert_upload_objects(...)`：内部辅助，runtime 不可执行；
   - `nomi_apply_scan_verdict(...)`：原子写入任务判定、旧附件投影（如绑定）与 canonical scan state；
@@ -154,6 +166,9 @@ JPEG/PNG 且不得传 `step_code`；`enterprise_file` 不得传产品/型号/规
 - 省略 `application_id` 时走本通用上传会话，返回同上字段（响应额外包含
   `upload_instructions`）；产品图片入口路径 `product_id` 作为目标并可选传
   `model_id`/`variant_id`；文件中心入口保留 `step_code` 文件类别。
+- 文件版本替换入口 `POST /api/v1/workbench/files/{asset_id}/versions/upload-intents`
+  （请求 `enterprise_id`、`filename`、`mime_type`、`size_bytes`、可选 `sha256`）
+  创建 purpose=`enterprise_file_version` 会话，响应同上并附带 `file_asset_id`。
 - 显式传 `application_id` 时保留旧行为：仍创建 `supplier_attachment_upload_intent`，
   且要求该申请属于同企业（旧客户端/回归兼容窗口）。新前端不发送 `application_id`。
 
@@ -186,6 +201,8 @@ JPEG/PNG 且不得传 `step_code`；`enterprise_file` 不得传产品/型号/规
 | 检测 MIME 不匹配 | 415 | `Detected file type does not match the upload intent` |
 | 期望 SHA-256 不匹配 | 422 | `Uploaded file checksum does not match the upload intent` |
 | 已消费 token 重放不同内容 | 409 | `Upload credential was consumed by different or unavailable content` |
+| 版本目标不存在/跨企业/已归档/归属变化 | 404 | `Enterprise file not found` |
+| 版本目标为 restricted 且成员非 owner/admin | 403 | `Restricted file requires owner/admin access` |
 | 角色/成员资格失效 | 403 | `Enterprise editor membership required` 或 `Active enterprise membership required` |
 | 未识别文件内容 | 415 | `Unsupported or unrecognized file content` |
 | 超过配置上限 | 413 | `Uploaded file exceeds the configured limit` |
@@ -237,12 +254,23 @@ JPEG/PNG 且不得传 `step_code`；`enterprise_file` 不得传产品/型号/规
 - 通用上传会话（purpose=`enterprise_file`）生成 `file_asset`（
   `owner_enterprise_id=enterprise_id`、`ownership_scope='enterprise_owned'`、
   `visibility='private'`）与版本元数据；不创建 `supplier_application_attachment`。
+- 版本替换入口 `POST /workbench/files/{asset_id}/versions/upload-intents` 创建
+  purpose=`enterprise_file_version` 会话并绑定 `target_file_asset_id=asset_id`；完成后
+  在同一目标 `file_asset` 上追加不可变 `file_asset_version`（`MAX(version_no)+1`），
+  沿用资产级 `original_name`/`sha256`/`byte_size` 不变，版本级记录新文件原始名/检测 MIME/
+  摘要/大小与独立 `storage_key`；旧版本与旧 scan_state 不修改、不物理删除。
+- 版本替换创建校验：writer 成员、同企业 canonical owner、`enterprise_owned`、未归档；
+  restricted 目标仅 owner/admin。完成时在事务内对目标资产 `FOR UPDATE` 重新校验
+  归属/归档/restricted 角色，失败返回 404/403 并回滚、清理本次写入的私有对象。
 - 列表/详情/读取以 canonical scan state 为主，无 canonical 行时回退旧附件投影：
   - `GET /workbench/files` 的 `scan_status` / `attachment_status` 来自最新版本的
     canonical 状态（`available/quarantined` 或 `pending_validation` 映射）；
   - 详情版本列表同样投影 canonical（或旧投影）状态；
-  - `GET /workbench/files/{asset_id}/content` 仅提供 clean/available 版本；共享读取方
-    仍只能取当前最高版本，且最新版本非 clean 时不回退旧 clean 版本。
+  - `GET /workbench/files/{asset_id}/content` 仅提供 clean/available 版本；owner 不传
+    `version_id` 时取最新 clean 版本，可显式下载任一 clean 历史版本；共享读取方
+    仍只能取当前最高版本，且最新版本非 clean 时不回退旧 clean 版本，也不暴露旧版本 ID/摘要。
+    owner 默认读取在最新版本 pending/infected 时可继续读取次新 clean 版本，
+    但共享读取保持 fail-closed。
 - 关系创建仍要求最新 clean 版本；所有权优先使用 `file_asset.owner_enterprise_id`，
   历史资产为 NULL 时回退旧附件/关系投影；共享读取仍要求 shared + active 双方工厂关系 +
   active 企业合作关系。
@@ -267,6 +295,10 @@ JPEG/PNG 且不得传 `step_code`；`enterprise_file` 不得传产品/型号/规
   - 通用完成由 `nomi_insert_upload_objects` 在 provider 已配置（非空且非
     `unavailable`）时创建 `queued` 任务，`attachment_id=NULL`，以
     `sha256(provider:version_id:version_id:1)` 作为幂等键；
+  - 版本替换完成由 `nomi_complete_upload_session` 的版本分支创建同样的
+    `attachment_id=NULL` version-only 任务，幂等键同为
+    `sha256(provider:version_id:version_id:1)`，并初始化新版本 canonical
+    `pending/unavailable`；provider 未配置时无任务且不伪造 clean；
   - 旧附件完成创建带 `attachment_id` 的任务；
   - provider 为空/`unavailable` 时不创建任务，canonical 状态保持
     `pending/unavailable`，`provider_id` 为空。
@@ -294,6 +326,9 @@ JPEG/PNG 且不得传 `step_code`；`enterprise_file` 不得传产品/型号/规
   同企业归属 + clean/available + MIME/版本一致性由 API 与数据库触发器双重校验。
 - 文件中心：直接所有权（canonical owner_enterprise_id 或历史回退）、shared 合作读取、
   restricted owner/admin 规则保持不变；跨企业访问 403/404，不泄露文件存在性细节。
+  版本替换仅允许同企业 canonical owner（历史 `owner_enterprise_id IS NULL` 资产 404
+  fail-closed）；跨企业资产 404，非 writer 403；restricted 文件版本上传仅 owner/admin；
+  目标在会话创建后归档/转移/降级成员时完成阶段 fail-closed。
 
 ## 7. 部署：scanner/provider/dispatcher 与 fail-closed
 
@@ -364,7 +399,7 @@ JPEG/PNG 且不得传 `step_code`；`enterprise_file` 不得传产品/型号/规
     只读挂载本地目录；S3 模式建议运维凭证策略只授予读取权限（同 compose 共享配置时
     需运维侧另行限制）。
   - 切换后端不自动迁移既有对象；需按原 `storage_key` 复制并验证 SHA-256 后再切换。
-    未实现 bucket 自动创建、对象保留/清理策略、版本替换、签名 URL。
+    未实现 bucket 自动创建、对象保留/清理策略、签名 URL。
   - 未在真实 S3/MinIO/NAS 验证；测试 `backend/tests/test_private_object_storage.py`
     使用 fake client 与回环 fake S3 HTTP 服务驱动真实 boto3 客户端验证配置/只读/
     条件写入/摘要/错误映射/读写删除往返。
@@ -378,6 +413,9 @@ JPEG/PNG 且不得传 `step_code`；`enterprise_file` 不得传产品/型号/规
   - 同一 enterprise_owned 资产出现多个候选企业归属时迁移直接失败；
   - 无冲突时确定性回填 `file_asset.owner_enterprise_id`、版本元数据与 canonical scan state。
 - 本分支未在真实/NAS 数据库执行迁移；仅在本地隔离 PG16 测试库验证。
+- 0032 `downgrade()`：若存在任何 `upload_session.purpose='enterprise_file_version'`
+  行则 fail-closed 拒绝（避免丢失版本替换证据）；否则移除目标触发器/列/约束并恢复
+  0031 的 `nomi_complete_upload_session` 定义。
 - 0031 `downgrade()` 已实现结构性回退（供恢复/测试）：
   - 若存在 `attachment_id IS NULL` 的版本级 scan job（即已有通用上传任务），
     降级 fail-closed 报错，必须先导出/处理企业上传数据；
@@ -403,7 +441,10 @@ JPEG/PNG 且不得传 `step_code`；`enterprise_file` 不得传产品/型号/规
     HTTP 服务的 put/open/exists/delete/防覆盖往返（未连接真实 S3/MinIO/NAS）。
   - malicious/error verdict 门禁、未配置 provider 与 `unavailable` 的 fail-closed；
   - 大小/MIME/摘要不匹配、过期、撤销、错误账号/凭据、直接通用端点；
-  - 旧申请附件上传→扫描回调→列表→下载回归、重放/篡改、已通过/已提交申请旧路径拒绝。
+  - 旧申请附件上传→扫描回调→列表→下载回归、重放/篡改、已通过/已提交申请旧路径拒绝；
+  - 文件版本替换（迁移 0032）：同一 `file_asset` 追加不可变版本、pending/clean/malicious
+    独立扫描与旧版本保留、重放幂等/篡改拒绝、provider 未配置 fail-closed、owner 与共享
+    读取方版本可见性规则、viewer/跨企业/restricted/归档/会话创建后目标变化 fail-closed。
 - 既有 `test_scanner_callback_route.py`、`test_workbench_product_media.py`、
   `test_workbench_files_shared_factory.py`、`test_workbench_files_shared_versions.py`、
   `test_supplier_attachment_upload_idempotency.py` 保持通过（canonical/旧投影兼容）。

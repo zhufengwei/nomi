@@ -25,6 +25,8 @@ _UPLOAD_ERRORS: dict[str, tuple[int, str]] = {
     "application_enterprise_mismatch": (403, "Active enterprise membership required"),
     "writer_membership_required": (403, "Enterprise editor membership required"),
     "session_enterprise_inactive": (403, "Active enterprise membership required"),
+    "file_not_found": (404, "Enterprise file not found"),
+    "restricted_file_writer_required": (403, "Restricted file requires owner/admin access"),
 }
 _UPLOAD_ERROR_PATTERN = re.compile(r"nomi_upload:([a-z_]+)")
 

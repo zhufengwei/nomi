@@ -174,21 +174,48 @@ async def create_upload_session(
     model_id: UUID | None = None,
     variant_id: UUID | None = None,
     step_code: str | None = None,
+    target_file_asset_id: UUID | None = None,
 ) -> dict[str, Any]:
     settings = get_settings()
     if size_bytes > settings.supplier_attachment_max_bytes:
         raise HTTPException(status_code=413, detail="File exceeds the configured upload limit")
-    if purpose not in {GenericUploadPurpose.product_image, GenericUploadPurpose.enterprise_file}:
+    if purpose not in {
+        GenericUploadPurpose.product_image,
+        GenericUploadPurpose.enterprise_file,
+        "enterprise_file_version",
+    }:
         raise HTTPException(status_code=422, detail="Unsupported upload session purpose")
     if variant_id is not None and model_id is None:
         raise HTTPException(status_code=422, detail="variant_id requires model_id")
-    if purpose == GenericUploadPurpose.product_image:
+    if purpose == "enterprise_file_version":
+        if target_file_asset_id is None:
+            raise HTTPException(
+                status_code=422,
+                detail="target_file_asset_id is required for enterprise_file_version uploads",
+            )
+        if product_id is not None or model_id is not None or variant_id is not None:
+            raise HTTPException(
+                status_code=422,
+                detail="enterprise_file_version uploads cannot include product IDs",
+            )
+        step_code = None
+    elif purpose == GenericUploadPurpose.product_image:
+        if target_file_asset_id is not None:
+            raise HTTPException(
+                status_code=422,
+                detail="target_file_asset_id is only valid for enterprise_file_version uploads",
+            )
         if product_id is None:
             raise HTTPException(status_code=422, detail="product_id is required for product_image uploads")
         if mime_type not in {"image/jpeg", "image/png"}:
             raise HTTPException(status_code=422, detail="product_image uploads require image/jpeg or image/png")
         step_code = None
     else:
+        if target_file_asset_id is not None:
+            raise HTTPException(
+                status_code=422,
+                detail="target_file_asset_id is only valid for enterprise_file_version uploads",
+            )
         if product_id is not None or model_id is not None or variant_id is not None:
             raise HTTPException(status_code=422, detail="enterprise_file uploads cannot include product IDs")
         step_code = step_code or "site_media"
@@ -220,7 +247,7 @@ async def create_upload_session(
         membership = await session.execute(
             text(
                 """
-                SELECT id::text AS id
+                SELECT id::text AS id, membership_role
                 FROM enterprise_membership
                 WHERE enterprise_id = CAST(:enterprise_id AS uuid)
                   AND user_account_id = CAST(:account_id AS uuid)
@@ -232,9 +259,38 @@ async def create_upload_session(
             ),
             {"enterprise_id": enterprise_id, "account_id": account_id},
         )
-        membership_id = membership.scalar_one_or_none()
-        if membership_id is None:
+        membership_row = membership.mappings().one_or_none()
+        if membership_row is None:
             raise HTTPException(status_code=403, detail="Enterprise editor membership required")
+        membership_id = membership_row["id"]
+        if purpose == "enterprise_file_version":
+            target = await session.execute(
+                text(
+                    """
+                    SELECT owner_enterprise_id::text AS owner_enterprise_id,
+                           ownership_scope, visibility, archived_at
+                    FROM file_asset
+                    WHERE id = CAST(:asset_id AS uuid)
+                    """
+                ),
+                {"asset_id": target_file_asset_id},
+            )
+            target_asset = target.mappings().one_or_none()
+            if (
+                target_asset is None
+                or target_asset["owner_enterprise_id"] != str(enterprise_id)
+                or target_asset["ownership_scope"] != "enterprise_owned"
+                or target_asset["archived_at"] is not None
+            ):
+                raise HTTPException(status_code=404, detail="Enterprise file not found")
+            if target_asset["visibility"] == "restricted" and membership_row["membership_role"] not in {
+                "owner",
+                "admin",
+            }:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Restricted file requires owner/admin access",
+                )
 
         await session.execute(
             text(
@@ -242,6 +298,7 @@ async def create_upload_session(
                 INSERT INTO upload_session
                     (id, owner_kind, owner_enterprise_id, purpose, product_id, model_id,
                      variant_id, application_id, step_code, attachment_category,
+                     target_file_asset_id,
                      token_hash, provider_id, storage_key, expected_size_bytes,
                      expected_sha256, declared_mime_type, original_name,
                      created_by_account_id, created_by_membership_id, expires_at)
@@ -249,6 +306,7 @@ async def create_upload_session(
                     (CAST(:id AS uuid), 'enterprise', CAST(:enterprise_id AS uuid), :purpose,
                      CAST(:product_id AS uuid), CAST(:model_id AS uuid),
                      CAST(:variant_id AS uuid), NULL, :step_code, NULL,
+                     CAST(:target_file_asset_id AS uuid),
                      :token_hash, :provider_id, :storage_key, :size_bytes,
                      :expected_sha256, :declared_mime_type, :original_name,
                      CAST(:account_id AS uuid), CAST(:membership_id AS uuid),
@@ -263,6 +321,7 @@ async def create_upload_session(
                 "model_id": model_id,
                 "variant_id": variant_id,
                 "step_code": step_code,
+                "target_file_asset_id": target_file_asset_id,
                 "token_hash": token_hash,
                 "provider_id": provider_id,
                 "storage_key": storage_key,
@@ -287,6 +346,9 @@ async def create_upload_session(
                 "enterprise_id": str(enterprise_id),
                 "product_id": str(product_id) if product_id is not None else None,
                 "step_code": step_code,
+                "target_file_asset_id": (
+                    str(target_file_asset_id) if target_file_asset_id is not None else None
+                ),
             },
         )
 

@@ -34,6 +34,16 @@ class FileUploadIntentCreate(BaseModel):
     sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
+class FileVersionUploadIntentCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enterprise_id: UUID
+    filename: str = Field(min_length=1, max_length=255)
+    mime_type: Literal["application/pdf", "image/jpeg", "image/png"]
+    size_bytes: int = Field(gt=0, le=20 * 1024 * 1024)
+    sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
 class FileRelationCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -575,6 +585,34 @@ async def list_enterprise_files(
     }
 
 
+@router.post("/{asset_id}/versions/upload-intents", status_code=status.HTTP_201_CREATED)
+async def create_file_version_upload_intent(
+    asset_id: UUID,
+    payload: FileVersionUploadIntentCreate,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    result = await create_upload_session(
+        session,
+        account["id"],
+        enterprise_id=payload.enterprise_id,
+        purpose="enterprise_file_version",
+        target_file_asset_id=asset_id,
+        filename=payload.filename,
+        mime_type=payload.mime_type,
+        size_bytes=payload.size_bytes,
+        sha256=payload.sha256,
+    )
+    return {
+        **result,
+        "file_asset_id": str(asset_id),
+        "upload_instructions": (
+            "Upload to upload_path with X-Upload-Token to add a new immutable file version. "
+            "The new version remains unavailable until its security scan is clean."
+        ),
+    }
+
+
 @router.get("/{asset_id}")
 async def get_enterprise_file(
     asset_id: UUID,
@@ -612,6 +650,8 @@ async def get_enterprise_file(
                 """
                 SELECT v.id::text AS file_asset_version_id, v.version_no, v.sha256,
                        v.byte_size, v.created_at,
+                       COALESCE(v.original_name, fa.original_name) AS original_name,
+                       COALESCE(v.detected_mime_type, fa.mime_type) AS detected_mime_type,
                        CASE
                            WHEN ss.file_asset_version_id IS NOT NULL THEN
                                CASE ss.availability_status
@@ -623,6 +663,7 @@ async def get_enterprise_file(
                        END AS attachment_status,
                        COALESCE(ss.scan_status, a.scan_status) AS scan_status
                 FROM file_asset_version v
+                JOIN file_asset fa ON fa.id = v.file_asset_id
                 LEFT JOIN file_asset_version_scan_state ss
                   ON ss.file_asset_version_id = v.id
                 LEFT JOIN LATERAL (
