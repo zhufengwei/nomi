@@ -14,6 +14,10 @@ COPY app ./app
 COPY alembic ./alembic
 COPY alembic.ini ./
 
+# Normalize permissions so the non-root runtime user can read the source tree
+# even when the build context comes from filesystems that report mode 000.
+RUN chmod -R a+rX /app
+
 RUN python -m pip install --upgrade pip \
     && python -m pip install .
 

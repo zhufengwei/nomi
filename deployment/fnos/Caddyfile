@@ -1,0 +1,28 @@
+# NOMI / Logto 局域网入口（Caddy 内部 CA 自签 TLS）。
+#
+# 8443 -> Next.js 前端（NOMI 工作台 / 平台管理后台 / BFF）
+# 8444 -> Logto OIDC 端点（issuer 为 https://$NOMI_PUBLIC_HOST:8444/oidc）
+# 8445 -> Logto 管理控制台
+#
+# 首次访问浏览器会提示证书不受信任：可手动信任该自签证书，或从容器导出
+# Caddy 本地 root CA（/data/caddy/pki/authorities/local/root.crt）并在客户端
+# / 操作系统信任后导入。生产公网域名场景应改为可信证书（见 README）。
+
+{
+	admin off
+}
+
+https://{$NOMI_PUBLIC_HOST:nas.local}:8443 {
+	tls internal
+	reverse_proxy frontend:3000
+}
+
+https://{$NOMI_PUBLIC_HOST:nas.local}:8444 {
+	tls internal
+	reverse_proxy logto:3001
+}
+
+https://{$NOMI_PUBLIC_HOST:nas.local}:8445 {
+	tls internal
+	reverse_proxy logto:3002
+}

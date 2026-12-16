@@ -1,0 +1,284 @@
+# NOMI 自托管部署（飞牛 fnOS 等 Linux NAS / 局域网服务器）。
+#
+# 使用：
+#   cp .env.example .env && chmod 600 .env   # 填写所有必填项
+#   docker compose up -d --build
+#
+# 组件与启动顺序：
+#   postgres          PostgreSQL 16（业务库，仅绑定 127.0.0.1）
+#   db-roles          创建 migration / runtime / maintenance 角色（一次性，超级用户）
+#   migrate           alembic upgrade head（一次性，migration 角色）
+#   db-grants         grant_runtime_role.sql 最小权限授权（一次性，migration 角色）
+#   api               FastAPI（runtime 角色，不执行迁移）
+#   logto-postgres    Logto 专用 PostgreSQL（与业务库完全分离）
+#   logto             Logto OSS 1.40.1（OIDC 身份提供方）
+#   frontend          Next.js 生产前端（不发布宿主机端口）
+#   caddy             反向代理 + 内部 TLS：8443 前端 / 8444 Logto OIDC / 8445 Logto 管理台
+#
+# 不要把 8443-8445 直接暴露到公网；外部访问请通过 VPN 或受控反向代理。
+
+name: nomi-supplier
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nomi}
+      POSTGRES_USER: ${POSTGRES_USER:-nomi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      # 只绑定 NAS 本机回环，不对局域网开放。
+      - "127.0.0.1:${POSTGRES_PORT:-55432}:5432"
+    volumes:
+      - nomi_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nomi} -d ${POSTGRES_DB:-nomi}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    stop_grace_period: 30s
+    logging: *default-logging
+
+  # 一次性角色初始化：只在此处使用 POSTGRES_USER（超级用户）凭据。
+  db-roles:
+    image: postgres:16-alpine
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nomi}
+      POSTGRES_USER: ${POSTGRES_USER:-nomi}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+      PGHOST: postgres
+      NOMI_MIGRATION_USER: nomi_migration
+      NOMI_MIGRATION_PASSWORD: ${NOMI_MIGRATION_PASSWORD:?NOMI_MIGRATION_PASSWORD must be set in .env}
+      NOMI_RUNTIME_USER: nomi_runtime
+      NOMI_RUNTIME_PASSWORD: ${NOMI_RUNTIME_PASSWORD:?NOMI_RUNTIME_PASSWORD must be set in .env}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - ../../backend/scripts/postgres-init-roles.sh:/scripts/postgres-init-roles.sh:ro
+    entrypoint: ["/bin/sh", "/scripts/postgres-init-roles.sh"]
+    logging: *default-logging
+
+  # Schema 迁移只在这里以 migration 角色执行一次，API 进程不执行迁移。
+  migrate:
+    build:
+      context: ../../backend
+      dockerfile: Dockerfile
+    restart: "no"
+    depends_on:
+      db-roles:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql+psycopg://nomi_migration:${NOMI_MIGRATION_PASSWORD:?NOMI_MIGRATION_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-nomi}
+      TZ: ${TZ:-Asia/Shanghai}
+    command: ["alembic", "upgrade", "head"]
+    logging: *default-logging
+
+  # 每次迁移后按对象重新授予 runtime 最小权限（幂等）。
+  db-grants:
+    image: postgres:16-alpine
+    restart: "no"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      PGHOST: postgres
+      PGDATABASE: ${POSTGRES_DB:-nomi}
+      PGUSER: nomi_migration
+      PGPASSWORD: ${NOMI_MIGRATION_PASSWORD:?NOMI_MIGRATION_PASSWORD must be set in .env}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - ../../backend/scripts/grant_runtime_role.sql:/scripts/grant_runtime_role.sql:ro
+    entrypoint: ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/scripts/grant_runtime_role.sql"]
+    logging: *default-logging
+
+  api:
+    build:
+      context: ../../backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db-grants:
+        condition: service_completed_successfully
+    environment:
+      APP_ENV: ${APP_ENV:-production}
+      APP_NAME: ${APP_NAME:-Nomi Supplier Platform API}
+      DATABASE_URL: postgresql+asyncpg://nomi_runtime:${NOMI_RUNTIME_PASSWORD:?NOMI_RUNTIME_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-nomi}
+      CORS_ORIGINS: ${CORS_ORIGINS:-[]}
+      OIDC_PROVIDER_ID: ${OIDC_PROVIDER_ID:-logto}
+      OIDC_ISSUER: ${OIDC_ISSUER:?OIDC_ISSUER must be set in .env}
+      OIDC_AUDIENCE: ${OIDC_AUDIENCE:?OIDC_AUDIENCE must be set in .env}
+      # 服务端内网访问 Logto（http://logto:3001），避免自签证书信任问题；
+      # 令牌中的 iss 仍是公开的 HTTPS issuer。
+      OIDC_JWKS_URL: ${OIDC_JWKS_URL:-http://logto:3001/oidc/jwks}
+      OIDC_SIGNING_ALGORITHMS: ${OIDC_SIGNING_ALGORITHMS:-["RS256","ES256","ES384","PS256"]}
+      PRIVATE_STORAGE_ROOT: /app/var/private-uploads
+      SUPPLIER_ATTACHMENT_MAX_BYTES: ${SUPPLIER_ATTACHMENT_MAX_BYTES:-20971520}
+      SUPPLIER_UPLOAD_INTENT_TTL_SECONDS: ${SUPPLIER_UPLOAD_INTENT_TTL_SECONDS:-600}
+      SUPPLIER_SCANNER_PROVIDER_ID: ${SUPPLIER_SCANNER_PROVIDER_ID:-}
+      SUPPLIER_SCANNER_WEBHOOK_SECRET: ${SUPPLIER_SCANNER_WEBHOOK_SECRET:-}
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      # 仅本机回环：供 NAS 本机健康检查/调试；浏览器经 Caddy 8443 -> frontend -> api。
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    volumes:
+      # 附件落盘目录。容器以 uid 10001 运行，挂载目录必须先 chown 10001:10001。
+      - ${NOMI_DATA_DIR:-./data}/uploads:/app/var/private-uploads
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    logging: *default-logging
+
+  logto-postgres:
+    image: postgres:16-alpine
+    # 固定容器名，兼容 scripts/configure-logto-dev-experience.mjs 的默认 LOGTO_PG_CONTAINER。
+    container_name: nomi-logto-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${LOGTO_DB_NAME:-logto}
+      POSTGRES_USER: ${LOGTO_DB_USER:-logto}
+      POSTGRES_PASSWORD: ${LOGTO_DB_PASSWORD:?LOGTO_DB_PASSWORD must be set in .env}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - nomi_logto_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${LOGTO_DB_USER:-logto} -d ${LOGTO_DB_NAME:-logto}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    stop_grace_period: 30s
+    logging: *default-logging
+
+  logto:
+    image: ghcr.io/logto-io/logto:${LOGTO_IMAGE_TAG:-1.40.1}
+    restart: unless-stopped
+    depends_on:
+      logto-postgres:
+        condition: service_healthy
+    entrypoint: ["sh", "-c", "npm run cli db seed -- --swe && npm start"]
+    environment:
+      DB_URL: postgres://${LOGTO_DB_USER:-logto}:${LOGTO_DB_PASSWORD:?LOGTO_DB_PASSWORD must be set in .env}@logto-postgres:5432/${LOGTO_DB_NAME:-logto}
+      # 公开端点（浏览器访问，经 Caddy HTTPS）。令牌 iss = ${LOGTO_ENDPOINT}/oidc。
+      ENDPOINT: ${LOGTO_ENDPOINT:?LOGTO_ENDPOINT must be set in .env}
+      ADMIN_ENDPOINT: ${LOGTO_ADMIN_ENDPOINT:?LOGTO_ADMIN_ENDPOINT must be set in .env}
+      PORT: "3001"
+      ADMIN_PORT: "3002"
+      # Caddy 终止 TLS 并转发 X-Forwarded-* 头。
+      TRUST_PROXY_HEADER: "1"
+      NODE_ENV: production
+      TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      # 默认仅 NAS 本机回环：供一次性 provisioning / 故障排查。
+      # 浏览器只走 Caddy 8444/8445。若需要在局域网工作站运行初始化脚本，
+      # 可临时设 LOGTO_INTERNAL_BIND=0.0.0.0 并在初始化完成后改回 127.0.0.1。
+      - "${LOGTO_INTERNAL_BIND:-127.0.0.1}:${LOGTO_INTERNAL_PORT:-3301}:3001"
+      - "${LOGTO_INTERNAL_BIND:-127.0.0.1}:${LOGTO_INTERNAL_ADMIN_PORT:-3302}:3002"
+    logging: *default-logging
+
+  # Logto HTTP Email connector 的中继：把验证码邮件经运维提供的 SMTP 发出。
+  # 仅位于 Docker 内网（不发布宿主机端口）；未填 SMTP_HOST 时投递返回 502。
+  mail-relay:
+    image: python:3.13-alpine
+    restart: unless-stopped
+    environment:
+      MAIL_RELAY_PORT: "4318"
+      MAIL_RELAY_PATH: /logto-email
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURITY: ${SMTP_SECURITY:-starttls}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-NOMI}
+      SMTP_TIMEOUT_SECONDS: ${SMTP_TIMEOUT_SECONDS:-15}
+      LOGTO_EMAIL_AUTHORIZATION: ${LOGTO_EMAIL_AUTHORIZATION:-}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - ./mail_relay.py:/app/mail_relay.py:ro
+    command: ["python", "/app/mail_relay.py"]
+    logging: *default-logging
+
+  frontend:
+    build:
+      # 前端镜像需要仓库根的上下文；Dockerfile 放在本目录。
+      context: ../..
+      dockerfile: deployment/fnos/frontend.Dockerfile
+      args:
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+      logto:
+        condition: service_started
+    environment:
+      NODE_ENV: production
+      NEXT_TELEMETRY_DISABLED: "1"
+      # 容器内经 Docker 网络访问 API，不能用 127.0.0.1。
+      NOMI_API_BASE_URL: http://api:8000
+      # 浏览器侧 OIDC 端点（经 Caddy HTTPS）。
+      NOMI_OIDC_AUTHORIZATION_ENDPOINT: ${NOMI_OIDC_AUTHORIZATION_ENDPOINT:?NOMI_OIDC_AUTHORIZATION_ENDPOINT must be set in .env}
+      NOMI_OIDC_END_SESSION_ENDPOINT: ${NOMI_OIDC_END_SESSION_ENDPOINT:?NOMI_OIDC_END_SESSION_ENDPOINT must be set in .env}
+      NOMI_OIDC_CLIENT_ID: ${NOMI_OIDC_CLIENT_ID:?NOMI_OIDC_CLIENT_ID must be set in .env}
+      NOMI_OIDC_ISSUER: ${NOMI_OIDC_ISSUER:?NOMI_OIDC_ISSUER must be set in .env}
+      NOMI_OIDC_REDIRECT_URI: ${NOMI_OIDC_REDIRECT_URI:?NOMI_OIDC_REDIRECT_URI must be set in .env}
+      NOMI_OIDC_POST_LOGOUT_REDIRECT_URI: ${NOMI_OIDC_POST_LOGOUT_REDIRECT_URI:?NOMI_OIDC_POST_LOGOUT_REDIRECT_URI must be set in .env}
+      NOMI_OIDC_SCOPE: ${NOMI_OIDC_SCOPE:-openid profile email access}
+      NOMI_OIDC_RESOURCE: ${NOMI_OIDC_RESOURCE:?NOMI_OIDC_RESOURCE must be set in .env}
+      # BFF 服务端内网访问 Logto（token 交换与 JWKS），避免自签证书信任问题。
+      NOMI_OIDC_TOKEN_ENDPOINT: ${NOMI_OIDC_TOKEN_ENDPOINT:-http://logto:3001/oidc/token}
+      NOMI_OIDC_JWKS_URL: ${NOMI_OIDC_JWKS_URL:-http://logto:3001/oidc/jwks}
+      # 规范公开 origin 白名单：仅允许经 Caddy 8443 的 HTTPS origin。
+      NOMI_PUBLIC_ORIGINS: ${NOMI_PUBLIC_ORIGINS:?NOMI_PUBLIC_ORIGINS must be set in .env}
+      NOMI_TRUST_PROXY_HEADERS: ${NOMI_TRUST_PROXY_HEADERS:-true}
+      TZ: ${TZ:-Asia/Shanghai}
+    logging: *default-logging
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - frontend
+      - logto
+    ports:
+      # Caddy 是唯一对局域网开放的入口。
+      - "${CADDY_BIND:-0.0.0.0}:8443:8443"
+      - "${CADDY_BIND:-0.0.0.0}:8444:8444"
+      - "${CADDY_BIND:-0.0.0.0}:8445:8445"
+    environment:
+      NOMI_PUBLIC_HOST: ${NOMI_PUBLIC_HOST:-nas.local}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - nomi_caddy_data:/data
+      - nomi_caddy_config:/config
+    logging: *default-logging
+
+volumes:
+  nomi_postgres_data:
+    # 固定卷名，项目目录改名或迁移时不至于丢数据库。
+    # 升级旧开发库时可在 .env 设置 NOMI_PG_VOLUME 指向新卷，保留旧卷用于回滚。
+    name: ${NOMI_PG_VOLUME:-nomi_prod_postgres_data}
+  nomi_logto_postgres_data:
+    name: nomi_logto_postgres_data
+  nomi_caddy_data:
+    name: nomi_caddy_data
+  nomi_caddy_config:
+    name: nomi_caddy_config

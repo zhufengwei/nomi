@@ -46,3 +46,6 @@ Thumbs.db
 
 # E2E 运行产物（不提交，复跑即重新生成）
 frontend/e2e/last-report.json
+
+# fnOS deployment backups
+/deployment/fnos/backups/
