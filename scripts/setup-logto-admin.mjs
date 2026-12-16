@@ -7,6 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 const chromePath = process.env.CHROME_PATH || "C:/Program Files/Google/Chrome/Application/chrome.exe";
 const adminUsername = process.env.LOGTO_ADMIN_USERNAME || "admin";
 const adminPassword = process.env.LOGTO_ADMIN_PASSWORD;
+const adminEndpoint = (process.env.LOGTO_ADMIN_ENDPOINT || "http://localhost:3302").replace(/\/+$/, "");
 if (!adminPassword) throw new Error("LOGTO_ADMIN_PASSWORD is required");
 const profile = mkdtempSync(join(tmpdir(), "logto-setup-"));
 const chrome = spawn(chromePath, [
@@ -90,7 +91,7 @@ try {
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
   await cdp.send("Network.enable");
-  await cdp.send("Page.navigate", { url: "http://localhost:3302/console/welcome" });
+  await cdp.send("Page.navigate", { url: `${adminEndpoint}/console/welcome` });
   await waitFor(() => cdp.evaluate("document.body.innerText.includes('Create account')"), "welcome page");
   await cdp.evaluate("(() => { const b = Array.from(document.querySelectorAll('button,a')).find((item) => item.innerText.includes('Create account')); b?.click(); return true; })()");
   await waitFor(() => cdp.evaluate("location.pathname.includes('/register')"), "register page");
