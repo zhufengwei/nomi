@@ -246,7 +246,8 @@ services:
 volumes:
   nomi_postgres_data:
     # 固定卷名，项目目录改名或迁移时不至于丢数据库。
-    name: nomi_postgres_data
+    # 升级旧开发库时可在 .env 设置 NOMI_PG_VOLUME 指向新卷，保留旧卷用于回滚。
+    name: ${NOMI_PG_VOLUME:-nomi_postgres_data}
   nomi_logto_postgres_data:
     name: nomi_logto_postgres_data
   nomi_caddy_data:
