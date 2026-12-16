@@ -1692,7 +1692,7 @@ def test_integrated_migration_graph_and_platform_permissions() -> None:
     assert result.returncode == 0, result.stderr
     heads = [line for line in result.stdout.splitlines() if "(head)" in line]
     assert len(heads) == 1, result.stdout
-    assert heads[0].startswith("0031_enterprise_upload_lifecycle")
+    assert heads[0].startswith("0032_file_version_lifecycle")
     assert "0029_platform_auth_merge_heads" not in heads[0]
     assert "0014_platform_admin_console" not in heads[0]
 
@@ -1702,7 +1702,7 @@ def test_integrated_migration_graph_and_platform_permissions() -> None:
             versions = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalars().all()
-            assert list(versions) == ["0031_enterprise_upload_lifecycle"]
+            assert list(versions) == ["0032_file_version_lifecycle"]
             tables = connection.execute(
                 text(
                     """

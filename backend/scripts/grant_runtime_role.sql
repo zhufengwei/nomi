@@ -354,6 +354,14 @@ BEGIN
         EXECUTE 'REVOKE ALL ON FUNCTION public.nomi_guard_upload_session() FROM PUBLIC';
         EXECUTE 'GRANT EXECUTE ON FUNCTION public.nomi_guard_upload_session() TO nomi_runtime';
     END IF;
+    IF to_regprocedure('public.nomi_guard_upload_session_target()') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON FUNCTION public.nomi_guard_upload_session_target() FROM PUBLIC';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.nomi_guard_upload_session_target() TO nomi_runtime';
+    END IF;
+    IF to_regprocedure('public.nomi_guard_upload_session_update()') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON FUNCTION public.nomi_guard_upload_session_update() FROM PUBLIC';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.nomi_guard_upload_session_update() TO nomi_runtime';
+    END IF;
     IF to_regprocedure('public.nomi_complete_upload_session(text,uuid,text,text,bigint,text,text)') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON FUNCTION public.nomi_complete_upload_session(text, uuid, text, text, bigint, text, text) FROM PUBLIC';
         EXECUTE 'GRANT EXECUTE ON FUNCTION public.nomi_complete_upload_session(text, uuid, text, text, bigint, text, text) TO nomi_runtime';
@@ -601,6 +609,22 @@ BEGIN
                'EXECUTE')
         THEN
             RAISE EXCEPTION 'runtime can execute the internal upload artifact helper';
+        END IF;
+        IF to_regprocedure('public.nomi_guard_upload_session_target()') IS NOT NULL
+           AND NOT has_function_privilege(
+               'nomi_runtime',
+               'public.nomi_guard_upload_session_target()',
+               'EXECUTE')
+        THEN
+            RAISE EXCEPTION 'runtime lost the upload session target guard EXECUTE grant';
+        END IF;
+        IF to_regprocedure('public.nomi_guard_upload_session_update()') IS NOT NULL
+           AND NOT has_function_privilege(
+               'nomi_runtime',
+               'public.nomi_guard_upload_session_update()',
+               'EXECUTE')
+        THEN
+            RAISE EXCEPTION 'runtime lost the upload session update guard EXECUTE grant';
         END IF;
     END IF;
 

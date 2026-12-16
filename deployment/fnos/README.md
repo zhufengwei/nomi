@@ -236,12 +236,13 @@ cd /vol2/nomi && git pull
 cd deployment/fnos && docker compose up -d --build
 ```
 
-- `migrate` 以 `nomi_migration` 执行增量迁移（当前 head `0031_enterprise_upload_lifecycle`），Alembic 只前进不回退；升级前先 `./backup.sh`（业务库 + 上传目录）。
+- `migrate` 以 `nomi_migration` 执行增量迁移（当前 head `0032_file_version_lifecycle`），Alembic 只前进不回退；升级前先 `./backup.sh`（业务库 + 上传目录）。
+- 迁移 0032（文件版本替换）为向前兼容迁移：为 `upload_session` 增加可空 `target_file_asset_id` 与 `enterprise_file_version` purpose/目标约束，新增 `nomi_guard_upload_session_target` 与 `nomi_guard_upload_session_update`（SECURITY INVOKER，修复 runtime 通过 SECURITY DEFINER 完成函数更新 `consumed_*` 被旧 `session_user` guard 误拒）触发器函数并更新 `nomi_complete_upload_session` 以追加不可变版本；不改写 0031 已有数据，升级后同样需运行 `db-grants`。
 - 迁移 0031（企业通用上传生命周期）为向前兼容迁移：
   - 升级前会回填 `file_asset.owner_enterprise_id`、`file_asset_version` 原始名/检测 MIME 与 `file_asset_version_scan_state`；
   - 若同一版本存在冲突的旧附件状态/元数据，或同一企业资产存在多个候选企业归属，迁移直接失败、不静默猜测；先按报错清理冲突并重新备份；
   - 升级后必须运行 `db-grants`（compose 自动执行）；脚本会收紧 runtime 对 `file_asset`/`file_asset_version`/`supplier_application_attachment`/`supplier_attachment_scan_job` 的直写并校验受控函数 EXECUTE 边界。
-- 回滚：保留旧代码目录/镜像 tag 与升级前备份；需要时用备份恢复数据库后切回旧版本。迁移 0031 虽提供结构性 `alembic downgrade 0030_self_service_enterprise`，但若已存在无附件（版本级）扫描任务会 fail-closed 拒绝，且降级会删除 `upload_session` 与 canonical 扫描状态数据；生产回退优先用升级前备份 `pg_restore` 或经审查的前向修复迁移，恢复/降级后重新执行 `db-grants` 并确认 runtime 启动。本分支只在隔离 PG16 测试库验证升级/降级，未在真实部署/NAS 执行迁移。
+- 回滚：保留旧代码目录/镜像 tag 与升级前备份；需要时用备份恢复数据库后切回旧版本。迁移 0032 提供结构性 `alembic downgrade 0031_enterprise_upload_lifecycle`，但若存在任何 `enterprise_file_version` 上传会话会 fail-closed 拒绝；迁移 0031 虽提供结构性 `alembic downgrade 0030_self_service_enterprise`，但若已存在无附件（版本级）扫描任务会 fail-closed 拒绝，且降级会删除 `upload_session` 与 canonical 扫描状态数据；生产回退优先用升级前备份 `pg_restore` 或经审查的前向修复迁移，恢复/降级后重新执行 `db-grants` 并确认 runtime 启动。本分支只在隔离 PG16 测试库验证升级/降级，未在真实部署/NAS 执行迁移。
 
 ## 8. 安全与已知边界
 
@@ -251,13 +252,14 @@ cd deployment/fnos && docker compose up -d --build
 - `.env`、`.env.logto-admin` 权限 600，不入库；`Caddyfile` 使用内部 CA 自签证书，
   仅适用于受控局域网；公网部署须换成可信证书并复核代理头信任边界
   （`NOMI_TRUST_PROXY_HEADERS=true`、`NOMI_PUBLIC_ORIGINS`）。
-- 通用企业上传生命周期（迁移 0031）已实现：产品图片与文件中心上传不再要求
+- 通用企业上传生命周期（迁移 0031）与文件版本替换（迁移 0032）已实现：产品图片与文件中心上传不再要求
   `supplier_application`，复用统一 `file_asset`/`file_asset_version` 与既有扫描任务/回调
-  系统，canonical 扫描状态为 `file_asset_version_scan_state`；旧供应商申请附件路径保留。
+  系统，canonical 扫描状态为 `file_asset_version_scan_state`；旧供应商申请附件路径保留；
+  文件中心可对同一 `file_asset` 上传不可变新版本，新版本独立扫描，旧版本保留不改写。
 - **对象存储适配器已实现，默认仍使用本地私有目录**：`PRIVATE_STORAGE_BACKEND=local`
   使用 `data/uploads`；可选 `PRIVATE_STORAGE_BACKEND=s3` 接入 S3 兼容私有对象存储
   （默认不启用、未在真实 S3/MinIO/NAS 环境验证，不会自动创建 bucket 或迁移旧对象）。
-  **文件版本替换仍未实现**。NOMI Taxonomy V1 seed 不会在部署时自动应用
+  NOMI Taxonomy V1 seed 不会在部署时自动应用
   （`seed_nomi_taxonomy_v1.py --apply` 在生产 `APP_ENV` 下默认拒绝，需单独授权与操作）。
 - Logto OSS 版页面保留 “Powered by Logto” 标识；管理员密码只保存在 NAS 的
   `.env.logto-admin`（0600），请尽快登录控制台修改并妥善保管。

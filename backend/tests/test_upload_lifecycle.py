@@ -45,6 +45,7 @@ class LifecycleEnv:
         self.storage = LocalPrivateStorage(settings.private_storage_root)
         self.account_ids: list[UUID] = []
         self.enterprise_ids: list[UUID] = []
+        self.factory_ids: list[UUID] = []
         self._accounts: dict[str, dict[str, Any]] = {}
 
     def account(self, token: str) -> dict[str, Any]:
@@ -268,6 +269,11 @@ class LifecycleEnv:
                     """
                     SELECT storage_key FROM file_asset
                     WHERE uploaded_by_account_id = ANY(CAST(:accounts AS uuid[]))
+                    UNION
+                    SELECT v.storage_key
+                    FROM file_asset_version v
+                    JOIN file_asset fa ON fa.id = v.file_asset_id
+                    WHERE fa.uploaded_by_account_id = ANY(CAST(:accounts AS uuid[]))
                     """
                 ),
                 {"accounts": account_ids},
@@ -396,6 +402,44 @@ class LifecycleEnv:
                 connection.execute(
                     text("DELETE FROM product WHERE id = ANY(CAST(:products AS uuid[]))"),
                     {"products": product_strings},
+                )
+            connection.execute(
+                text(
+                    "DELETE FROM enterprise_cooperation_relationship "
+                    "WHERE initiator_enterprise_id = ANY(CAST(:enterprises AS uuid[])) "
+                    "OR recipient_enterprise_id = ANY(CAST(:enterprises AS uuid[]))"
+                ),
+                {"enterprises": enterprise_ids},
+            )
+            connection.execute(
+                text(
+                    "DELETE FROM platform_conversation_participant "
+                    "WHERE conversation_id IN ("
+                    "SELECT id FROM platform_conversation "
+                    "WHERE initiator_enterprise_id = ANY(CAST(:enterprises AS uuid[])) "
+                    "OR recipient_enterprise_id = ANY(CAST(:enterprises AS uuid[])))"
+                ),
+                {"enterprises": enterprise_ids},
+            )
+            connection.execute(
+                text(
+                    "DELETE FROM platform_conversation "
+                    "WHERE initiator_enterprise_id = ANY(CAST(:enterprises AS uuid[])) "
+                    "OR recipient_enterprise_id = ANY(CAST(:enterprises AS uuid[]))"
+                ),
+                {"enterprises": enterprise_ids},
+            )
+            connection.execute(
+                text(
+                    "DELETE FROM enterprise_factory_relation "
+                    "WHERE enterprise_id = ANY(CAST(:enterprises AS uuid[]))"
+                ),
+                {"enterprises": enterprise_ids},
+            )
+            if self.factory_ids:
+                connection.execute(
+                    text("DELETE FROM factory_profile WHERE id = ANY(CAST(:factories AS uuid[]))"),
+                    {"factories": [str(f) for f in self.factory_ids]},
                 )
             connection.execute(
                 text(
@@ -1429,3 +1473,637 @@ def test_legacy_supplier_attachment_upload_scan_download_regression(env: Lifecyc
     )
     assert submitted_upload.status_code == 409, submitted_upload.text
     assert submitted_upload.json()["detail"] == "Supplier application is not editable"
+
+
+def test_file_version_replacement_upload_scan_permissions_and_shared_reader(
+    env: LifecycleEnv,
+) -> None:
+    owner = env.account("lifecycle-version-owner")
+    editor = env.account("lifecycle-version-editor")
+    viewer = env.account("lifecycle-version-viewer")
+    partner = env.account("lifecycle-version-partner")
+    enterprise_id = env.create_enterprise(
+        "Lifecycle Version Owner Enterprise",
+        {
+            "lifecycle-version-owner": "owner",
+            "lifecycle-version-editor": "editor",
+            "lifecycle-version-viewer": "viewer",
+        },
+    )
+    partner_enterprise_id = env.create_enterprise(
+        "Lifecycle Version Partner Enterprise",
+        {"lifecycle-version-partner": "owner"},
+    )
+
+    # Create the original immutable file asset through the generic upload path.
+    initial_intent_response = env.client.post(
+        "/api/v1/workbench/files/upload-intents",
+        headers=owner["headers"],
+        json={
+            "enterprise_id": str(enterprise_id),
+            "step_code": "quality_qualification",
+            "filename": "original.pdf",
+            "mime_type": "application/pdf",
+            "size_bytes": len(PDF_BYTES),
+        },
+    )
+    assert initial_intent_response.status_code == 201, initial_intent_response.text
+    initial_upload = env.upload_to_intent(
+        initial_intent_response.json(),
+        PDF_BYTES,
+        token="lifecycle-version-owner",
+        filename="original.pdf",
+        mime_type="application/pdf",
+    )
+    assert initial_upload.status_code == 201, initial_upload.text
+    initial_body = initial_upload.json()
+    asset_id = UUID(initial_body["file_asset_id"])
+    version1 = UUID(initial_body["file_asset_version_id"])
+    env.grant_clean(version1)
+
+    # Establish a valid shared-file reader relationship for the partner.
+    with env.engine.begin() as connection:
+        owner_membership_id = connection.execute(
+            text(
+                "SELECT id FROM enterprise_membership "
+                "WHERE enterprise_id = :enterprise_id AND user_account_id = CAST(:account_id AS uuid)"
+            ),
+            {"enterprise_id": enterprise_id, "account_id": owner["id"]},
+        ).scalar_one()
+        partner_membership_id = connection.execute(
+            text(
+                "SELECT id FROM enterprise_membership "
+                "WHERE enterprise_id = :enterprise_id AND user_account_id = CAST(:account_id AS uuid)"
+            ),
+            {"enterprise_id": partner_enterprise_id, "account_id": partner["id"]},
+        ).scalar_one()
+        factory_id = connection.execute(
+            text(
+                "INSERT INTO factory_profile (profile_name) "
+                "VALUES ('Lifecycle Version Shared Factory') RETURNING id"
+            )
+        ).scalar_one()
+        env.factory_ids.append(factory_id)
+        connection.execute(
+            text(
+                """
+                INSERT INTO enterprise_factory_relation
+                    (enterprise_id, factory_profile_id, relation_type)
+                VALUES
+                    (:owner_enterprise, :factory_id, 'owner'),
+                    (:partner_enterprise, :factory_id, 'partner')
+                """
+            ),
+            {
+                "owner_enterprise": enterprise_id,
+                "partner_enterprise": partner_enterprise_id,
+                "factory_id": factory_id,
+            },
+        )
+        conversation_id = connection.execute(
+            text(
+                """
+                INSERT INTO platform_conversation
+                    (conversation_type, subject, initiator_account_id,
+                     initiator_enterprise_id, initiator_membership_id,
+                     recipient_enterprise_id, status)
+                VALUES
+                    ('cooperation_request', 'Lifecycle version cooperation',
+                     CAST(:owner_account AS uuid), :owner_enterprise,
+                     :owner_membership_id, :partner_enterprise, 'accepted')
+                RETURNING id
+                """
+            ),
+            {
+                "owner_account": owner["id"],
+                "owner_enterprise": enterprise_id,
+                "owner_membership_id": owner_membership_id,
+                "partner_enterprise": partner_enterprise_id,
+            },
+        ).scalar_one()
+        connection.execute(
+            text(
+                """
+                INSERT INTO enterprise_cooperation_relationship
+                    (initiator_enterprise_id, recipient_enterprise_id,
+                     source_conversation_id, relationship_type,
+                     relationship_status, accepted_by_account_id,
+                     accepted_by_membership_id, accepted_at)
+                VALUES
+                    (:owner_enterprise, :partner_enterprise, :conversation_id,
+                     'cooperation_request', 'active',
+                     CAST(:partner_account AS uuid), :partner_membership_id, now())
+                """
+            ),
+            {
+                "owner_enterprise": enterprise_id,
+                "partner_enterprise": partner_enterprise_id,
+                "conversation_id": conversation_id,
+                "partner_account": partner["id"],
+                "partner_membership_id": partner_membership_id,
+            },
+        )
+    relation = env.client.post(
+        f"/api/v1/workbench/files/{asset_id}/relations",
+        headers=owner["headers"],
+        json={
+            "enterprise_id": str(enterprise_id),
+            "relation_type": "factory_document",
+            "factory_profile_id": str(factory_id),
+        },
+    )
+    assert relation.status_code == 201, relation.text
+    visibility = env.client.patch(
+        f"/api/v1/workbench/files/{asset_id}/visibility",
+        headers=owner["headers"],
+        json={"enterprise_id": str(enterprise_id), "visibility": "shared"},
+    )
+    assert visibility.status_code == 200, visibility.text
+
+    owner_params = {"enterprise_id": str(enterprise_id)}
+    partner_params = {"enterprise_id": str(partner_enterprise_id)}
+    detail_url = f"/api/v1/workbench/files/{asset_id}"
+
+    def create_version_intent(
+        *,
+        account_headers: dict[str, str],
+        token: str,
+        content: bytes,
+        filename: str,
+        mime_type: str,
+        enterprise: UUID | None = None,
+    ):
+        payload: dict[str, Any] = {
+            "enterprise_id": str(enterprise or enterprise_id),
+            "filename": filename,
+            "mime_type": mime_type,
+            "size_bytes": len(content),
+        }
+        return env.client.post(
+            f"{detail_url}/versions/upload-intents",
+            headers=account_headers,
+            json=payload,
+        )
+
+    def number_of_versions() -> int:
+        with env.engine.begin() as connection:
+            return connection.execute(
+                text("SELECT count(*) FROM file_asset_version WHERE file_asset_id = :id"),
+                {"id": asset_id},
+            ).scalar_one()
+
+    # Viewer, partner and foreign-enterprise callers cannot create version intents.
+    viewer_intent = create_version_intent(
+        account_headers=viewer["headers"],
+        token="lifecycle-version-viewer",
+        content=PDF_BYTES,
+        filename="viewer.pdf",
+        mime_type="application/pdf",
+    )
+    assert viewer_intent.status_code == 403, viewer_intent.text
+    assert viewer_intent.json()["detail"] == "Enterprise editor membership required"
+    partner_cross_scope = create_version_intent(
+        account_headers=partner["headers"],
+        token="lifecycle-version-partner",
+        content=PDF_BYTES,
+        filename="partner.pdf",
+        mime_type="application/pdf",
+        enterprise=partner_enterprise_id,
+    )
+    assert partner_cross_scope.status_code == 404, partner_cross_scope.text
+    partner_foreign_scope = create_version_intent(
+        account_headers=partner["headers"],
+        token="lifecycle-version-partner",
+        content=PDF_BYTES,
+        filename="partner.pdf",
+        mime_type="application/pdf",
+    )
+    assert partner_foreign_scope.status_code == 403, partner_foreign_scope.text
+
+    # v2 uploaded by an editor stays pending until scan; the asset identity does
+    # not change and no supplier attachment row is created.
+    v2_bytes = PDF_BYTES + b"v2\n"
+    v2_intent_response = create_version_intent(
+        account_headers=editor["headers"],
+        token="lifecycle-version-editor",
+        content=v2_bytes,
+        filename="replacement-v2.pdf",
+        mime_type="application/pdf",
+    )
+    assert v2_intent_response.status_code == 201, v2_intent_response.text
+    v2_intent = v2_intent_response.json()
+    assert v2_intent["purpose"] == "enterprise_file_version"
+    assert v2_intent["file_asset_id"] == str(asset_id)
+    with env.engine.begin() as connection:
+        session_row = connection.execute(
+            text(
+                """
+                SELECT purpose, target_file_asset_id::text AS target_file_asset_id,
+                       owner_kind, product_id, step_code
+                FROM upload_session WHERE id = :id
+                """
+            ),
+            {"id": UUID(v2_intent["upload_session_id"])},
+        ).mappings().one()
+    assert session_row["purpose"] == "enterprise_file_version"
+    assert session_row["target_file_asset_id"] == str(asset_id)
+    assert session_row["owner_kind"] == "enterprise"
+    assert session_row["product_id"] is None
+    assert session_row["step_code"] is None
+    v2_upload = env.upload_to_intent(
+        v2_intent,
+        v2_bytes,
+        token="lifecycle-version-editor",
+        filename="replacement-v2.pdf",
+        mime_type="application/pdf",
+    )
+    assert v2_upload.status_code == 201, v2_upload.text
+    v2_body = v2_upload.json()
+    assert v2_body["purpose"] == "enterprise_file_version"
+    assert v2_body["file_asset_id"] == str(asset_id)
+    assert v2_body["attachment_id"] is None
+    assert v2_body["scan_status"] == "pending"
+    assert v2_body["availability_status"] == "unavailable"
+    assert v2_body["scan_job_id"] is not None
+    v2 = UUID(v2_body["file_asset_version_id"])
+    assert v2 != version1
+    with env.engine.begin() as connection:
+        asset_row = connection.execute(
+            text(
+                """
+                SELECT original_name, sha256, byte_size
+                FROM file_asset WHERE id = :id
+                """
+            ),
+            {"id": asset_id},
+        ).mappings().one()
+        versions = connection.execute(
+            text(
+                """
+                SELECT id::text AS id, version_no, storage_key, original_name,
+                       detected_mime_type
+                FROM file_asset_version
+                WHERE file_asset_id = :id ORDER BY version_no
+                """
+            ),
+            {"id": asset_id},
+        ).mappings().all()
+    assert asset_row["original_name"] == "original.pdf"
+    assert asset_row["sha256"] == hashlib.sha256(PDF_BYTES).hexdigest()
+    assert [row["version_no"] for row in versions] == [1, 2]
+    assert versions[1]["id"] == str(v2)
+    assert versions[1]["storage_key"] != versions[0]["storage_key"]
+    assert versions[1]["original_name"] == "replacement-v2.pdf"
+    assert versions[1]["detected_mime_type"] == "application/pdf"
+    assert env.read_version_state(v2)["scan_status"] == "pending"
+
+    # Pending newest version: owner explicit v2 is blocked, owner default still
+    # resolves the latest clean version, and shared readers fail closed without
+    # learning older version IDs or falling back to v1.
+    assert env.client.get(
+        f"{detail_url}/content",
+        params={**owner_params, "version_id": str(v2)},
+        headers=owner["headers"],
+    ).status_code == 409
+    owner_default = env.client.get(
+        f"{detail_url}/content", params=owner_params, headers=owner["headers"]
+    )
+    assert owner_default.status_code == 200, owner_default.text
+    assert owner_default.content == PDF_BYTES
+    owner_detail = env.client.get(detail_url, params=owner_params, headers=owner["headers"])
+    assert owner_detail.status_code == 200, owner_detail.text
+    assert [item["file_asset_version_id"] for item in owner_detail.json()["versions"]] == [
+        str(v2),
+        str(version1),
+    ]
+    assert owner_detail.json()["versions"][0]["scan_status"] == "pending"
+    assert owner_detail.json()["versions"][0]["attachment_status"] == "pending_validation"
+    assert owner_detail.json()["versions"][0]["original_name"] == "replacement-v2.pdf"
+    partner_pending_detail = env.client.get(
+        detail_url, params=partner_params, headers=partner["headers"]
+    )
+    assert partner_pending_detail.status_code == 200, partner_pending_detail.text
+    partner_pending_payload = partner_pending_detail.json()
+    assert [
+        item["file_asset_version_id"] for item in partner_pending_payload["versions"]
+    ] == [str(v2)]
+    assert str(version1) not in partner_pending_detail.text
+    assert hashlib.sha256(PDF_BYTES).hexdigest() not in partner_pending_detail.text
+    assert partner_pending_payload["sha256"] == hashlib.sha256(v2_bytes).hexdigest()
+    assert partner_pending_payload["original_name"] == "replacement-v2.pdf"
+    assert env.client.get(
+        f"{detail_url}/content", params=partner_params, headers=partner["headers"]
+    ).status_code == 409
+    partner_old_version = env.client.get(
+        f"{detail_url}/content",
+        params={**partner_params, "version_id": str(version1)},
+        headers=partner["headers"],
+    )
+    assert partner_old_version.status_code == 404
+
+    # Malicious verdict quarantines v2 only; older clean versions remain intact.
+    v2_job = env.claim_job_for_version(v2)
+    assert v2_job["attachment_id"] is None
+    v2_malicious = env.deliver_verdict(v2_job, verdict="malicious", failure_code="infected")
+    assert v2_malicious.status_code == 200, v2_malicious.text
+    assert env.read_version_state(v2)["scan_status"] == "infected"
+    assert env.read_version_state(v2)["availability_status"] == "quarantined"
+    assert env.read_version_state(version1)["scan_status"] == "clean"
+    assert env.client.get(
+        f"{detail_url}/content", params=partner_params, headers=partner["headers"]
+    ).status_code == 409
+    owner_fallback = env.client.get(
+        f"{detail_url}/content", params=owner_params, headers=owner["headers"]
+    )
+    assert owner_fallback.status_code == 200, owner_fallback.text
+    assert owner_fallback.content == PDF_BYTES
+    assert env.client.get(
+        f"{detail_url}/content",
+        params={**owner_params, "version_id": str(v2)},
+        headers=owner["headers"],
+    ).status_code == 409
+
+    # v3 is a clean PNG replacement; replay is idempotent and altered content
+    # cannot create another version.
+    v3_intent_response = create_version_intent(
+        account_headers=editor["headers"],
+        token="lifecycle-version-editor",
+        content=PNG_BYTES,
+        filename="replacement-v3.png",
+        mime_type="image/png",
+    )
+    assert v3_intent_response.status_code == 201, v3_intent_response.text
+    v3_intent = v3_intent_response.json()
+    v3_upload = env.upload_to_intent(
+        v3_intent,
+        PNG_BYTES,
+        token="lifecycle-version-editor",
+        filename="replacement-v3.png",
+        mime_type="image/png",
+    )
+    assert v3_upload.status_code == 201, v3_upload.text
+    v3_body = v3_upload.json()
+    v3 = UUID(v3_body["file_asset_version_id"])
+    assert v3_body["scan_status"] == "pending"
+    env.grant_clean(v3)
+    with env.engine.begin() as connection:
+        v3_row = connection.execute(
+            text(
+                """
+                SELECT version_no, original_name, detected_mime_type
+                FROM file_asset_version WHERE id = :id
+                """
+            ),
+            {"id": v3},
+        ).mappings().one()
+    assert v3_row["version_no"] == 3
+    assert v3_row["original_name"] == "replacement-v3.png"
+    assert v3_row["detected_mime_type"] == "image/png"
+    replay = env.upload_to_intent(
+        v3_intent,
+        PNG_BYTES,
+        token="lifecycle-version-editor",
+        filename="replacement-v3.png",
+        mime_type="image/png",
+    )
+    assert replay.status_code == 201, replay.text
+    assert replay.json()["file_asset_version_id"] == str(v3)
+    assert replay.json()["scan_job_id"] == v3_body["scan_job_id"]
+    assert number_of_versions() == 3
+    altered_png = PNG_BYTES[:-1] + b"\x83"
+    altered_replay = env.upload_to_intent(
+        v3_intent,
+        altered_png,
+        token="lifecycle-version-editor",
+        filename="replacement-v3.png",
+        mime_type="image/png",
+    )
+    assert altered_replay.status_code == 409, altered_replay.text
+    assert "different or unavailable content" in altered_replay.json()["detail"]
+
+    # Once the newest version is clean, the partner sees and downloads only v3;
+    # the owner keeps full history and can download older clean versions.
+    partner_clean_detail = env.client.get(
+        detail_url, params=partner_params, headers=partner["headers"]
+    )
+    assert partner_clean_detail.status_code == 200, partner_clean_detail.text
+    partner_clean_payload = partner_clean_detail.json()
+    assert [
+        item["file_asset_version_id"] for item in partner_clean_payload["versions"]
+    ] == [str(v3)]
+    assert str(version1) not in partner_clean_detail.text
+    assert str(v2) not in partner_clean_detail.text
+    assert partner_clean_payload["sha256"] == hashlib.sha256(PNG_BYTES).hexdigest()
+    partner_clean = env.client.get(
+        f"{detail_url}/content", params=partner_params, headers=partner["headers"]
+    )
+    assert partner_clean.status_code == 200, partner_clean.text
+    assert partner_clean.content == PNG_BYTES
+    assert env.client.get(
+        f"{detail_url}/content",
+        params={**partner_params, "version_id": str(version1)},
+        headers=partner["headers"],
+    ).status_code == 404
+    owner_v3 = env.client.get(
+        f"{detail_url}/content", params=owner_params, headers=owner["headers"]
+    )
+    assert owner_v3.status_code == 200, owner_v3.text
+    assert owner_v3.content == PNG_BYTES
+    owner_v1 = env.client.get(
+        f"{detail_url}/content",
+        params={**owner_params, "version_id": str(version1)},
+        headers=owner["headers"],
+    )
+    assert owner_v1.status_code == 200, owner_v1.text
+    assert owner_v1.content == PDF_BYTES
+    owner_v3_explicit = env.client.get(
+        f"{detail_url}/content",
+        params={**owner_params, "version_id": str(v3)},
+        headers=owner["headers"],
+    )
+    assert owner_v3_explicit.status_code == 200, owner_v3_explicit.text
+    assert owner_v3_explicit.content == PNG_BYTES
+
+    # Unconfigured scanner: a new version is stored pending/unavailable with no
+    # scan job, never fabricated clean, and blocks shared reads again.
+    original_provider = env.settings.supplier_scanner_provider_id
+    try:
+        env.settings.supplier_scanner_provider_id = ""
+        v4_bytes = PDF_BYTES + b"v4\n"
+        v4_intent_response = create_version_intent(
+            account_headers=owner["headers"],
+            token="lifecycle-version-owner",
+            content=v4_bytes,
+            filename="replacement-v4.pdf",
+            mime_type="application/pdf",
+        )
+        assert v4_intent_response.status_code == 201, v4_intent_response.text
+        v4_upload = env.upload_to_intent(
+            v4_intent_response.json(),
+            v4_bytes,
+            token="lifecycle-version-owner",
+            filename="replacement-v4.pdf",
+            mime_type="application/pdf",
+        )
+        assert v4_upload.status_code == 201, v4_upload.text
+        v4_body = v4_upload.json()
+        assert v4_body["scan_job_id"] is None
+        assert v4_body["scan_status"] == "pending"
+        assert v4_body["availability_status"] == "unavailable"
+        v4 = UUID(v4_body["file_asset_version_id"])
+        v4_state = env.read_version_state(v4)
+        assert v4_state["scan_status"] == "pending"
+        assert v4_state["availability_status"] == "unavailable"
+        assert v4_state["provider_code"] is None
+        with env.engine.begin() as connection:
+            assert connection.execute(
+                text(
+                    "SELECT count(*) FROM supplier_attachment_scan_job "
+                    "WHERE file_asset_version_id = :id"
+                ),
+                {"id": v4},
+            ).scalar_one() == 0
+        assert env.client.get(
+            f"{detail_url}/content", params=partner_params, headers=partner["headers"]
+        ).status_code == 409
+        owner_still_v3 = env.client.get(
+            f"{detail_url}/content", params=owner_params, headers=owner["headers"]
+        )
+        assert owner_still_v3.status_code == 200, owner_still_v3.text
+        assert owner_still_v3.content == PNG_BYTES
+    finally:
+        env.settings.supplier_scanner_provider_id = original_provider
+
+    # Restricted visibility: a writer intent created before the change fails
+    # closed at completion, only owner/admin may create new intents, and other
+    # members cannot read the restricted asset.
+    race_bytes = PDF_BYTES + b"race\n"
+    race_intent_response = create_version_intent(
+        account_headers=editor["headers"],
+        token="lifecycle-version-editor",
+        content=race_bytes,
+        filename="restricted-race.pdf",
+        mime_type="application/pdf",
+    )
+    assert race_intent_response.status_code == 201, race_intent_response.text
+    race_intent = race_intent_response.json()
+    restrict = env.client.patch(
+        f"{detail_url}/visibility",
+        headers=owner["headers"],
+        json={"enterprise_id": str(enterprise_id), "visibility": "restricted"},
+    )
+    assert restrict.status_code == 200, restrict.text
+    race_upload = env.upload_to_intent(
+        race_intent,
+        race_bytes,
+        token="lifecycle-version-editor",
+        filename="restricted-race.pdf",
+        mime_type="application/pdf",
+    )
+    assert race_upload.status_code == 403, race_upload.text
+    assert race_upload.json()["detail"] == "Restricted file requires owner/admin access"
+    assert number_of_versions() == 4
+    with env.engine.begin() as connection:
+        race_key = connection.execute(
+            text("SELECT storage_key FROM upload_session WHERE id = :id"),
+            {"id": UUID(race_intent["upload_session_id"])},
+        ).scalar_one()
+        assert connection.execute(
+            text("SELECT consumed_at FROM upload_session WHERE id = :id"),
+            {"id": UUID(race_intent["upload_session_id"])},
+        ).scalar_one() is None
+    assert not env.storage.exists(race_key)
+    editor_restricted_intent = create_version_intent(
+        account_headers=editor["headers"],
+        token="lifecycle-version-editor",
+        content=PDF_BYTES,
+        filename="editor-restricted.pdf",
+        mime_type="application/pdf",
+    )
+    assert editor_restricted_intent.status_code == 403, editor_restricted_intent.text
+    assert editor_restricted_intent.json()["detail"] == "Restricted file requires owner/admin access"
+    viewer_restricted_intent = create_version_intent(
+        account_headers=viewer["headers"],
+        token="lifecycle-version-viewer",
+        content=PDF_BYTES,
+        filename="viewer-restricted.pdf",
+        mime_type="application/pdf",
+    )
+    assert viewer_restricted_intent.status_code == 403, viewer_restricted_intent.text
+    assert viewer_restricted_intent.json()["detail"] == "Enterprise editor membership required"
+    assert env.client.get(
+        detail_url, params=partner_params, headers=partner["headers"]
+    ).status_code == 404
+    assert env.client.get(
+        detail_url, params=owner_params, headers=viewer["headers"]
+    ).status_code == 403
+    assert env.client.get(
+        detail_url, params=owner_params, headers=editor["headers"]
+    ).status_code == 403
+
+    v5_bytes = PDF_BYTES + b"v5\n"
+    v5_intent_response = create_version_intent(
+        account_headers=owner["headers"],
+        token="lifecycle-version-owner",
+        content=v5_bytes,
+        filename="owner-restricted.pdf",
+        mime_type="application/pdf",
+    )
+    assert v5_intent_response.status_code == 201, v5_intent_response.text
+    v5_upload = env.upload_to_intent(
+        v5_intent_response.json(),
+        v5_bytes,
+        token="lifecycle-version-owner",
+        filename="owner-restricted.pdf",
+        mime_type="application/pdf",
+    )
+    assert v5_upload.status_code == 201, v5_upload.text
+    v5 = UUID(v5_upload.json()["file_asset_version_id"])
+    env.grant_clean(v5)
+    owner_v5 = env.client.get(
+        f"{detail_url}/content", params=owner_params, headers=owner["headers"]
+    )
+    assert owner_v5.status_code == 200, owner_v5.text
+    assert owner_v5.content == v5_bytes
+
+    # Archiving after intent creation fails closed at completion and cleans the
+    # already-stored object; archived assets also reject new intents.
+    archived_bytes = PDF_BYTES + b"archived\n"
+    archived_intent_response = create_version_intent(
+        account_headers=owner["headers"],
+        token="lifecycle-version-owner",
+        content=archived_bytes,
+        filename="archived-race.pdf",
+        mime_type="application/pdf",
+    )
+    assert archived_intent_response.status_code == 201, archived_intent_response.text
+    archived_intent = archived_intent_response.json()
+    with env.engine.begin() as connection:
+        connection.execute(
+            text("UPDATE file_asset SET archived_at = now() WHERE id = :id"),
+            {"id": asset_id},
+        )
+    archived_upload = env.upload_to_intent(
+        archived_intent,
+        archived_bytes,
+        token="lifecycle-version-owner",
+        filename="archived-race.pdf",
+        mime_type="application/pdf",
+    )
+    assert archived_upload.status_code == 404, archived_upload.text
+    assert archived_upload.json()["detail"] == "Enterprise file not found"
+    assert number_of_versions() == 5
+    with env.engine.begin() as connection:
+        archived_key = connection.execute(
+            text("SELECT storage_key FROM upload_session WHERE id = :id"),
+            {"id": UUID(archived_intent["upload_session_id"])},
+        ).scalar_one()
+    assert not env.storage.exists(archived_key)
+    archived_intent_new = create_version_intent(
+        account_headers=owner["headers"],
+        token="lifecycle-version-owner",
+        content=PDF_BYTES,
+        filename="archived-new.pdf",
+        mime_type="application/pdf",
+    )
+    assert archived_intent_new.status_code == 404, archived_intent_new.text

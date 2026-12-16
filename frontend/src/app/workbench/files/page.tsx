@@ -28,6 +28,8 @@ interface FileVersion {
   version_no: number;
   sha256: string;
   byte_size: number;
+  original_name?: string | null;
+  detected_mime_type?: string | null;
   attachment_status?: string | null;
   scan_status?: string | null;
   created_at: string;
@@ -101,6 +103,9 @@ export default function FilesPage() {
   const [stepCode, setStepCode] = useState<StepCode>("site_media");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [versionUploadOpen, setVersionUploadOpen] = useState(false);
+  const [versionFile, setVersionFile] = useState<File | null>(null);
+  const [uploadingVersion, setUploadingVersion] = useState(false);
 
   const [factories, setFactories] = useState<FactoryOption[]>([]);
   const [products, setProducts] = useState<ProductOption[]>([]);
@@ -251,6 +256,51 @@ export default function FilesPage() {
     }
   }
 
+  function openVersionUpload() {
+    setVersionFile(null);
+    setVersionUploadOpen(true);
+  }
+
+  async function submitVersionUpload() {
+    if (!selectedEnterpriseId || !selectedAssetId || !versionFile) {
+      message.warning("请选择文件");
+      return;
+    }
+    const mimeType = versionFile.type;
+    if (!["application/pdf", "image/jpeg", "image/png"].includes(mimeType)) {
+      message.error("仅支持 PDF、JPEG、PNG 文件");
+      return;
+    }
+    if (versionFile.size > 20 * 1024 * 1024) {
+      message.error("文件不能超过 20 MB");
+      return;
+    }
+    setUploadingVersion(true);
+    try {
+      const intent = await apiFetch<{ upload_path: string; upload_token: string }>(
+        `workbench/files/${selectedAssetId}/versions/upload-intents`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            enterprise_id: selectedEnterpriseId,
+            filename: versionFile.name,
+            mime_type: mimeType,
+            size_bytes: versionFile.size,
+          }),
+        },
+      );
+      await uploadToIntent(intent.upload_path, intent.upload_token, versionFile);
+      setVersionUploadOpen(false);
+      setVersionFile(null);
+      await Promise.all([loadFiles(selectedEnterpriseId), openFile(selectedAssetId)]);
+      message.success("新版本已上传，正在等待安全扫描；扫描 clean 前旧版本仍保留，合作企业共享读取暂不可用");
+    } catch (reason) {
+      message.error(apiErrorMessage(reason));
+    } finally {
+      setUploadingVersion(false);
+    }
+  }
+
   async function addRelation() {
     if (!selectedEnterpriseId || !selectedAssetId) return;
     if (relationType !== "enterprise_document" && !relationTarget) {
@@ -323,6 +373,7 @@ export default function FilesPage() {
   const detailError = detailMatches ? detailState.error : "";
   const detailIsOwner = detail?.is_owner !== false;
   const canEditRelations = canWrite && detailIsOwner;
+  const canUploadVersion = canWrite && detailIsOwner;
   const canManageDetailVisibility = canManageVisibility && detailIsOwner;
 
   const columns: ColumnsType<FileRow> = [
@@ -442,10 +493,19 @@ export default function FilesPage() {
         <Typography.Paragraph className="page-note">上传使用企业通用上传会话，不依赖供应商申请。文件必须经过安全扫描，扫描 clean 前不可下载或绑定业务对象。</Typography.Paragraph>
       </Modal>
 
+      <Modal title={l("上传新版本", "Upload new version")} open={versionUploadOpen} onCancel={() => { setVersionUploadOpen(false); setVersionFile(null); }} onOk={() => void submitVersionUpload()} confirmLoading={uploadingVersion} okText={l("上传新版本", "Upload version")} cancelText={l("取消", "Cancel")} width={560}>
+        <div className="invite-field">
+          <Typography.Text strong>{l("选择文件（PDF/JPEG/PNG，最大 20 MB）", "Choose file (PDF/JPEG/PNG, max 20 MB)")}</Typography.Text>
+          <input className="file-input" type="file" accept=".pdf,image/jpeg,image/png" onChange={(event) => setVersionFile(event.target.files?.[0] || null)} />
+          {versionFile && <Typography.Text type="secondary">{versionFile.name} · {(versionFile.size / 1024 / 1024).toFixed(2)} MB</Typography.Text>}
+        </div>
+        <Typography.Paragraph className="page-note">{l("新版本作为同一文件的不可变版本保存，不覆盖或删除旧版本；必须经过安全扫描，扫描 clean 前不可下载。新版本未通过扫描期间，合作企业共享读取会按 fail-closed 拒绝，不会回退旧版本。", "The new version is stored as an immutable version of the same file without overwriting or deleting older versions. It must pass the security scan before download; while the newest version is not clean, partner shared reads fail closed instead of falling back to an older version.")}</Typography.Paragraph>
+      </Modal>
+
       <Drawer
         title={detail?.original_name || l("文件详情", "File details")}
         open={Boolean(selectedAssetId && detailState.enterpriseId === selectedEnterpriseId)}
-        onClose={() => setSelectedAssetId(null)}
+        onClose={() => { setSelectedAssetId(null); setVersionUploadOpen(false); setVersionFile(null); }}
         width="min(680px, 100vw)"
       >
         {detailLoading ? <Spin /> : detailError ? <Alert type="error" showIcon message={detailError} /> : detail ? (
@@ -461,7 +521,10 @@ export default function FilesPage() {
               ...(detailIsOwner ? [] : [{ key: "shared", label: l("访问方式", "Access"), children: l("合作企业共享（只读，仅显示当前最新版本）", "Partner share (read-only, current version only)") }]),
             ]} />
             <section>
-              <Typography.Title level={5}>{l("文件版本", "Versions")}</Typography.Title>
+              <Space style={{ width: "100%", justifyContent: "space-between" }}>
+                <Typography.Title level={5}>{l("文件版本", "Versions")}</Typography.Title>
+                {canUploadVersion && <Button onClick={openVersionUpload}>{l("上传新版本", "Upload new version")}</Button>}
+              </Space>
               <List
                 dataSource={detail.versions}
                 renderItem={(version) => (
@@ -472,7 +535,7 @@ export default function FilesPage() {
                   >
                     <List.Item.Meta
                       title={<Space><strong>{l("版本", "Version")} {version.version_no}</strong><Tag color={fileStatus(version, lang).color}>{fileStatus(version, lang).label}</Tag></Space>}
-                      description={`${(version.byte_size / 1024).toFixed(1)} KB · ${new Date(version.created_at).toLocaleString()}`}
+                      description={`${version.original_name || detail.original_name} · ${(version.byte_size / 1024).toFixed(1)} KB · ${new Date(version.created_at).toLocaleString()}`}
                     />
                   </List.Item>
                 )}
