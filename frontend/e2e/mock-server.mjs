@@ -317,10 +317,14 @@ const server = createServer(async (req, res) => {
       contentType: String(req.headers["content-type"] || ""),
       body: raw.length ? JSON.parse(raw.toString("utf8")) : null,
     });
-    return json(res, 200, { upload_path: "/api/v1/uploads/mock-image-1", upload_token: "mock-upload-token-1" });
+    return json(res, 200, {
+      upload_session_id: "mock-session-1",
+      upload_path: "/api/v1/workbench/upload-sessions/mock-session-1/content",
+      upload_token: "mock-upload-token-1",
+    });
   }
 
-  if (path === "/api/v1/uploads/mock-image-1" && method === "POST") {
+  if (path === "/api/v1/workbench/upload-sessions/mock-session-1/content" && method === "POST") {
     const raw = await readBody(req);
     const text = raw.toString("latin1");
     record({

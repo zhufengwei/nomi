@@ -58,7 +58,7 @@ S9 阶段会重启 mock（同一端口、不同分类形态）。脚本会等旧
 | S3 | 工艺路线工序上移 | 列表顺序由 `[裁剪,缝制,质检]` 变为 `[裁剪,质检,缝制]`，显示顺序与数据顺序一致 |
 | S4 | 能力声明与产品创建请求隔离 | 先在能力面板添加声明，再创建产品；`POST /workbench/products` 请求体键集合精确等于 7 个基础字段，**不含**任何能力/属性/工序字段 |
 | S5 | 入库分类快照 | `PUT /supplier-applications/app-1/steps/products` 的 `payload.products[0]` 含 `category_code=N06-02-01`、`category_version=v1`、`category_name=家居与收纳用品 / 洗衣收纳 / 洗衣篮` |
-| S6 | 图片上传协议 | 三段链路：`POST .../images/upload-intents`（字段 `application_id/enterprise_id/filename/mime_type/size_bytes`）→ 二进制上传携带 `X-Upload-Token` 且含 PNG 签名 → `POST .../images` 绑定含 `file_asset_id` / `file_asset_version_id` |
+| S6 | 图片上传协议 | 三段链路：`POST .../images/upload-intents`（通用上传会话，字段 `enterprise_id/filename/mime_type/model_id/size_bytes/variant_id`，不含 `application_id`）→ 二进制上传携带 `X-Upload-Token` 且含 PNG 签名 → `POST .../images` 绑定含 `file_asset_id` / `file_asset_version_id` |
 | S7 | 切换企业不串台（UI-RV-01） | 企业 A 先填「分类 + 工厂 + 备注 + 添加一条声明」，再切到企业 B：**声明清单、备注、工厂、分类四处全部回到初值**，产品目录为空，页面不残留「未提交」；断言在「企业 B 清单稳定为空」之后再做，避免加载未完成就误判 |
 | S8a | 取消确认 = 零请求（UI-RV-02） | 编辑基本资料 → 选「洗衣篮」→ 保存 → 出现「确认设为平台主分类」（含企业原分类「企业自有分类：塑料收纳」）→ **确认前 0 条** `product-update`/`product-classification` → 点「取消，保留原分类」→ 仍然 0 条、确认框已隐藏、详情仍显示原分类 |
 | S8b | 确认后：基本资料与平台分类分两条通道写入 | 再次保存并确认：**恰好 1 条** `PUT /workbench/products/prod-1`（`category_name` 为 `null`，不含 `category_code`）+ **恰好 1 条** `PUT /workbench/products/prod-1/classification`（`primary_category_id=cat-N06-02-01`、`enterprise_id=ent-1`）；确认框**不得**再出现「新增或复用企业分类字典」的旧副作用文案，且必须写明「企业自定义分类不会被删除」；保存后详情出现「平台主分类」 |
@@ -126,7 +126,7 @@ S11 对 5 个视口逐个跑。每轮先 `POST /__reset` 再重新导航，避�
 脚本：`e2e/oidc-bff-integration.mjs`（CI job：`.github/workflows/oidc-browser-integration.yml` 的 `oidc-browser`）。它连接真实的生产构建 Next.js、真实 FastAPI、真实 PostgreSQL 16 与真实 Chromium，不是 mock E2E。
 
 - 自动化真实产品工作台页面：DOM 点击「上传图片」→ 打开渲染的「上传产品图片」弹窗 → Ant Design Select 选择供应商草稿申请 → CDP `DOM.setFileInputFiles` 向真实 `<input type="file">` 设置图片 → 点击「上传并绑定」。
-- UI 自身调用 `/api/backend/...` 的 `upload-intents`、multipart `attachments` 与 `images` 绑定请求；测试不直接调用这些 BFF API 作为主要动作。测试使用 CDP DevTools Fetch 拦截**暂停 UI 发出的 `POST .../images` 绑定请求**，在暂停期间通过 `backend/scripts/dispatch_browser_e2e_scan.py` 执行生产 `claim_scan_jobs` 并向真实生产扫描回调路由发送签名回调；之后才放行 UI 绑定请求，以确定性验证「clean 图片仅在签名扫描回调成功后出现」。
+- UI 自身调用 `/api/backend/...` 的 `upload-intents`、通用上传会话 `upload-sessions/.../content` 与 `images` 绑定请求；测试不直接调用这些 BFF API 作为主要动作。测试使用 CDP DevTools Fetch 拦截**暂停 UI 发出的 `POST .../images` 绑定请求**，在暂停期间通过 `backend/scripts/dispatch_browser_e2e_scan.py` 执行生产 `claim_scan_jobs` 并向真实生产扫描回调路由发送签名回调；之后才放行 UI 绑定请求，以确定性验证「clean 图片仅在签名扫描回调成功后出现」。
 - 断言：clean 路径上传前/回调后但绑定放行前 UI 均不显示图片，绑定 201 后渲染 `<img>` 且 naturalWidth>0；页面读取的图片内容 SHA-256 与上传文件、后端 `product_image.checksum_sha256`/`file_asset_version.sha256` 一致。error 与 malicious 路径均经 UI 文件选择器上传，经真实生产回调后绑定返回 409、弹窗保留、UI 不渲染任何负向图片、只保留 clean 图片且页面显示对应扫描失败提示。保留并扩展跨企业 viewer 拒绝断言（产品图片 list/content/upload-intent）。
 - 隔离数据准备仅通过 `PSQL_URL` 插入测试企业/工厂/账号成员与一份 `draft` 供应商申请；所有上传、扫描、绑定、`product_image`、checksum 状态均由生产 API/回调产生，测试仅用 `psql` 做只读断言，**不作任何 SQL 状态伪造**。
 

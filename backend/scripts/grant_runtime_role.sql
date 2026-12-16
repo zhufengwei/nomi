@@ -346,6 +346,43 @@ BEGIN
         EXECUTE 'GRANT UPDATE (revoked_at) ON TABLE public.upload_session TO nomi_runtime';
     END IF;
 
+    -- Controlled upload-lifecycle writers (migration 0031). Runtime executes
+    -- these SECURITY DEFINER functions instead of writing protected tables
+    -- directly. The internal helper nomi_insert_upload_objects must stay
+    -- revoked from runtime.
+    IF to_regprocedure('public.nomi_guard_upload_session()') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON FUNCTION public.nomi_guard_upload_session() FROM PUBLIC';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.nomi_guard_upload_session() TO nomi_runtime';
+    END IF;
+    IF to_regprocedure('public.nomi_complete_upload_session(text,uuid,text,text,bigint,text,text)') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON FUNCTION public.nomi_complete_upload_session(text, uuid, text, text, bigint, text, text) FROM PUBLIC';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.nomi_complete_upload_session(text, uuid, text, text, bigint, text, text) TO nomi_runtime';
+    END IF;
+    IF to_regprocedure('public.nomi_complete_legacy_attachment_upload(text,uuid,uuid,text,text,text,bigint,text,text)') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON FUNCTION public.nomi_complete_legacy_attachment_upload(text, uuid, uuid, text, text, text, bigint, text, text) FROM PUBLIC';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.nomi_complete_legacy_attachment_upload(text, uuid, uuid, text, text, text, bigint, text, text) TO nomi_runtime';
+    END IF;
+    IF to_regprocedure('public.nomi_apply_scan_verdict(text,uuid,uuid,uuid,text,text,text,text,bigint,text)') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON FUNCTION public.nomi_apply_scan_verdict(text, uuid, uuid, uuid, text, text, text, text, bigint, text) FROM PUBLIC';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.nomi_apply_scan_verdict(text, uuid, uuid, uuid, text, text, text, text, bigint, text) TO nomi_runtime';
+    END IF;
+    IF to_regprocedure('public.nomi_enqueue_scan_job(uuid,uuid,text,text,integer)') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON FUNCTION public.nomi_enqueue_scan_job(uuid, uuid, text, text, integer) FROM PUBLIC';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.nomi_enqueue_scan_job(uuid, uuid, text, text, integer) TO nomi_runtime';
+    END IF;
+    IF to_regprocedure('public.nomi_claim_scan_jobs(text,integer,integer,integer)') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON FUNCTION public.nomi_claim_scan_jobs(text, integer, integer, integer) FROM PUBLIC';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.nomi_claim_scan_jobs(text, integer, integer, integer) TO nomi_runtime';
+    END IF;
+    IF to_regprocedure('public.nomi_release_scan_job_dispatch_failure(uuid,text,text,integer)') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON FUNCTION public.nomi_release_scan_job_dispatch_failure(uuid, text, text, integer) FROM PUBLIC';
+        EXECUTE 'GRANT EXECUTE ON FUNCTION public.nomi_release_scan_job_dispatch_failure(uuid, text, text, integer) TO nomi_runtime';
+    END IF;
+    IF to_regprocedure('public.nomi_insert_upload_objects(text,text,uuid,uuid,text,text,uuid,text,text,text,bigint,text,text)') IS NOT NULL THEN
+        EXECUTE 'REVOKE ALL ON FUNCTION public.nomi_insert_upload_objects(text, text, uuid, uuid, text, text, uuid, text, text, text, bigint, text, text) FROM PUBLIC';
+        EXECUTE 'REVOKE ALL ON FUNCTION public.nomi_insert_upload_objects(text, text, uuid, uuid, text, text, uuid, text, text, text, bigint, text, text) FROM nomi_runtime';
+    END IF;
+
     -- OWN-024 controlled membership writers (PR #8 E.11). Runtime keeps
     -- SELECT for role/membership checks; every write goes through the
     -- SECURITY DEFINER functions. Only applies once those functions exist.
@@ -523,6 +560,47 @@ BEGIN
         LIMIT 1;
         IF bad_column IS NOT NULL THEN
             RAISE EXCEPTION 'runtime can UPDATE upload_session.%', bad_column;
+        END IF;
+    END IF;
+
+    -- Controlled upload-lifecycle function boundary. When migration 0031 is
+    -- applied, runtime must be able to execute the API-facing writers and must
+    -- not execute the internal artifact helper directly.
+    IF to_regprocedure('public.nomi_complete_upload_session(text,uuid,text,text,bigint,text,text)') IS NOT NULL THEN
+        IF NOT has_function_privilege(
+               'nomi_runtime',
+               'public.nomi_complete_upload_session(text, uuid, text, text, bigint, text, text)',
+               'EXECUTE')
+           OR NOT has_function_privilege(
+               'nomi_runtime',
+               'public.nomi_complete_legacy_attachment_upload(text, uuid, uuid, text, text, text, bigint, text, text)',
+               'EXECUTE')
+           OR NOT has_function_privilege(
+               'nomi_runtime',
+               'public.nomi_apply_scan_verdict(text, uuid, uuid, uuid, text, text, text, text, bigint, text)',
+               'EXECUTE')
+           OR NOT has_function_privilege(
+               'nomi_runtime',
+               'public.nomi_enqueue_scan_job(uuid, uuid, text, text, integer)',
+               'EXECUTE')
+           OR NOT has_function_privilege(
+               'nomi_runtime',
+               'public.nomi_claim_scan_jobs(text, integer, integer, integer)',
+               'EXECUTE')
+           OR NOT has_function_privilege(
+               'nomi_runtime',
+               'public.nomi_release_scan_job_dispatch_failure(uuid, text, text, integer)',
+               'EXECUTE')
+        THEN
+            RAISE EXCEPTION 'runtime lost the controlled upload/scan function EXECUTE grants';
+        END IF;
+        IF to_regprocedure('public.nomi_insert_upload_objects(text,text,uuid,uuid,text,text,uuid,text,text,text,bigint,text,text)') IS NOT NULL
+           AND has_function_privilege(
+               'nomi_runtime',
+               'public.nomi_insert_upload_objects(text, text, uuid, uuid, text, text, uuid, text, text, text, bigint, text, text)',
+               'EXECUTE')
+        THEN
+            RAISE EXCEPTION 'runtime can execute the internal upload artifact helper';
         END IF;
     END IF;
 

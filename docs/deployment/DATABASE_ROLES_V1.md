@@ -44,7 +44,7 @@
     | `file_asset_version_scan_state` | SELECT |
     | `supplier_application_attachment` | hardened schema：SELECT + UPDATE(`revision_id`)；legacy schema 保留 INSERT/UPDATE/DELETE（当前上传 API 直接写投影） |
     | `enterprise_upload_session` | SELECT + INSERT + UPDATE(`revoked_at`)（旧设计名；存在时同样受保护） |
-    | `upload_session` | SELECT + INSERT + UPDATE(`revoked_at`)（PR #8 revision 5 共享会话表） |
+    | `upload_session` | SELECT + INSERT + UPDATE(`revoked_at`)（迁移 0031 通用上传会话表；runtime 不能直接写其他列/DELETE） |
     | `enterprise_membership` | hardened（PR #8 E.11 受控写函数存在时）：仅 SELECT；legacy 窗口保留 INSERT/UPDATE/DELETE（当前成员 API 直写） |
     | `enterprise_membership_event` | hardened：仅 SELECT（append-only，由受控函数写入）；legacy 窗口保留 INSERT |
     | `scan_job_dispatch_proof` | 无 |
@@ -54,10 +54,13 @@
 - 脚本先 REVOKE 保护表上的所有旧授权，再逐列 REVOKE 残余列级 ACL（`REVOKE ALL ON TABLE` 不会清除列级授权），最后按上表重授；重复执行不会恢复越权权限。
 - `upload_session` 是上传会话 bearer 能力表：runtime 只能 SELECT/INSERT 和单向撤销 `revoked_at`；DELETE、TRUNCATE 与其他列 UPDATE 都拒绝。脚本自检逐列检查有效权限（含继承与残留列级 ACL），任何不匹配立即失败，因此 `db-grants` 失败会阻断 `api` 启动。
 - `enterprise_membership` / `enterprise_membership_event` 是受控写表（OWN-024/OWN-027）：只有当 PR #8 E.11 的**四个**写函数全部存在且签名匹配时，脚本才把两表移出业务 DML 循环、撤销表级与列级写权限并只授 runtime `SELECT`；任一缺失或签名漂移都保持 legacy 直写，绝不部分切换。四个签名由脚本内的 `nomi_membership_writers_complete()` 统一判定，保护名单跳过、业务 DML 排除、最小 GRANT 与自检共用该判据（`to_regprocedure`，`to_regclass` 只查关系不能检测函数）。函数集合：`nomi_invite_enterprise_member(uuid,uuid,uuid,varchar)`、`nomi_respond_membership_invitation(uuid,uuid,boolean)`、`nomi_revoke_membership_invitation(uuid,uuid,uuid)`、`nomi_update_enterprise_member(uuid,uuid,uuid,varchar,varchar)`。成员邀请/接受/撤销/角色变更只能走这些 SECURITY DEFINER 函数。
-- 当 `file_asset_version_scan_state`、`enterprise_upload_session` 或 `upload_session` 存在（upload-lifecycle schema 已启用）时，脚本不再授予 scan job 的 INSERT/UPDATE；job 创建/领取/判定只走受控函数。
+- 当 `file_asset_version_scan_state`、`enterprise_upload_session` 或 `upload_session` 存在（upload-lifecycle schema 已启用；迁移 0031 创建 `upload_session` 与 `file_asset_version_scan_state`）时，脚本不再授予 scan job 的 INSERT/UPDATE；job 创建/领取/判定只走受控函数。
 - 对已存在的 bootstrap 表（如 schema-test 直接执行 SQL），同样运行 `grant_runtime_role.sql`。
 - runtime 不获得 `CREATE` on schema、`TRUNCATE`、DDL、角色管理或 `BYPASSRLS`。
-- 函数默认由 PUBLIC 执行；如后续引入 SECURITY DEFINER 函数，必须显式 `REVOKE EXECUTE FROM PUBLIC` 并只授予需要的角色。
+- 函数默认由 PUBLIC 执行；迁移 0031 与脚本创建/校验的受控函数遵循 `REVOKE ALL FROM PUBLIC` 并只向 `nomi_runtime` 授予 API 所需 EXECUTE：
+  - 可执行：`nomi_guard_upload_session(trigger)`、`nomi_complete_upload_session(...)`、`nomi_complete_legacy_attachment_upload(...)`、`nomi_apply_scan_verdict(...)`、`nomi_enqueue_scan_job(...)`、`nomi_claim_scan_jobs(...)`、`nomi_release_scan_job_dispatch_failure(...)`；
+  - 不可执行：内部辅助 `nomi_insert_upload_objects(...)`（脚本自检显式拒绝 runtime 对其的 EXECUTE，并检查 API 函数可执行）。
+- upload-lifecycle 迁移落地后 `compose-ci`/`database-schema` 的真实迁移步骤会创建实际表结构；`compose-ci` 仅在 `public.upload_session` 不存在时才回退执行 `upload_session_acl_fixture.sql`，随后仍运行 `grant_runtime_role.sql`、列级 ACL 正反向探针与函数 EXECUTE 边界断言。旧 fixture 漂移 gate 仍保留但实际迁移路径不再依赖 fixture。
 
 ## 4. 验证
 
@@ -71,6 +74,7 @@
 - 正常 SELECT/INSERT 仍可用；
 - `file_asset` 不能 INSERT/DELETE/TRUNCATE，只能 UPDATE(`visibility`)；
 - `file_asset_version` 不能 INSERT/UPDATE/DELETE/TRUNCATE；
+- 通用上传写入只能通过 `nomi_complete_upload_session` / `nomi_complete_legacy_attachment_upload` 等受控 SECURITY DEFINER 函数；runtime 不能直接 INSERT `file_asset`/`file_asset_version`/`supplier_application_attachment`/scan job，也不能 EXECUTE 内部 helper `nomi_insert_upload_objects`；
 - `platform_audit_event` 只能 SELECT/INSERT，不能 UPDATE/DELETE/TRUNCATE；
 - `supplier_attachment_scan_job` 不能 DELETE/TRUNCATE；upload-lifecycle schema 出现后也不能 INSERT/UPDATE；
 - `file_asset_version_scan_state` / `enterprise_upload_session` / `upload_session` 在其存在时按上表授权；
@@ -104,4 +108,5 @@ CI：
 - `nomi_maintenance` 的清理入口尚未实现为独立作业；当前只用于受控维护/测试。
 - 迁移角色仍拥有对象；生产环境应禁止 runtime 与 migration 角色互相 `SET ROLE`，并把迁移凭据仅注入一次性 Job。
 - 每次迁移后都必须运行 `grant_runtime_role.sql`（compose 的 `db-grants` 已自动执行）；否则新业务表只有 SELECT，没有 DML。
-- 在 PR #8 upload-lifecycle schema 落地前，scan job 的 INSERT/UPDATE 仍授予 runtime；schema 出现后脚本自动撤销，改由受控函数处理。DELETE/TRUNCATE 始终拒绝。
+- 迁移 0031 已在真实迁移中落地 `upload_session`、`file_asset_version_scan_state` 与受控写入/扫描函数；此后 scan job 的 INSERT/UPDATE 由脚本自动撤销，改由受控函数处理，DELETE/TRUNCATE 始终拒绝。
+- 迁移 0031 的 `downgrade()` 为结构性回退并在存在版本级扫描任务（`attachment_id IS NULL`）时 fail-closed；生产回退优先使用升级前备份恢复，任何降级/恢复后都必须重跑 `grant_runtime_role.sql`。

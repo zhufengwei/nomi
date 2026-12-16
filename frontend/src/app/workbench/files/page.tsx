@@ -57,13 +57,6 @@ interface FileState {
   loading: boolean;
   error: string;
 }
-interface ApplicationOption {
-  id: string;
-  enterprise_id?: string | null;
-  application_kind: string;
-  status: string;
-  updated_at: string;
-}
 interface FactoryOption { factory_id: string; profile_name: string; }
 interface ProductOption { product_id: string; product_name: string; }
 
@@ -104,11 +97,7 @@ export default function FilesPage() {
   const pageSize = 20;
 
   const [uploadOpen, setUploadOpen] = useState(false);
-  const [applicationsState, setApplicationsState] = useState<{ enterpriseId: string | null; items: ApplicationOption[] }>({ enterpriseId: null, items: [] });
-  const applications = applicationsState.enterpriseId === selectedEnterpriseId ? applicationsState.items : [];
   const [uploadContextEnterpriseId, setUploadContextEnterpriseId] = useState<string | null>(null);
-  const [applicationsLoading, setApplicationsLoading] = useState(false);
-  const [applicationId, setApplicationId] = useState<string>();
   const [stepCode, setStepCode] = useState<StepCode>("site_media");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [uploading, setUploading] = useState(false);
@@ -216,30 +205,16 @@ export default function FilesPage() {
     window.localStorage.setItem("nomi-language", next);
   }
 
-  async function openUpload() {
+  function openUpload() {
     if (!selectedEnterpriseId) return;
-    const enterpriseId = selectedEnterpriseId;
-    setUploadContextEnterpriseId(enterpriseId);
-    setApplicationsState({ enterpriseId, items: [] });
-    setApplicationId(undefined);
+    setUploadContextEnterpriseId(selectedEnterpriseId);
     setSelectedFile(null);
     setUploadOpen(true);
-    setApplicationsLoading(true);
-    try {
-      const result = await apiFetch<{ items: ApplicationOption[] }>("supplier-applications");
-      setApplicationsState((current) => current.enterpriseId === enterpriseId
-        ? { enterpriseId, items: (result.items || []).filter((item) => item.enterprise_id === enterpriseId && ["draft", "supplement_required"].includes(item.status)) }
-        : current);
-    } catch (reason) {
-      message.error(apiErrorMessage(reason));
-    } finally {
-      setApplicationsLoading(false);
-    }
   }
 
   async function submitUpload() {
-    if (!selectedEnterpriseId || uploadContextEnterpriseId !== selectedEnterpriseId || !applicationId || !selectedFile) {
-      message.warning("请选择供应商申请和文件");
+    if (!selectedEnterpriseId || uploadContextEnterpriseId !== selectedEnterpriseId || !selectedFile) {
+      message.warning("请选择文件");
       return;
     }
     const mimeType = selectedFile.type;
@@ -257,7 +232,6 @@ export default function FilesPage() {
         method: "POST",
         body: JSON.stringify({
           enterprise_id: selectedEnterpriseId,
-          application_id: applicationId,
           step_code: stepCode,
           filename: selectedFile.name,
           mime_type: mimeType,
@@ -445,19 +419,6 @@ export default function FilesPage() {
 
       <Modal title={l("上传企业文件", "Upload enterprise file")} open={uploadOpen && uploadContextEnterpriseId === selectedEnterpriseId} onCancel={() => { setUploadOpen(false); setUploadContextEnterpriseId(null); }} onOk={() => void submitUpload()} confirmLoading={uploading} okText={l("上传文件", "Upload")} cancelText={l("取消", "Cancel")} width={560}>
         <div className="invite-field">
-          <Typography.Text strong>关联供应商申请</Typography.Text>
-          <Select
-            style={{ width: "100%" }}
-            showSearch
-            optionFilterProp="label"
-            loading={applicationsLoading}
-            value={applicationId}
-            onChange={setApplicationId}
-            placeholder="选择当前企业的供应商申请"
-            options={applications.map((item) => ({ value: item.id, label: `${item.application_kind} · ${item.status} · ${item.id.slice(0, 8)}` }))}
-          />
-        </div>
-        <div className="invite-field">
           <Typography.Text strong>资料类别</Typography.Text>
           <Select
             style={{ width: "100%" }}
@@ -478,7 +439,7 @@ export default function FilesPage() {
           <input className="file-input" type="file" accept=".pdf,image/jpeg,image/png" onChange={(event) => setSelectedFile(event.target.files?.[0] || null)} />
           {selectedFile && <Typography.Text type="secondary">{selectedFile.name} · {(selectedFile.size / 1024 / 1024).toFixed(2)} MB</Typography.Text>}
         </div>
-        <Typography.Paragraph className="page-note">上传依赖同企业的供应商申请。文件必须经过安全扫描，扫描 clean 前不可下载或绑定业务对象。</Typography.Paragraph>
+        <Typography.Paragraph className="page-note">上传使用企业通用上传会话，不依赖供应商申请。文件必须经过安全扫描，扫描 clean 前不可下载或绑定业务对象。</Typography.Paragraph>
       </Modal>
 
       <Drawer

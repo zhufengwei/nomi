@@ -3,11 +3,15 @@
 Claims use expiring leases. A worker crash can therefore be recovered by
 another worker, while the provider idempotency key remains stable for the
 same scan attempt. These functions never approve attachments.
+
+All writes go through controlled SECURITY DEFINER functions so the runtime
+database role never mutates scan-job evidence directly, including jobs that
+are bound only to an immutable file version (no supplier attachment).
 """
 
 import hashlib
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -46,51 +50,35 @@ async def enqueue_scan_job(
         file_asset_version_id=file_asset_version_id,
         attempt_number=attempt_number,
     )
-    await session.execute(
-        text(
-            """
-            INSERT INTO supplier_attachment_scan_job
-                (id, attachment_id, file_asset_version_id, object_sha256,
-                 provider_id, status, attempt_number, idempotency_key)
-            SELECT :id, a.id, a.file_asset_version_id, a.sha256,
-                   :provider_id, 'queued', :attempt_number, :idempotency_key
-            FROM supplier_application_attachment a
-            WHERE a.id = :attachment_id
-              AND a.file_asset_version_id = :version_id
-              AND a.sha256 = :object_sha256
-              AND a.deleted_at IS NULL
-              AND a.attachment_status = 'pending_validation'
-              AND a.scan_status = 'pending'
-            ON CONFLICT (idempotency_key) DO NOTHING
-            """
-        ),
-        {
-            "id": uuid4(),
-            "attachment_id": attachment_id,
-            "version_id": file_asset_version_id,
-            "object_sha256": object_sha256,
-            "provider_id": normalized_provider,
-            "attempt_number": attempt_number,
-            "idempotency_key": key,
-        },
-    )
     result = await session.execute(
         text(
             """
             SELECT id, attachment_id, file_asset_version_id, object_sha256,
                    provider_id, status, attempt_number, idempotency_key,
                    dispatch_attempts, lease_expires_at
-            FROM supplier_attachment_scan_job
-            WHERE idempotency_key = :idempotency_key
+            FROM nomi_enqueue_scan_job(
+                CAST(:attachment_id AS uuid),
+                CAST(:version_id AS uuid),
+                :object_sha256,
+                :provider_id,
+                :attempt_number
+            )
             """
         ),
-        {"idempotency_key": key},
+        {
+            "attachment_id": attachment_id,
+            "version_id": file_asset_version_id,
+            "object_sha256": object_sha256,
+            "provider_id": normalized_provider,
+            "attempt_number": attempt_number,
+        },
     )
     job = result.mappings().one_or_none()
     if job is None:
         raise ValueError("Attachment version is not eligible for a scan job")
     if (
-        str(job["attachment_id"]) != str(attachment_id)
+        str(job["idempotency_key"]) != key
+        or str(job["attachment_id"]) != str(attachment_id)
         or str(job["file_asset_version_id"]) != str(file_asset_version_id)
         or job["object_sha256"] != object_sha256
         or job["provider_id"] != normalized_provider
@@ -118,58 +106,25 @@ async def claim_scan_jobs(
     if max_dispatch_attempts < 1 or max_dispatch_attempts > 20:
         raise ValueError("max_dispatch_attempts must be between 1 and 20")
 
-    await session.execute(
-        text(
-            """
-            UPDATE supplier_attachment_scan_job
-            SET status = 'error', verdict = 'error', lease_expires_at = NULL,
-                last_dispatch_error = COALESCE(
-                    last_dispatch_error, 'dispatch lease expired; retry limit reached'
-                ),
-                updated_at = now()
-            WHERE provider_id = :provider_id
-              AND status = 'submitted'
-              AND lease_expires_at <= now()
-              AND dispatch_attempts >= :max_attempts
-            """
-        ),
-        {"provider_id": normalized_provider, "max_attempts": max_dispatch_attempts},
-    )
     result = await session.execute(
         text(
             """
-            WITH claimable AS (
-                SELECT id
-                FROM supplier_attachment_scan_job
-                WHERE provider_id = :provider_id
-                  AND dispatch_attempts < :max_attempts
-                  AND (
-                      status = 'queued'
-                      OR (status = 'submitted' AND lease_expires_at <= now())
-                  )
-                ORDER BY created_at, id
-                FOR UPDATE SKIP LOCKED
-                LIMIT :batch_size
+            SELECT id, attachment_id, file_asset_version_id, object_sha256,
+                   provider_id, attempt_number, idempotency_key, dispatch_attempts,
+                   lease_expires_at
+            FROM nomi_claim_scan_jobs(
+                :provider_id,
+                :batch_size,
+                :lease_seconds,
+                :max_dispatch_attempts
             )
-            UPDATE supplier_attachment_scan_job AS job
-            SET status = 'submitted',
-                dispatch_attempts = job.dispatch_attempts + 1,
-                lease_expires_at = now() + make_interval(secs => :lease_seconds),
-                last_dispatch_error = NULL,
-                updated_at = now()
-            FROM claimable
-            WHERE job.id = claimable.id
-            RETURNING job.id, job.attachment_id, job.file_asset_version_id,
-                      job.object_sha256, job.provider_id, job.attempt_number,
-                      job.idempotency_key, job.dispatch_attempts,
-                      job.lease_expires_at
             """
         ),
         {
             "provider_id": normalized_provider,
             "batch_size": batch_size,
             "lease_seconds": lease_seconds,
-            "max_attempts": max_dispatch_attempts,
+            "max_dispatch_attempts": max_dispatch_attempts,
         },
     )
     return [dict(row) for row in result.mappings().all()]
@@ -194,29 +149,19 @@ async def release_scan_job_dispatch_failure(
     result = await session.execute(
         text(
             """
-            UPDATE supplier_attachment_scan_job
-            SET status = CASE
-                    WHEN dispatch_attempts >= :max_attempts THEN 'error'
-                    ELSE 'queued'
-                END,
-                verdict = CASE
-                    WHEN dispatch_attempts >= :max_attempts THEN 'error'
-                    ELSE NULL
-                END,
-                lease_expires_at = NULL,
-                last_dispatch_error = :error_code,
-                updated_at = now()
-            WHERE id = :job_id
-              AND provider_id = :provider_id
-              AND status = 'submitted'
-            RETURNING id
+            SELECT nomi_release_scan_job_dispatch_failure(
+                CAST(:job_id AS uuid),
+                :provider_id,
+                :error_code,
+                :max_dispatch_attempts
+            ) AS released
             """
         ),
         {
             "job_id": job_id,
             "provider_id": normalized_provider,
             "error_code": safe_error,
-            "max_attempts": max_dispatch_attempts,
+            "max_dispatch_attempts": max_dispatch_attempts,
         },
     )
-    return result.scalar_one_or_none() is not None
+    return bool(result.scalar_one())

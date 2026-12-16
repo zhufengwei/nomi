@@ -10,6 +10,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import StreamingResponse
 
 from app.api.supplier_attachments import UploadIntentCreate, create_supplier_upload_intent
+from app.api.upload_sessions import create_upload_session
 from app.api.workbench_products import _require_writer
 from app.core.auth import get_current_account
 from app.core.config import get_settings
@@ -25,7 +26,7 @@ class FileUploadIntentCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enterprise_id: UUID
-    application_id: UUID
+    application_id: UUID | None = None
     step_code: Literal["enterprise", "factory", "products", "equipment_capacity", "quality_qualification", "site_media"] = "site_media"
     filename: str = Field(min_length=1, max_length=255)
     mime_type: Literal["application/pdf", "image/jpeg", "image/png"]
@@ -66,21 +67,47 @@ class FileVisibilityUpdate(BaseModel):
     visibility: Literal["private", "restricted", "shared"]
 
 
-# Direct ownership: the asset came from this enterprise's supplier application,
-# or an enterprise_document relation names it explicitly.
-DIRECT_FILE_OWNER_SQL = """
-    EXISTS (
-        SELECT 1
+# Canonical owner enterprise: file_asset.owner_enterprise_id, with a
+# deterministic fallback to the legacy application attachment projection for
+# rows created before the canonical owner column was populated.
+OWNER_ENTERPRISE_SQL = """COALESCE(
+    fa.owner_enterprise_id,
+    (
+        SELECT owner_application.enterprise_id
         FROM supplier_application_attachment owner_attachment
         JOIN supplier_application owner_application
           ON owner_application.id = owner_attachment.application_id
         WHERE owner_attachment.file_asset_id = fa.id
-          AND owner_application.enterprise_id = :enterprise_id
+          AND owner_attachment.deleted_at IS NULL
+          AND owner_application.enterprise_id IS NOT NULL
+        ORDER BY owner_attachment.created_at DESC, owner_attachment.id DESC
+        LIMIT 1
     )
-    OR EXISTS (
-        SELECT 1 FROM file_asset_relation owner_relation
-        WHERE owner_relation.file_asset_id = fa.id
-          AND owner_relation.enterprise_id = :enterprise_id
+)"""
+
+# Direct ownership: the canonical owner enterprise, or legacy evidence naming
+# this enterprise when the owner column is not yet populated.
+DIRECT_FILE_OWNER_SQL = """
+    (
+        fa.owner_enterprise_id = :enterprise_id
+        OR (
+            fa.owner_enterprise_id IS NULL
+            AND (
+                EXISTS (
+                    SELECT 1
+                    FROM supplier_application_attachment owner_attachment
+                    JOIN supplier_application owner_application
+                      ON owner_application.id = owner_attachment.application_id
+                    WHERE owner_attachment.file_asset_id = fa.id
+                      AND owner_application.enterprise_id = :enterprise_id
+                )
+                OR EXISTS (
+                    SELECT 1 FROM file_asset_relation owner_relation
+                    WHERE owner_relation.file_asset_id = fa.id
+                      AND owner_relation.enterprise_id = :enterprise_id
+                )
+            )
+        )
     )
 """
 
@@ -89,7 +116,7 @@ DIRECT_FILE_OWNER_SQL = """
 # linked factory, the file owner has an active relation to that factory, and the
 # two enterprises have an active cooperation relationship. Cooperation is scoped
 # to the enterprise pair, not to an individual factory.
-SHARED_FILE_READER_SQL = """
+SHARED_FILE_READER_SQL = f"""
     fa.visibility = 'shared'
     AND EXISTS (
         SELECT 1
@@ -98,27 +125,23 @@ SHARED_FILE_READER_SQL = """
           ON reader_factory.factory_profile_id = shared_relation.factory_profile_id
          AND reader_factory.enterprise_id = :enterprise_id
          AND reader_factory.relation_status = 'active'
-        JOIN supplier_application_attachment shared_attachment
-          ON shared_attachment.file_asset_id = shared_relation.file_asset_id
-        JOIN supplier_application shared_application
-          ON shared_application.id = shared_attachment.application_id
         JOIN enterprise_factory_relation owner_factory
           ON owner_factory.factory_profile_id = shared_relation.factory_profile_id
-         AND owner_factory.enterprise_id = shared_application.enterprise_id
+         AND owner_factory.enterprise_id = ({OWNER_ENTERPRISE_SQL})
          AND owner_factory.relation_status = 'active'
         JOIN enterprise owner_enterprise
-          ON owner_enterprise.id = shared_application.enterprise_id
+          ON owner_enterprise.id = ({OWNER_ENTERPRISE_SQL})
          AND owner_enterprise.record_status = 'active'
         JOIN enterprise_cooperation_relationship cooperation
           ON cooperation.relationship_status = 'active'
          AND (
              (
-                 cooperation.initiator_enterprise_id = shared_application.enterprise_id
+                 cooperation.initiator_enterprise_id = ({OWNER_ENTERPRISE_SQL})
                  AND cooperation.recipient_enterprise_id = :enterprise_id
              )
              OR (
                  cooperation.initiator_enterprise_id = :enterprise_id
-                 AND cooperation.recipient_enterprise_id = shared_application.enterprise_id
+                 AND cooperation.recipient_enterprise_id = ({OWNER_ENTERPRISE_SQL})
              )
          )
         WHERE shared_relation.file_asset_id = fa.id
@@ -203,7 +226,8 @@ async def _get_enterprise_asset(
 # a version committed after this statement does not change the in-flight request.
 SHARED_READER_LATEST_VERSION_SQL = """
     WITH latest AS (
-        SELECT v.id, v.version_no, v.storage_key, v.sha256, v.byte_size, v.created_at
+        SELECT v.id, v.version_no, v.storage_key, v.sha256, v.byte_size, v.created_at,
+               v.original_name, v.detected_mime_type
         FROM file_asset_version v
         WHERE v.file_asset_id = :asset_id
         ORDER BY v.version_no DESC, v.id DESC
@@ -212,10 +236,23 @@ SHARED_READER_LATEST_VERSION_SQL = """
     SELECT latest.id::text AS file_asset_version_id, latest.version_no,
            latest.sha256, latest.byte_size, latest.created_at,
            latest.storage_key,
-           attachment.detected_mime_type, attachment.file_name,
-           attachment.attachment_status, attachment.scan_status,
+           COALESCE(latest.detected_mime_type, attachment.detected_mime_type)
+               AS detected_mime_type,
+           COALESCE(latest.original_name, attachment.file_name) AS file_name,
+           CASE
+               WHEN scan_state.file_asset_version_id IS NOT NULL THEN
+                   CASE scan_state.availability_status
+                       WHEN 'available' THEN 'available'
+                       WHEN 'quarantined' THEN 'quarantined'
+                       ELSE 'pending_validation'
+                   END
+               ELSE attachment.attachment_status
+           END AS attachment_status,
+           COALESCE(scan_state.scan_status, attachment.scan_status) AS scan_status,
            attachment.deleted_at
     FROM latest
+    LEFT JOIN file_asset_version_scan_state scan_state
+      ON scan_state.file_asset_version_id = latest.id
     LEFT JOIN LATERAL (
         SELECT a.detected_mime_type, a.file_name,
                a.attachment_status, a.scan_status, a.deleted_at
@@ -255,16 +292,35 @@ async def _require_clean_version(
             """
             SELECT fav.id::text AS file_asset_version_id, fav.storage_key,
                    fav.version_no, fav.sha256, fav.byte_size,
-                   a.detected_mime_type, a.file_name
+                   COALESCE(fav.detected_mime_type, a.detected_mime_type) AS detected_mime_type,
+                   COALESCE(fav.original_name, a.file_name) AS file_name
             FROM file_asset_version fav
-            JOIN supplier_application_attachment a
-              ON a.file_asset_id = fav.file_asset_id
-             AND a.file_asset_version_id = fav.id
+            LEFT JOIN file_asset_version_scan_state ss
+              ON ss.file_asset_version_id = fav.id
+            LEFT JOIN LATERAL (
+                SELECT a.detected_mime_type, a.file_name,
+                       a.attachment_status, a.scan_status, a.deleted_at
+                FROM supplier_application_attachment a
+                WHERE a.file_asset_id = fav.file_asset_id
+                  AND a.file_asset_version_id = fav.id
+                  AND a.deleted_at IS NULL
+                ORDER BY a.created_at DESC, a.id DESC
+                LIMIT 1
+            ) a ON TRUE
             WHERE fav.file_asset_id = :asset_id
               AND fav.id = :version_id
-              AND a.attachment_status = 'available'
-              AND a.scan_status = 'clean'
-              AND a.deleted_at IS NULL
+              AND (
+                  (
+                      ss.file_asset_version_id IS NOT NULL
+                      AND ss.scan_status = 'clean'
+                      AND ss.availability_status = 'available'
+                  )
+                  OR (
+                      ss.file_asset_version_id IS NULL
+                      AND a.attachment_status = 'available'
+                      AND a.scan_status = 'clean'
+                  )
+              )
             LIMIT 1
             """
         ),
@@ -288,22 +344,37 @@ async def _require_latest_clean_file(
     *,
     for_update: bool = False,
 ) -> dict[str, Any]:
-    lock = "FOR UPDATE OF a" if for_update else ""
     result = await session.execute(
         text(
-            f"""
+            """
             SELECT fav.id, fav.version_no
             FROM file_asset_version fav
-            JOIN supplier_application_attachment a
-              ON a.file_asset_id = fav.file_asset_id
-             AND a.file_asset_version_id = fav.id
+            LEFT JOIN file_asset_version_scan_state ss
+              ON ss.file_asset_version_id = fav.id
+            LEFT JOIN LATERAL (
+                SELECT a.attachment_status, a.scan_status, a.deleted_at
+                FROM supplier_application_attachment a
+                WHERE a.file_asset_id = fav.file_asset_id
+                  AND a.file_asset_version_id = fav.id
+                  AND a.deleted_at IS NULL
+                ORDER BY a.created_at DESC, a.id DESC
+                LIMIT 1
+            ) a ON TRUE
             WHERE fav.file_asset_id = :asset_id
-              AND a.attachment_status = 'available'
-              AND a.scan_status = 'clean'
-              AND a.deleted_at IS NULL
+              AND (
+                  (
+                      ss.file_asset_version_id IS NOT NULL
+                      AND ss.scan_status = 'clean'
+                      AND ss.availability_status = 'available'
+                  )
+                  OR (
+                      ss.file_asset_version_id IS NULL
+                      AND a.attachment_status = 'available'
+                      AND a.scan_status = 'clean'
+                  )
+              )
             ORDER BY fav.version_no DESC
             LIMIT 1
-            {lock}
             """
         ),
         {"asset_id": asset_id},
@@ -320,6 +391,27 @@ async def create_file_upload_intent(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
+    if payload.application_id is None:
+        result = await create_upload_session(
+            session,
+            account["id"],
+            enterprise_id=payload.enterprise_id,
+            purpose="enterprise_file",
+            step_code=payload.step_code,
+            filename=payload.filename,
+            mime_type=payload.mime_type,
+            size_bytes=payload.size_bytes,
+            sha256=payload.sha256,
+        )
+        return {
+            **result,
+            "upload_instructions": (
+                "Upload to upload_path with X-Upload-Token. Files remain unavailable until the scan is clean."
+            ),
+        }
+
+    # Legacy compatibility: an explicit supplier application keeps using the
+    # application-bound intent while existing clients migrate.
     await _require_writer(session, account["id"], payload.enterprise_id)
     application = await session.execute(
         text(
@@ -405,12 +497,35 @@ async def list_enterprise_files(
         FROM file_asset fa
         LEFT JOIN user_account ua ON ua.id = fa.uploaded_by_account_id
         LEFT JOIN LATERAL (
-            SELECT a.attachment_status, a.scan_status
-            FROM supplier_application_attachment a
-            WHERE a.file_asset_id = fa.id
-              AND a.deleted_at IS NULL
-            ORDER BY a.created_at DESC, a.id DESC
-            LIMIT 1
+            SELECT
+                CASE
+                    WHEN ss.file_asset_version_id IS NOT NULL THEN
+                        CASE ss.availability_status
+                            WHEN 'available' THEN 'available'
+                            WHEN 'quarantined' THEN 'quarantined'
+                            ELSE 'pending_validation'
+                        END
+                    ELSE a.attachment_status
+                END AS attachment_status,
+                COALESCE(ss.scan_status, a.scan_status) AS scan_status
+            FROM (
+                SELECT v.id
+                FROM file_asset_version v
+                WHERE v.file_asset_id = fa.id
+                ORDER BY v.version_no DESC, v.id DESC
+                LIMIT 1
+            ) latest_version
+            LEFT JOIN file_asset_version_scan_state ss
+              ON ss.file_asset_version_id = latest_version.id
+            LEFT JOIN LATERAL (
+                SELECT a.attachment_status, a.scan_status
+                FROM supplier_application_attachment a
+                WHERE a.file_asset_id = fa.id
+                  AND a.file_asset_version_id = latest_version.id
+                  AND a.deleted_at IS NULL
+                ORDER BY a.created_at DESC, a.id DESC
+                LIMIT 1
+            ) a ON TRUE
         ) latest ON TRUE
         WHERE fa.ownership_scope = 'enterprise_owned'
           AND fa.archived_at IS NULL
@@ -497,17 +612,27 @@ async def get_enterprise_file(
                 """
                 SELECT v.id::text AS file_asset_version_id, v.version_no, v.sha256,
                        v.byte_size, v.created_at,
-                       (SELECT a.attachment_status
-                        FROM supplier_application_attachment a
-                        WHERE a.file_asset_id = v.file_asset_id
-                          AND a.file_asset_version_id = v.id
-                        ORDER BY a.created_at DESC LIMIT 1) AS attachment_status,
-                       (SELECT a.scan_status
-                        FROM supplier_application_attachment a
-                        WHERE a.file_asset_id = v.file_asset_id
-                          AND a.file_asset_version_id = v.id
-                        ORDER BY a.created_at DESC LIMIT 1) AS scan_status
+                       CASE
+                           WHEN ss.file_asset_version_id IS NOT NULL THEN
+                               CASE ss.availability_status
+                                   WHEN 'available' THEN 'available'
+                                   WHEN 'quarantined' THEN 'quarantined'
+                                   ELSE 'pending_validation'
+                               END
+                           ELSE a.attachment_status
+                       END AS attachment_status,
+                       COALESCE(ss.scan_status, a.scan_status) AS scan_status
                 FROM file_asset_version v
+                LEFT JOIN file_asset_version_scan_state ss
+                  ON ss.file_asset_version_id = v.id
+                LEFT JOIN LATERAL (
+                    SELECT a.attachment_status, a.scan_status
+                    FROM supplier_application_attachment a
+                    WHERE a.file_asset_id = v.file_asset_id
+                      AND a.file_asset_version_id = v.id
+                    ORDER BY a.created_at DESC, a.id DESC
+                    LIMIT 1
+                ) a ON TRUE
                 WHERE v.file_asset_id = :asset_id
                 ORDER BY v.version_no DESC
                 """
@@ -517,7 +642,7 @@ async def get_enterprise_file(
         version_rows = [dict(row) for row in versions.mappings().all()]
     relations = await session.execute(
         text(
-            """
+            f"""
             SELECT r.id::text AS relation_id, r.relation_type,
                    r.enterprise_id::text AS enterprise_id,
                    r.factory_profile_id::text AS factory_profile_id,
@@ -543,24 +668,20 @@ async def get_enterprise_file(
                       AND EXISTS (
                           SELECT 1
                           FROM enterprise_factory_relation viewer_factory
-                          JOIN supplier_application_attachment shared_attachment
-                            ON shared_attachment.file_asset_id = fa.id
-                          JOIN supplier_application shared_application
-                            ON shared_application.id = shared_attachment.application_id
                           JOIN enterprise_factory_relation owner_factory
                             ON owner_factory.factory_profile_id = r.factory_profile_id
-                           AND owner_factory.enterprise_id = shared_application.enterprise_id
+                           AND owner_factory.enterprise_id = ({OWNER_ENTERPRISE_SQL})
                            AND owner_factory.relation_status = 'active'
                           JOIN enterprise_cooperation_relationship cooperation
                             ON cooperation.relationship_status = 'active'
                            AND (
                                (
-                                   cooperation.initiator_enterprise_id = shared_application.enterprise_id
+                                   cooperation.initiator_enterprise_id = ({OWNER_ENTERPRISE_SQL})
                                    AND cooperation.recipient_enterprise_id = :enterprise_id
                                )
                                OR (
                                    cooperation.initiator_enterprise_id = :enterprise_id
-                                   AND cooperation.recipient_enterprise_id = shared_application.enterprise_id
+                                   AND cooperation.recipient_enterprise_id = ({OWNER_ENTERPRISE_SQL})
                                )
                            )
                           WHERE viewer_factory.enterprise_id = :enterprise_id
@@ -627,7 +748,7 @@ async def create_file_relation(
         )
         await _require_file_visibility(role, asset)
         await _require_latest_clean_file(
-            session, asset_id, payload.enterprise_id, for_update=True
+            session, asset_id, payload.enterprise_id
         )
         if payload.relation_type == "factory_document":
             target = await session.execute(
@@ -827,13 +948,30 @@ async def download_enterprise_file(
                     """
                     SELECT v.id
                     FROM file_asset_version v
-                    JOIN supplier_application_attachment a
-                      ON a.file_asset_id = v.file_asset_id
-                     AND a.file_asset_version_id = v.id
+                    LEFT JOIN file_asset_version_scan_state ss
+                      ON ss.file_asset_version_id = v.id
+                    LEFT JOIN LATERAL (
+                        SELECT a.attachment_status, a.scan_status, a.deleted_at
+                        FROM supplier_application_attachment a
+                        WHERE a.file_asset_id = v.file_asset_id
+                          AND a.file_asset_version_id = v.id
+                          AND a.deleted_at IS NULL
+                        ORDER BY a.created_at DESC, a.id DESC
+                        LIMIT 1
+                    ) a ON TRUE
                     WHERE v.file_asset_id = :asset_id
-                      AND a.attachment_status = 'available'
-                      AND a.scan_status = 'clean'
-                      AND a.deleted_at IS NULL
+                      AND (
+                          (
+                              ss.file_asset_version_id IS NOT NULL
+                              AND ss.scan_status = 'clean'
+                              AND ss.availability_status = 'available'
+                          )
+                          OR (
+                              ss.file_asset_version_id IS NULL
+                              AND a.attachment_status = 'available'
+                              AND a.scan_status = 'clean'
+                          )
+                      )
                     ORDER BY v.version_no DESC
                     LIMIT 1
                     """

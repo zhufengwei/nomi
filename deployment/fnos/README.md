@@ -236,11 +236,12 @@ cd /vol2/nomi && git pull
 cd deployment/fnos && docker compose up -d --build
 ```
 
-- `migrate` 以 `nomi_migration` 执行增量迁移，Alembic 只前进不回退；升级前先
-  `./backup.sh`。
-- 回滚：保留旧代码目录/镜像 tag 与升级前备份；需要时用备份恢复数据库后切回旧
-  版本。从旧开发部署升级时保留的旧数据卷（如 `nomi_postgres_data`）与旧目录
-  （`/vol2/nomi-legacy-<日期>`）可用于回退。
+- `migrate` 以 `nomi_migration` 执行增量迁移（当前 head `0031_enterprise_upload_lifecycle`），Alembic 只前进不回退；升级前先 `./backup.sh`（业务库 + 上传目录）。
+- 迁移 0031（企业通用上传生命周期）为向前兼容迁移：
+  - 升级前会回填 `file_asset.owner_enterprise_id`、`file_asset_version` 原始名/检测 MIME 与 `file_asset_version_scan_state`；
+  - 若同一版本存在冲突的旧附件状态/元数据，或同一企业资产存在多个候选企业归属，迁移直接失败、不静默猜测；先按报错清理冲突并重新备份；
+  - 升级后必须运行 `db-grants`（compose 自动执行）；脚本会收紧 runtime 对 `file_asset`/`file_asset_version`/`supplier_application_attachment`/`supplier_attachment_scan_job` 的直写并校验受控函数 EXECUTE 边界。
+- 回滚：保留旧代码目录/镜像 tag 与升级前备份；需要时用备份恢复数据库后切回旧版本。迁移 0031 虽提供结构性 `alembic downgrade 0030_self_service_enterprise`，但若已存在无附件（版本级）扫描任务会 fail-closed 拒绝，且降级会删除 `upload_session` 与 canonical 扫描状态数据；生产回退优先用升级前备份 `pg_restore` 或经审查的前向修复迁移，恢复/降级后重新执行 `db-grants` 并确认 runtime 启动。本分支只在隔离 PG16 测试库验证升级/降级，未在真实部署/NAS 执行迁移。
 
 ## 8. 安全与已知边界
 
@@ -250,13 +251,43 @@ cd deployment/fnos && docker compose up -d --build
 - `.env`、`.env.logto-admin` 权限 600，不入库；`Caddyfile` 使用内部 CA 自签证书，
   仅适用于受控局域网；公网部署须换成可信证书并复核代理头信任边界
   （`NOMI_TRUST_PROXY_HEADERS=true`、`NOMI_PUBLIC_ORIGINS`）。
-- 附件扫描器（`SUPPLIER_SCANNER_*`）未配置时上传可写入但下载按设计 fail-closed
-  拒绝（403）；需接入可信扫描服务后才可开放下载。
-- 通用企业上传生命周期、对象存储、独立文件上传/版本替换尚未实现（见 Issue #7）；
-  NOMI Taxonomy V1 seed 不会在部署时自动应用（`seed_nomi_taxonomy_v1.py --apply`
-  在生产 `APP_ENV` 下默认拒绝，需单独授权与操作）。
+- 通用企业上传生命周期（迁移 0031）已实现：产品图片与文件中心上传不再要求
+  `supplier_application`，复用统一 `file_asset`/`file_asset_version` 与既有扫描任务/回调
+  系统，canonical 扫描状态为 `file_asset_version_scan_state`；旧供应商申请附件路径保留。
+- **对象存储、独立 scanner dispatcher/worker 与文件版本替换仍未实现**；当前私有本地
+  上传目录挂载于 `data/uploads`。NOMI Taxonomy V1 seed 不会在部署时自动应用
+  （`seed_nomi_taxonomy_v1.py --apply` 在生产 `APP_ENV` 下默认拒绝，需单独授权与操作）。
 - Logto OSS 版页面保留 “Powered by Logto” 标识；管理员密码只保存在 NAS 的
   `.env.logto-admin`（0600），请尽快登录控制台修改并妥善保管。
+
+### 上传与扫描器（dispatcher/provider）配置（fail-closed）
+
+- 当前 compose **没有独立扫描 worker/dispatcher 服务**；默认扫描器为
+  `UnavailableMalwareScanner`。未接入真实扫描器前，上传/绑定/下载保持 fail-closed：
+  **不得宣称产品图片、文件中心或附件扫描已生产可用**。
+- `.env` 变量：
+  - `SUPPLIER_SCANNER_PROVIDER_ID`：留空或填 `unavailable` 表示没有真实扫描器。此时
+    通用上传与旧附件上传都不会创建 scan job，`file_asset_version_scan_state` 保持
+    `pending/unavailable`，所有绑定与下载被拒绝。填入受控 provider 标识（如
+    `clamav-gateway`）后会为该 provider 创建 queued 任务。
+  - `SUPPLIER_SCANNER_WEBHOOK_SECRET`：回调 HMAC 密钥，至少 32 字节随机值；未配置或
+    过短时内部回调路由按未配置处理（404），不得伪造回调或把文件直接标记 clean。
+  - `SUPPLIER_UPLOAD_INTENT_TTL_SECONDS`：通用上传会话/旧上传意图有效期（默认 600，
+    允许 60–1800）；`SUPPLIER_ATTACHMENT_MAX_BYTES` 控制大小上限（默认 20 MiB）。
+- 接入真实 scanner 需要额外部署受控 dispatcher/worker（不在本仓库 compose 内）：
+  1. 在 `.env` 配置 provider id 与 ≥32 字节 webhook secret，并重建 `api`；
+  2. dispatcher 以受控 DB 连接调用扫描队列原语领取租约任务（`nomi_claim_scan_jobs` /
+     `claim_scan_jobs`，兼容 `attachment_id IS NULL` 的版本级任务），从私有存储读取
+     对象并交给扫描引擎；
+  3. 扫描结果经签名回调
+     `POST /api/v1/internal/scanner/{provider_id}/callback` 提交
+     `clean`/`malicious`/`error`（校验 `job_id`、`file_asset_version_id`、
+     `object_sha256` 与签名）；派发失败调用
+     `release_scan_job_dispatch_failure` 做有界重试；
+  4. 验证回调后产品图片/文件中心列表状态与受控读取；任何非 clean 状态都不可下载。
+- `backend/scripts/dispatch_browser_e2e_scan.py` 仅用于隔离 E2E 测试（要求
+  `NOMI_E2E_SCANNER_TEST_ONLY=1` 且限制回环地址），禁止在生产部署运行。
+- 详细 API/状态机/回滚说明见 `docs/product/ENTERPRISE_UPLOAD_LIFECYCLE_API_V1.md`。
 
 ## 9. 常见问题
 
@@ -264,10 +295,11 @@ cd deployment/fnos && docker compose up -d --build
 |---|---|
 | `docker compose up` 提示缺少 `*_PASSWORD` | 未运行 `./bootstrap-env.sh` 或 `.env` 未填写 |
 | `migrate` 失败（旧数据卷） | 旧库表归 `POSTGRES_USER` 所有，`nomi_migration` 无权限；使用新卷名（`NOMI_PG_VOLUME=...`）或先转移对象所有权 |
-| `db-grants` 报 runtime 权限残留 | 不要手工给 `nomi_runtime` 授权；按脚本报错清理后重跑 |
+| `migrate` 失败（0031 回填冲突） | 按报错检查旧附件同版本状态/元数据冲突或资产多企业归属冲突；清理并重新备份后再升级 |
+| `db-grants` 报 runtime 权限残留/函数 EXECUTE 不符 | 不要手工给 `nomi_runtime` 授权；按脚本报错清理后重跑 |
 | 登录跳转 `oidc_not_configured` | `.env` 中 OIDC 变量未填或未重建 `frontend` |
 | 登录后回跳 `invalid_identity_token` / 401 | `OIDC_ISSUER` / `NOMI_OIDC_ISSUER` 与 Logto 最终 `LOGTO_ENDPOINT` 不一致；确认已用最终 HTTPS 端点重建 `logto` 与 `frontend` |
 | 创建企业 403 `verified_email_required` | 用户邮箱未验证（Logto 未配置可用邮件连接器或未完成验证码） |
 | 浏览器提示证书不受信任 | Caddy 内部 CA 自签证书，信任或导入 `root.crt` |
-| 附件下载 403/denied | 扫描器未配置，属 fail-closed 预期 |
+| 上传成功但图片绑定 409 / 文件下载被拒 | 扫描器未配置或扫描尚未 clean（fail-closed 预期）；配置真实 provider/dispatcher 并完成回调 |
 | 8443/8444/8445 被占用 | 修改 `Caddyfile` 与 compose 端口映射，并同步 `.env` 中所有公开 URL |
