@@ -5,7 +5,8 @@
   （revision `0031_enterprise_upload_lifecycle`，down_revision `0030_self_service_enterprise`）
 - 代码：`backend/app/api/upload_sessions.py`、`upload_errors.py`、
   `workbench_product_media.py`、`workbench_files.py`、`supplier_attachments.py`、
-  `scanner_callbacks.py`、`backend/app/storage/scan_jobs.py`
+  `scanner_callbacks.py`、`backend/app/storage/scan_jobs.py`、
+  `backend/app/storage/factory.py`、`s3.py`
 - 前端：`frontend/src/app/workbench/products/page.tsx`、
   `frontend/src/app/workbench/files/page.tsx`
 - 扫描部署与 fail-closed 边界：见 `deployment/fnos/README.md` §6–§8
@@ -23,8 +24,9 @@
 - 产品图片与文件中心上传改走通用上传会话；产品图片绑定与内容读取校验
   active writer、企业归属、型号/规格、版本一致与 canonical `clean/available`。
 - 没有真实 scanner/provider 时必须 fail-closed：不会创建扫描任务、不会伪造
-  `clean`，所有上传保持 `pending/unavailable` 且不可绑定或下载。当前 fnOS
-  deployment 未部署独立 scanner worker，**不得据此宣称上传/扫描已生产可用**。
+  `clean`，所有上传保持 `pending/unavailable` 且不可绑定或下载。本分支已实现可选
+  scanner worker 与对象存储适配器（默认 local、scanner profile 默认不启动），但
+  尚未在真实部署/NAS/真实 S3/MinIO 验证，**不得据此宣称上传/扫描已生产可用**。
 
 ## 2. 数据模型（迁移 0031）
 
@@ -338,6 +340,35 @@ JPEG/PNG 且不得传 `step_code`；`enterprise_file` 不得传产品/型号/规
   使用回环 fake clamd + 隔离 PG16 + 真实 FastAPI 回调路由验证 clean/malicious/error、
   摘要/对象缺失、回调失败有界重试与 legacy 附件任务；未使用真实病毒库/未在 NAS 运行。
 
+### 7.1 私有对象存储后端（local / S3 兼容）
+
+- 实现：`backend/app/storage/base.py`（`StorageAdapter`、对象 key 校验、
+  `StorageUnavailableError`）、`local.py`（默认本地适配器，支持 `read_only` 强制拒绝
+  put/delete）、`s3.py`（S3 兼容适配器）、`factory.py`（`get_private_storage` 与配置校验）。
+  通用上传、旧附件、平台附件下载、文件中心、产品图片读取与 scanner worker 均通过工厂
+  选择后端；`storage_key` 保持既有格式，**无新迁移、无新 DB 权限**。
+- 默认 `PRIVATE_STORAGE_BACKEND=local`，使用 `PRIVATE_STORAGE_ROOT`，现有部署行为不变。
+- 可选 `PRIVATE_STORAGE_BACKEND=s3`：
+  - 配置项：`PRIVATE_STORAGE_S3_ENDPOINT_URL`（http/https origin，不含凭据/路径/查询）、
+    `PRIVATE_STORAGE_S3_BUCKET`（合法小写 bucket 名）、`PRIVATE_STORAGE_S3_REGION`、
+    `PRIVATE_STORAGE_S3_ACCESS_KEY_ID`、`PRIVATE_STORAGE_S3_SECRET_ACCESS_KEY`、
+    `PRIVATE_STORAGE_S3_ADDRESSING_STYLE`（`path`/`virtual`/`auto`，默认 `path`）、
+    `PRIVATE_STORAGE_S3_TIMEOUT_SECONDS`（默认 30）。
+  - API 启动（`create_app`）与 worker 启动时纯配置校验；缺失/非法即 fail-fast 拒绝启动，
+    不静默回退 local。适配器使用 `IfNoneMatch='*'` 条件创建（已存在映射
+    `FileExistsError`，不覆盖）与 `ChecksumSHA256` 校验；读取缺失映射
+    `FileNotFoundError`，传输/权限/服务错误映射 `StorageUnavailableError`（API 下载
+    分支 fail-closed，不伪造内容）。
+  - bucket 必须预建且私有（禁止匿名读/公共 ACL/公共策略/CDN 公开源）；外部 endpoint
+    使用 TLS；凭证仅经部署 secrets 注入，不写日志/仓库。worker 以只读包装运行且
+    只读挂载本地目录；S3 模式建议运维凭证策略只授予读取权限（同 compose 共享配置时
+    需运维侧另行限制）。
+  - 切换后端不自动迁移既有对象；需按原 `storage_key` 复制并验证 SHA-256 后再切换。
+    未实现 bucket 自动创建、对象保留/清理策略、版本替换、签名 URL。
+  - 未在真实 S3/MinIO/NAS 验证；测试 `backend/tests/test_private_object_storage.py`
+    使用 fake client 与回环 fake S3 HTTP 服务驱动真实 boto3 客户端验证配置/只读/
+    条件写入/摘要/错误映射/读写删除往返。
+
 ## 8. 迁移、恢复与回滚
 
 - 应用迁移前先按 `deployment/fnos/README.md` §6 完成数据库与上传目录备份。
@@ -356,6 +387,9 @@ JPEG/PNG 且不得传 `step_code`；`enterprise_file` 不得传产品/型号/规
   - 降级会丢失通用上传会话与 canonical 扫描状态等新增数据；生产回退优先使用
     升级前备份恢复（`pg_restore`）或经审查的前向修复迁移，而不是在故障库直接降级；
   - 恢复/降级后必须重新运行 `grant_runtime_role.sql`，并确认没有版本级任务残留。
+- 备份包含对象存储时：local 后端备份上传目录；s3 后端须由运维按 bucket 做对象备份/
+  版本或复制策略，`pg_restore` 不会恢复 bucket 对象。切换后端须先复制并校验全部被引用
+  对象；没有自动迁移工具。
 - 旧附件投影在降级后仍可被旧代码使用；新通用上传产生的无附件资产在降级前
   应通过备份保留证据。
 
@@ -364,6 +398,9 @@ JPEG/PNG 且不得传 `step_code`；`enterprise_file` 不得传产品/型号/规
 - `backend/tests/test_upload_lifecycle.py`（PG16 集成）：
   - 通用产品图片上传（无 application_id，已通过申请场景）、canonical pending 门禁、
     clean 回调后绑定/列表/内容读取、重放幂等与内容不一致、viewer/非成员/跨企业拒绝；
+  - `backend/tests/test_private_object_storage.py`：local/S3 配置校验与只读边界、
+    key 校验、S3 条件写入/SHA-256/错误映射，以及真实 boto3 客户端对回环 fake S3
+    HTTP 服务的 put/open/exists/delete/防覆盖往返（未连接真实 S3/MinIO/NAS）。
   - malicious/error verdict 门禁、未配置 provider 与 `unavailable` 的 fail-closed；
   - 大小/MIME/摘要不匹配、过期、撤销、错误账号/凭据、直接通用端点；
   - 旧申请附件上传→扫描回调→列表→下载回归、重放/篡改、已通过/已提交申请旧路径拒绝。

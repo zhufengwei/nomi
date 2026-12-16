@@ -17,7 +17,7 @@ from app.core.auth import get_current_account
 from app.core.config import get_settings
 from app.core.enterprise_access import find_active_enterprise_membership_role
 from app.db.session import get_db_session
-from app.storage.local import LocalPrivateStorage
+from app.storage.factory import get_private_storage
 from app.storage.streaming import iter_file_chunks
 
 router = APIRouter(prefix="/workbench/products", tags=["factory-workbench-product-media"])
@@ -723,10 +723,10 @@ async def download_product_image(
     if image["visibility"] == "restricted" and role not in {"owner", "admin"}:
         raise HTTPException(status_code=403, detail="Restricted image requires owner/admin access")
     settings = get_settings()
-    storage = LocalPrivateStorage(settings.private_storage_root)
+    storage = get_private_storage(settings)
     try:
         file_obj = await run_in_threadpool(storage.open, image["storage_key"])
-    except (FileNotFoundError, ValueError):
+    except (FileNotFoundError, ValueError, OSError):
         raise HTTPException(status_code=404, detail="Product image content not found") from None
     filename = quote(image["original_filename"] or "product-image")
     return StreamingResponse(

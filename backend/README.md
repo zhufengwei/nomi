@@ -78,9 +78,10 @@ For an existing database, do not run the initial bootstrap SQL manually or blind
 - Upload intents are short-lived and single-use; the bearer token is stored only as a hash.
 - Server-side validation checks allowed MIME signatures, file names, size and checksum metadata.
 - Local private storage enforces server-controlled keys, path traversal/symlink checks, private filesystem permissions, atomic publication and no-overwrite semantics.
+- An optional S3-compatible private adapter (`app/storage/s3.py`, selected via `PRIVATE_STORAGE_BACKEND=s3`) uses conditional create (`IfNoneMatch='*'`) and SHA-256 checksums; the default remains `local`. S3 configuration is validated fail-fast and does not silently fall back to local. Buckets must be private and pre-provisioned; the adapter never creates buckets, grants public access, or migrates existing local objects.
 - Reviewer attachment access is bound to the exact immutable revision snapshot and matching asset version/checksum.
 - The default malware scanner is deliberately unavailable unless a trusted provider is configured. **Unavailable never means clean.** Downloads are denied unless the attachment is marked available and its scan status is clean.
-- The local adapter is development infrastructure, not a production object-storage configuration. Do not enable production uploads/downloads until private storage, a trusted scanner, retention policy and operational monitoring are configured.
+- The local adapter is development infrastructure, not a production object-storage configuration. Do not enable production uploads/downloads until private storage (including private bucket/credentials/object migration if S3 is selected), a trusted scanner, retention policy and operational monitoring are configured and verified in the target environment.
 
 ## Product and evidence boundary
 
@@ -127,7 +128,7 @@ The migration branch's GitHub Actions backend job has passed Alembic `upgrade he
 Before production use, configure and validate:
 
 1. OIDC provider and production secrets.
-2. Private object-storage provider and trusted malware scanner.
+2. Private object-storage provider/bucket/credentials (or verified local storage) and trusted malware scanner.
 3. Browser end-to-end tests and deployment-domain CORS allowlist.
 4. Backup/restore rehearsal, including object storage when enabled.
 5. Monitoring, retention, deletion and incident-response procedures.

@@ -3,7 +3,7 @@
 - 代码：`backend/app/api/workbench_files.py`、`backend/app/api/upload_sessions.py`
 - 数据表：file_asset（`owner_enterprise_id`）、file_asset_version、file_asset_version_scan_state、file_asset_relation、supplier_application_attachment（旧附件兼容投影）、upload_session
 - 迁移：`0031_enterprise_upload_lifecycle`
-- 状态：通用企业上传已实现（不再要求 supplier_application）；canonical scan state 已接入；scanner worker/生产对象存储未部署，未配置时 fail-closed。完整上传会话契约见 `docs/product/ENTERPRISE_UPLOAD_LIFECYCLE_API_V1.md`。
+- 状态：通用企业上传已实现（不再要求 supplier_application）；canonical scan state 与可选 scanner worker/对象存储适配器已实现；默认 local 存储、scanner profile 默认不启动，未在真实 S3/生产环境部署验证；未配置 scanner 时 fail-closed。完整上传会话契约见 `docs/product/ENTERPRISE_UPLOAD_LIFECYCLE_API_V1.md`。
 
 ## 1. API
 
@@ -48,9 +48,10 @@
 - 所有查询都验证 enterprise_id 和业务对象归属。
 - 内容读取要求 canonical clean/available（或旧附件投影 `available/clean`）版本，使用受控 API 流式返回，不暴露 storage_key 或永久 URL。
 - 下载响应设置 private/no-store 和 nosniff。
+- 存储后端通过 `get_private_storage()` 选择：默认 `local`（私有本地目录）；可选 `s3` 兼容私有桶（配置 fail-fast、条件防覆盖、SHA-256 校验和、下载仍经受控 API 代理）。切换后端不自动迁移既有对象。
 
 ## 5. 当前限制
 
 - 版本列表/详情已读取 canonical scan state；仍未实现对同一 file_asset 的新版本上传/替换，每次上传生成新的 file_asset。
 - 暂无资产物理删除、保留策略和归档恢复 API。
-- 生产对象存储、可信 scanner provider/dispatcher worker/回调部署和浏览器文件中心 E2E 尚未完成；未配置 scanner 时 fail-closed，上传不可下载。
+- 真实环境部署验证（S3 兼容对象存储 bucket、可信 scanner provider/worker/回调、浏览器文件中心 E2E）尚未完成；默认 local + 未配置 scanner 时 fail-closed，上传不可下载。

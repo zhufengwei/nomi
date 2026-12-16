@@ -3,7 +3,7 @@
 - 代码：`backend/app/api/workbench_product_media.py`、`backend/app/api/upload_sessions.py`
 - 复用：`file_asset`、`file_asset_version`、`file_asset_version_scan_state`、`file_asset_relation`、`supplier_application_attachment`（旧附件兼容投影）、`product_image`
 - 身份约束：`backend/alembic/versions/0021_product_image_asset.py`；通用上传生命周期：`backend/alembic/versions/0031_enterprise_upload_lifecycle.py`；预检 `backend/scripts/audit_product_image_assets.sql`
-- 状态：已实现通用上传（无 `application_id` 依赖）与 canonical scan state；扫描 worker/生产对象存储仍未部署，未配置真实 scanner 时 fail-closed
+- 状态：已实现通用上传（无 `application_id` 依赖）、canonical scan state、可选 scanner worker 与可选对象存储适配器（默认 local）；未在真实环境部署/真实验证，未配置真实 scanner 时 fail-closed
 - 安全原则：只有同企业、已完成扫描且状态为 clean/available 的图片文件才能绑定和提供内容；不公开永久对象存储地址。完整上传会话契约见 `docs/product/ENTERPRISE_UPLOAD_LIFECYCLE_API_V1.md`。
 
 ## 1. 当前上传链路
@@ -65,8 +65,8 @@
 
 ## 7. 已知限制
 
-- 生产 scanner provider/dispatcher worker 与回调部署仍未完成（compose 无独立 worker）；未配置真实 scanner 时上传保持 `pending/unavailable`，不可绑定/读取，deployment 保持 fail-closed，不得声称生产可用。
+- 生产 scanner provider/dispatcher worker 与回调部署仍未在真实环境验证（fnOS compose 提供默认不启用的可选 profile）；未配置真实 scanner 时上传保持 `pending/unavailable`，不可绑定/读取，deployment 保持 fail-closed，不得声称生产可用。
 - 产品图片仍是企业登录后才能读取的私有内容；本次未引入公共/未认证渲染或 CDN 派生产物，公开产品图需另设媒体发布策略。
 - 不提供 GIF、SVG、WebP 或视频；只允许 JPEG/PNG。
-- 生产对象存储仍未配置；当前使用私有本地存储抽象，生产部署前需配置受控对象存储。
+- 对象存储适配器已实现（默认 local；可选 S3 兼容私有桶），但未在真实 S3/MinIO/NAS 部署验证，且不会自动迁移既有对象；生产部署前需完成 bucket 私有化、凭证与对象迁移/验证。
 - 已实现前端图片上传（使用通用上传会话，无供应商申请选择）、型号/variant 关联、主图设置、说明/排序编辑、删除与 clean 后受控读取；浏览器 E2E（OIDC 场景）需在真实环境中运行验证。

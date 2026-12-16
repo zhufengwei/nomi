@@ -61,7 +61,8 @@
   - 可执行：`nomi_guard_upload_session(trigger)`、`nomi_complete_upload_session(...)`、`nomi_complete_legacy_attachment_upload(...)`、`nomi_apply_scan_verdict(...)`、`nomi_enqueue_scan_job(...)`、`nomi_claim_scan_jobs(...)`、`nomi_release_scan_job_dispatch_failure(...)`；
   - 不可执行：内部辅助 `nomi_insert_upload_objects(...)`（脚本自检显式拒绝 runtime 对其的 EXECUTE，并检查 API 函数可执行）。
 - upload-lifecycle 迁移落地后 `compose-ci`/`database-schema` 的真实迁移步骤会创建实际表结构；`compose-ci` 仅在 `public.upload_session` 不存在时才回退执行 `upload_session_acl_fixture.sql`，随后仍运行 `grant_runtime_role.sql`、列级 ACL 正反向探针与函数 EXECUTE 边界断言。旧 fixture 漂移 gate 仍保留但实际迁移路径不再依赖 fixture。
-- 可选 scanner worker（`app.storage.scanner_worker`）复用 `nomi_runtime` 连接，只执行已授权的 `nomi_claim_scan_jobs` / `nomi_release_scan_job_dispatch_failure` 等受控函数并 `SELECT` 读取版本元数据；不新增表级直写权限。worker 容器只读挂载上传目录，扫描结果经签名回调路由进入 `nomi_apply_scan_verdict`；未启动 worker 或未配置 provider 时 API 保持 fail-closed。
+- 可选 scanner worker（`app.storage.scanner_worker`）复用 `nomi_runtime` 连接，只执行已授权的 `nomi_claim_scan_jobs` / `nomi_release_scan_job_dispatch_failure` 等受控函数并 `SELECT` 读取版本元数据；不新增表级直写权限。worker 容器对本地存储只读挂载、对 S3 后端使用只读适配器包装，扫描结果经签名回调路由进入 `nomi_apply_scan_verdict`；未启动 worker 或未配置 provider 时 API 保持 fail-closed。
+- 对象存储后端（`local` 默认 / 可选 S3 兼容）只改变物理对象读写位置，`storage_key` 保持不透明字符串语义，不改表结构、不新增迁移或数据库权限；S3 凭证属于部署 secrets，不写入数据库。
 
 ## 4. 验证
 
