@@ -40,3 +40,13 @@ def verify_scanner_webhook(
     message = timestamp.encode("ascii") + b"." + body
     expected = "sha256=" + hmac.new(secret, message, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, signature)
+
+
+def sign_scanner_webhook(*, body: bytes, timestamp: str, secret: bytes) -> str:
+    """Create the timestamped HMAC-SHA256 signature expected by the callback route."""
+    if not secret:
+        raise ValueError("A non-empty webhook secret is required")
+    if not timestamp.isascii() or not timestamp.isdecimal() or len(timestamp) > 12:
+        raise ValueError("Scanner webhook timestamp must be a short decimal epoch")
+    message = timestamp.encode("ascii") + b"." + body
+    return "sha256=" + hmac.new(secret, message, hashlib.sha256).hexdigest()

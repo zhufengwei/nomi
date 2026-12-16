@@ -29,6 +29,15 @@ class Settings(BaseSettings):
     supplier_upload_intent_ttl_seconds: int = Field(default=600, ge=60, le=1800)
     supplier_scanner_provider_id: str = ""
     supplier_scanner_webhook_secret: str = Field(default="", repr=False)
+    supplier_scanner_callback_base_url: str = ""
+    supplier_scanner_clamav_host: str = ""
+    supplier_scanner_clamav_port: int = Field(default=3310, ge=1, le=65535)
+    supplier_scanner_clamav_timeout_seconds: int = Field(default=30, ge=1, le=300)
+    supplier_scanner_callback_timeout_seconds: int = Field(default=15, ge=1, le=120)
+    supplier_scanner_worker_batch_size: int = Field(default=1, ge=1, le=100)
+    supplier_scanner_worker_lease_seconds: int = Field(default=90, ge=15, le=900)
+    supplier_scanner_worker_max_dispatch_attempts: int = Field(default=5, ge=1, le=20)
+    supplier_scanner_worker_poll_interval_seconds: int = Field(default=5, ge=1, le=300)
 
 
 @lru_cache

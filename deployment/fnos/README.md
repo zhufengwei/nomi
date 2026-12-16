@@ -254,39 +254,62 @@ cd deployment/fnos && docker compose up -d --build
 - 通用企业上传生命周期（迁移 0031）已实现：产品图片与文件中心上传不再要求
   `supplier_application`，复用统一 `file_asset`/`file_asset_version` 与既有扫描任务/回调
   系统，canonical 扫描状态为 `file_asset_version_scan_state`；旧供应商申请附件路径保留。
-- **对象存储、独立 scanner dispatcher/worker 与文件版本替换仍未实现**；当前私有本地
-  上传目录挂载于 `data/uploads`。NOMI Taxonomy V1 seed 不会在部署时自动应用
-  （`seed_nomi_taxonomy_v1.py --apply` 在生产 `APP_ENV` 下默认拒绝，需单独授权与操作）。
+- **对象存储与文件版本替换仍未实现**；当前私有本地上传目录挂载于 `data/uploads`。
+  NOMI Taxonomy V1 seed 不会在部署时自动应用（`seed_nomi_taxonomy_v1.py --apply` 在生产
+  `APP_ENV` 下默认拒绝，需单独授权与操作）。
 - Logto OSS 版页面保留 “Powered by Logto” 标识；管理员密码只保存在 NAS 的
   `.env.logto-admin`（0600），请尽快登录控制台修改并妥善保管。
 
 ### 上传与扫描器（dispatcher/provider）配置（fail-closed）
 
-- 当前 compose **没有独立扫描 worker/dispatcher 服务**；默认扫描器为
-  `UnavailableMalwareScanner`。未接入真实扫描器前，上传/绑定/下载保持 fail-closed：
-  **不得宣称产品图片、文件中心或附件扫描已生产可用**。
-- `.env` 变量：
-  - `SUPPLIER_SCANNER_PROVIDER_ID`：留空或填 `unavailable` 表示没有真实扫描器。此时
-    通用上传与旧附件上传都不会创建 scan job，`file_asset_version_scan_state` 保持
-    `pending/unavailable`，所有绑定与下载被拒绝。填入受控 provider 标识（如
-    `clamav-gateway`）后会为该 provider 创建 queued 任务。
+- 默认 `docker compose up -d --build` **不会启动** `clamav` / `scanner-worker`（它们位于
+  `scanner` profile）；API 默认扫描器仍为 `UnavailableMalwareScanner`。只要未配置真实
+  provider 并启动 worker，上传后保持 `pending/unavailable`，绑定/下载 fail-closed：
+  **在真实环境验证前不得宣称产品图片、文件中心或附件扫描已生产可用**。
+- 本仓库已实现可选扫描组件：
+  - `backend/app/storage/clamav.py`：ClamAV `clamd` TCP `zINSTREAM` 适配器，边流式发送
+    边计算 SHA-256；只有 clamd 返回 `OK` 且摘要匹配才返回 `clean`，超时/连接失败/
+    协议错误/超长/摘要不符一律返回非 clean。
+  - `backend/app/storage/scanner_worker.py`：通过受控 `claim_scan_jobs` 领取租约任务，
+    从只读挂载读取不可变对象，扫描后以签名回调
+    `POST /api/v1/internal/scanner/{provider_id}/callback` 提交判定；回调投递失败调用
+    `release_scan_job_dispatch_failure` 做有界重试；不直接写扫描状态表，不伪造 clean。
+- `.env` 关键变量：
+  - `SUPPLIER_SCANNER_PROVIDER_ID`：留空或 `unavailable` 表示没有真实扫描器（不创建
+    scan job）。启用时填写受控 provider 标识（例如 `clamav-local`），必须与回调路径一致。
   - `SUPPLIER_SCANNER_WEBHOOK_SECRET`：回调 HMAC 密钥，至少 32 字节随机值；未配置或
-    过短时内部回调路由按未配置处理（404），不得伪造回调或把文件直接标记 clean。
-  - `SUPPLIER_UPLOAD_INTENT_TTL_SECONDS`：通用上传会话/旧上传意图有效期（默认 600，
-    允许 60–1800）；`SUPPLIER_ATTACHMENT_MAX_BYTES` 控制大小上限（默认 20 MiB）。
-- 接入真实 scanner 需要额外部署受控 dispatcher/worker（不在本仓库 compose 内）：
-  1. 在 `.env` 配置 provider id 与 ≥32 字节 webhook secret，并重建 `api`；
-  2. dispatcher 以受控 DB 连接调用扫描队列原语领取租约任务（`nomi_claim_scan_jobs` /
-     `claim_scan_jobs`，兼容 `attachment_id IS NULL` 的版本级任务），从私有存储读取
-     对象并交给扫描引擎；
-  3. 扫描结果经签名回调
-     `POST /api/v1/internal/scanner/{provider_id}/callback` 提交
-     `clean`/`malicious`/`error`（校验 `job_id`、`file_asset_version_id`、
-     `object_sha256` 与签名）；派发失败调用
-     `release_scan_job_dispatch_failure` 做有界重试；
-  4. 验证回调后产品图片/文件中心列表状态与受控读取；任何非 clean 状态都不可下载。
+    过短时回调路由返回 404。可用 `openssl rand -hex 32` 生成，不要提交到仓库。
+  - `SUPPLIER_SCANNER_CALLBACK_BASE_URL`：worker 访问 API 的回调根地址，compose 内默认
+    `http://api:8000/api/v1/internal/scanner`。
+  - `SUPPLIER_SCANNER_CLAMAV_HOST` / `SUPPLIER_SCANNER_CLAMAV_PORT` / `..._TIMEOUT_SECONDS`
+    ：clamd 内网地址与超时（compose 内默认 `clamav:3310`、30s）。
+  - `SUPPLIER_SCANNER_WORKER_BATCH_SIZE`（默认 1）、`..._LEASE_SECONDS`（默认 90）、
+    `..._MAX_DISPATCH_ATTEMPTS`（默认 5）、`..._POLL_INTERVAL_SECONDS`（默认 5）、
+    `SUPPLIER_SCANNER_CALLBACK_TIMEOUT_SECONDS`（默认 15）。同一批任务顺序处理且共享
+    租约；worker 启动时强制校验 `LEASE_SECONDS >= BATCH_SIZE × (CLAMAV_TIMEOUT_SECONDS
+    + CALLBACK_TIMEOUT_SECONDS) + 15`，不满足则 fail-fast 拒绝启动（默认 batch=1 时不
+    会触发）。
+  - `CLAMAV_IMAGE`：compose 可选 clamav 服务镜像，示例默认 `clamav/clamav:stable`；
+    生产前应固定并验证具体 tag/digest。ClamAV 首次启动需下载/更新病毒库，NAS 资源与
+    离线更新策略需现场确认（本分支未在 NAS 实际启动验证）。
+- 启用步骤（需要运维明确授权；本分支未在 NAS 执行）：
+  1. 先完成 `./backup.sh` 与 `docker compose up -d --build`（迁移 0031 + db-grants）；
+  2. 在 `.env` 配置 `SUPPLIER_SCANNER_PROVIDER_ID`、`SUPPLIER_SCANNER_WEBHOOK_SECRET`
+     （以及按需固定 `CLAMAV_IMAGE` / 调整上述参数）；
+  3. 运行 `docker compose --profile scanner up -d --build clamav scanner-worker`，等待
+     `clamav` 健康与 `scanner-worker` 启动日志正常；
+  4. 检查 `docker compose --profile scanner ps` 与 worker 日志，并确认容器内 clamd 3310
+     未发布到宿主机（compose 未配置 ports）；用隔离测试数据或经授权的小文件验证
+     scan job 领取 → clamd 扫描 → 签名回调 → canonical `clean/available` / 下载；
+  5. 关闭/回滚：停止 `scanner-worker` 与 `clamav`；保持 provider 配置时新任务可留在
+     pending（fail-closed），不会伪造 clean；不要把 provider id/secret 与真实回调地址
+     写入仓库。
 - `backend/scripts/dispatch_browser_e2e_scan.py` 仅用于隔离 E2E 测试（要求
   `NOMI_E2E_SCANNER_TEST_ONLY=1` 且限制回环地址），禁止在生产部署运行。
+- 测试范围：`backend/tests/test_clamav_scanner.py`（回环 fake clamd 协议/超时/摘要/
+  超长）与 `backend/tests/test_scanner_worker.py`（PG16 + 真实 FastAPI 回调路由的
+  clean/malicious/error、摘要/对象缺失、回调失败有界重试、legacy 附件任务）；未包含
+  真实 ClamAV 病毒库或 NAS 部署验证。
 - 详细 API/状态机/回滚说明见 `docs/product/ENTERPRISE_UPLOAD_LIFECYCLE_API_V1.md`。
 
 ## 9. 常见问题
@@ -301,5 +324,6 @@ cd deployment/fnos && docker compose up -d --build
 | 登录后回跳 `invalid_identity_token` / 401 | `OIDC_ISSUER` / `NOMI_OIDC_ISSUER` 与 Logto 最终 `LOGTO_ENDPOINT` 不一致；确认已用最终 HTTPS 端点重建 `logto` 与 `frontend` |
 | 创建企业 403 `verified_email_required` | 用户邮箱未验证（Logto 未配置可用邮件连接器或未完成验证码） |
 | 浏览器提示证书不受信任 | Caddy 内部 CA 自签证书，信任或导入 `root.crt` |
-| 上传成功但图片绑定 409 / 文件下载被拒 | 扫描器未配置或扫描尚未 clean（fail-closed 预期）；配置真实 provider/dispatcher 并完成回调 |
+| 上传成功但图片绑定 409 / 文件下载被拒 | 扫描器未配置/worker 未启动或扫描尚未 clean（fail-closed 预期）；配置 provider + 启动 `--profile scanner` 并确认回调完成 |
+| `scanner-worker` 启动即退出 / 日志 `SUPPLIER_SCANNER_PROVIDER_ID` 或 secret 错误 | 未配置或过短的 provider id / webhook secret；补齐 `.env` 后重建 worker；未配置时不要强制启动，API 保持 fail-closed |
 | 8443/8444/8445 被占用 | 修改 `Caddyfile` 与 compose 端口映射，并同步 `.env` 中所有公开 URL |

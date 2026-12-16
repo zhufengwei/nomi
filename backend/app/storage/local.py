@@ -11,8 +11,12 @@ from app.storage.base import StoredObject
 class LocalPrivateStorage:
     """Private local filesystem storage with immutable keys and atomic publication."""
 
-    def __init__(self, root: str | Path) -> None:
+    def __init__(self, root: str | Path, *, read_only: bool = False) -> None:
         self.root = Path(root).expanduser().resolve()
+        if read_only:
+            if not self.root.is_dir():
+                raise FileNotFoundError("Private storage root does not exist")
+            return
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.root, 0o700)
 
