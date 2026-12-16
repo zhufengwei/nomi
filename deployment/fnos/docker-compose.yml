@@ -182,6 +182,11 @@ services:
       TRUST_PROXY_HEADER: "1"
       NODE_ENV: production
       TZ: ${TZ:-Asia/Shanghai}
+    ports:
+      # 仅 NAS 本机回环：供 SSH 隧道执行一次性 provisioning / 故障排查；
+      # 浏览器只走 Caddy 8444/8445。不需要时可在 .env 中改绑定端口后移除。
+      - "127.0.0.1:${LOGTO_INTERNAL_PORT:-3301}:3001"
+      - "127.0.0.1:${LOGTO_INTERNAL_ADMIN_PORT:-3302}:3002"
     logging: *default-logging
 
   frontend:
