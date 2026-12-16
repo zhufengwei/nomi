@@ -64,9 +64,20 @@ const SEARCH_RESPONSE = {
   }],
   total: 1, limit: 20, offset: 0,
 };
+// 工厂档案页的「生产地点」列直接对 facilities 做 .map()，字段不能缺省；
+// 这里补齐列所需的最小字段，供 S12/S14 的「工厂档案可达」与桌面侧栏用例使用。
+// 这是修测试夹具，不是放宽产品断言，也不代表真实后端一定返回这些字段。
 const FACTORIES = { items: [
-  { factory_id: "fac-1", profile_name: "苏州一号工厂", relation_type: "owner", profile_status: "active" },
-  { factory_id: "fac-2", profile_name: "越南协作工厂", relation_type: "partner", profile_status: "active" },
+  {
+    factory_id: "fac-1", profile_name: "苏州一号工厂",
+    profile_description: "示例自有工厂", relation_type: "owner", facilities: [],
+    equipment_count: 0, capacity_record_count: 0, profile_status: "active",
+  },
+  {
+    factory_id: "fac-2", profile_name: "越南协作工厂",
+    profile_description: "示例合作工厂", relation_type: "partner", facilities: [],
+    equipment_count: 0, capacity_record_count: 0, profile_status: "active",
+  },
 ]};
 const PRODUCTS = { items: [{
   product_id: "prod-1",
@@ -255,6 +266,19 @@ const server = createServer(async (req, res) => {
   if (path === "/api/v1/auth/me") return json(res, 200, ACCOUNT);
   if (path === "/api/v1/workbench/organizations") return json(res, 200, ORGS);
   if (path === "/api/v1/workbench/factories") return json(res, 200, FACTORIES);
+  // 工作台概览页（首页）读取的汇总数据；缺了它首页会退化成错误页，
+  // S12 的「首页侧栏高度」与 S14b 的「工作台概览可达」都依赖真实汇总形状。
+  if (path === "/api/v1/workbench/summary") {
+    return json(res, 200, {
+      enterprise_name: "示例精密制造（苏州）有限公司",
+      product_count: 3,
+      factory_count: 1,
+      partner_count: 2,
+      incoming_request_count: 0,
+      sent_request_count: 0,
+      unread_conversation_count: 1,
+    });
+  }
 
   if (path === "/api/v1/workbench/product-categories") {
     /**
