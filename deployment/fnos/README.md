@@ -182,8 +182,24 @@ docker compose up -d logto frontend   # 重建容器以加载最终端点与 cli
     自助创建企业会被后端 403 `verified_email_required` 拒绝**；登录/只读工作台仍可用。
   - Custom JWT claims（`email`/`email_verified`/`name`）已由 provision 脚本写入，
     不要在控制台清除；`email_verified` 仅在用户主邮箱通过验证后为 `true`。
-- 首位平台管理员：普通注册后，由具备数据库访问权限的运维按
-  `docs/deployment` 中平台角色流程授予平台权限（不要在仓库/issue 记录密钥）。
+- 首位平台管理员：先在 `https://nas.local:8443` 正常注册并完成邮箱验证（至少登录一次，
+  使 `user_account` 行创建），然后由运维在 NAS 上执行线下受控 SQL
+  （`backend/scripts/bootstrap_platform_admin.sql`，要求目标与授权账号均为 active，
+  授予 `platform_admin` 并写入 `platform_access.bootstrap_platform_admin` 审计）：
+
+  ```bash
+  cd /vol2/nomi/deployment/fnos
+  docker compose exec -T postgres sh -c \
+    'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+    -v identity_provider=logto \
+    -v subject_id='<Logto 用户 sub>' \
+    -v assigned_by_id='<user_account.id>' \
+    < ../../backend/scripts/bootstrap_platform_admin.sql
+  ```
+
+  其中 `subject_id` 与 `user_account.id` 可由只读查询获得：
+  `SELECT id, subject_id, email FROM user_account WHERE email = '<管理员邮箱>';`。
+  迁移只创建平台角色/权限，不会自动给任何账号授权；之后可在 `/platform-admin` 使用。
 
 ## 6. 备份与恢复
 
