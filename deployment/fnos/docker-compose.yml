@@ -219,6 +219,8 @@ services:
       # 前端镜像需要仓库根的上下文；Dockerfile 放在本目录。
       context: ../..
       dockerfile: deployment/fnos/frontend.Dockerfile
+      args:
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
     restart: unless-stopped
     depends_on:
       api:

@@ -1,7 +1,12 @@
 # NOMI Next.js 前端（生产镜像）。构建上下文为仓库根目录。
 FROM node:22-alpine AS deps
 WORKDIR /app
-ENV NEXT_TELEMETRY_DISABLED=1
+ARG NPM_REGISTRY=https://registry.npmjs.org
+ENV NEXT_TELEMETRY_DISABLED=1 \
+    NPM_CONFIG_REGISTRY=${NPM_REGISTRY} \
+    NPM_CONFIG_FETCH_RETRIES=5 \
+    NPM_CONFIG_FETCH_RETRY_MINTIMEOUT=20000 \
+    NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT=120000
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 
