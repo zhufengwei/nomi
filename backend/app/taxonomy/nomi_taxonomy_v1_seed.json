@@ -1,0 +1,1561 @@
+{
+  "manifest_format_version": 1,
+  "taxonomy_version": "v1",
+  "scheme_code": "NOMI",
+  "scheme_version": "v1",
+  "approval": {
+    "issue": 7,
+    "decision": "Option A (NOMI internal taxonomy is the V1 source)",
+    "date": "2026-12-15",
+    "adjudication_comment_id": 7728348977,
+    "seed_manifest_comment_id": 7728354742
+  },
+  "source": {
+    "design_document": "docs/product/NOMI_PRODUCT_TAXONOMY_AND_ATTRIBUTE_MODEL_V1.md",
+    "design_branch": "design/nomi-product-taxonomy-attribute-model-v1",
+    "fixture": "frontend/src/lib/product-taxonomy.ts",
+    "fixture_test": "frontend/tests/product-taxonomy-spec.test.mts"
+  },
+  "rules": {
+    "top_level_sort_order": "N01..N18 receive 10, 20, ..., 180 in canonical family order.",
+    "child_sort_order": "Direct children of each parent are ordered by category_code ascending and receive 10, 20, 30, ...; sort_order is scoped to siblings, not global.",
+    "template_attribute_sort_order": "Attributes keep fixture/manifest order and receive 10, 20, 30, ... within each template.",
+    "option_sort_order": "Options keep fixture/manifest order and receive 10, 20, 30, ... within each attribute definition.",
+    "attribute_definition_code": "attribute_code is used as product_attribute_definition.attribute_code when all occurrences across the 11 templates share one signature (label, data_type, description, unit, options). Because product_attribute_definition.attribute_code is globally unique and option sets are template-specific, conflicting variants use <category_code lowercased with '-' -> '_'>_<attribute_code> (e.g. n06_02_01_material).",
+    "immutability": "Seeded rows are INSERT-only. Existing identical rows are skipped; existing rows with any differing field abort the run. No UPDATE, DELETE or TRUNCATE is issued."
+  },
+  "bounded_scope": {
+    "category_count": 58,
+    "top_level_count": 18,
+    "child_count": 40,
+    "attribute_template_count": 11,
+    "template_version": 1,
+    "pending_review_excluded": "N14 industrial turnover crate / material box placeholder has no code and is not seeded (PR #18 ruling C).",
+    "external_mappings": "none; GS1 GPC, UNSPSC and ETIM remain unmapped."
+  },
+  "categories": [
+    {
+      "category_code": "N01",
+      "category_name": "纺织与面料",
+      "english_key": "TEXTILE",
+      "parent_code": null,
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N02",
+      "category_name": "服装与服饰",
+      "english_key": "APPAREL",
+      "parent_code": null,
+      "description": null,
+      "is_active": true,
+      "sort_order": 20
+    },
+    {
+      "category_code": "N03",
+      "category_name": "鞋靴与箱包",
+      "english_key": "FOOTWEAR_BAGS",
+      "parent_code": null,
+      "description": null,
+      "is_active": true,
+      "sort_order": 30
+    },
+    {
+      "category_code": "N04",
+      "category_name": "家纺与家居纺织",
+      "english_key": "HOME_TEXTILE",
+      "parent_code": null,
+      "description": null,
+      "is_active": true,
+      "sort_order": 40
+    },
+    {
+      "category_code": "N05",
+      "category_name": "家具",
+      "english_key": "FURNITURE",
+      "parent_code": null,
+      "description": null,
+      "is_active": true,
+      "sort_order": 50
+    },
+    {
+      "category_code": "N06",
+      "category_name": "家居与收纳用品",
+      "english_key": "HOME_STORAGE",
+      "parent_code": null,
+      "description": null,
+      "is_active": true,
+      "sort_order": 60
+    },
+    {
+      "category_code": "N07",
+      "category_name": "厨房与餐饮用品",
+      "english_key": "KITCHEN",
+      "parent_code": null,
+      "description": null,
+      "is_active": true,
+      "sort_order": 70
+    },
+    {
+      "category_code": "N08",
+      "category_name": "塑料与橡胶制品",
+      "english_key": "PLASTICS",
+      "parent_code": null,
+      "description": null,
+      "is_active": true,
+      "sort_order": 80
+    },
+    {
+      "category_code": "N09",
+      "category_name": "金属与五金制品",
+      "english_key": "METALWORK",
+      "parent_code": null,
+      "description": null,
+      "is_active": true,
+      "sort_order": 90
+    },
+    {
+      "category_code": "N10",
+      "category_name": "机械与设备",
+      "english_key": "MACHINERY",
+      "parent_code": null,
+      "description": null,
+      "is_active": true,
+      "sort_order": 100
+    },
+    {
+      "category_code": "N11",
+      "category_name": "机械零部件",
+      "english_key": "MECHANICAL_PARTS",
+      "parent_code": null,
+      "description": null,
+      "is_active": true,
+      "sort_order": 110
+    },
+    {
+      "category_code": "N12",
+      "category_name": "电气与电子产品",
+      "english_key": "ELECTRICAL",
+      "parent_code": null,
+      "description": null,
+      "is_active": true,
+      "sort_order": 120
+    },
+    {
+      "category_code": "N13",
+      "category_name": "建筑与装饰材料",
+      "english_key": "BUILDING",
+      "parent_code": null,
+      "description": null,
+      "is_active": true,
+      "sort_order": 130
+    },
+    {
+      "category_code": "N14",
+      "category_name": "纸品与包装",
+      "english_key": "PACKAGING",
+      "parent_code": null,
+      "description": null,
+      "is_active": true,
+      "sort_order": 140
+    },
+    {
+      "category_code": "N15",
+      "category_name": "竹木藤与工艺制品",
+      "english_key": "BAMBOO_WOOD",
+      "parent_code": null,
+      "description": null,
+      "is_active": true,
+      "sort_order": 150
+    },
+    {
+      "category_code": "N16",
+      "category_name": "化工与材料",
+      "english_key": "CHEMICALS",
+      "parent_code": null,
+      "description": null,
+      "is_active": true,
+      "sort_order": 160
+    },
+    {
+      "category_code": "N17",
+      "category_name": "医疗与实验室用品",
+      "english_key": "MEDICAL_LAB",
+      "parent_code": null,
+      "description": null,
+      "is_active": true,
+      "sort_order": 170
+    },
+    {
+      "category_code": "N18",
+      "category_name": "运动、户外与休闲用品",
+      "english_key": "SPORTS_OUTDOOR",
+      "parent_code": null,
+      "description": null,
+      "is_active": true,
+      "sort_order": 180
+    },
+    {
+      "category_code": "N02-01",
+      "category_name": "上衣",
+      "english_key": null,
+      "parent_code": "N02",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N02-01-01",
+      "category_name": "T 恤",
+      "english_key": null,
+      "parent_code": "N02-01",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N02-01-02",
+      "category_name": "衬衫",
+      "english_key": null,
+      "parent_code": "N02-01",
+      "description": null,
+      "is_active": true,
+      "sort_order": 20
+    },
+    {
+      "category_code": "N02-02",
+      "category_name": "外套",
+      "english_key": null,
+      "parent_code": "N02",
+      "description": null,
+      "is_active": true,
+      "sort_order": 20
+    },
+    {
+      "category_code": "N02-02-01",
+      "category_name": "夹克",
+      "english_key": null,
+      "parent_code": "N02-02",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N02-03",
+      "category_name": "下装",
+      "english_key": null,
+      "parent_code": "N02",
+      "description": null,
+      "is_active": true,
+      "sort_order": 30
+    },
+    {
+      "category_code": "N02-03-01",
+      "category_name": "长裤",
+      "english_key": null,
+      "parent_code": "N02-03",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N05-01",
+      "category_name": "椅类",
+      "english_key": null,
+      "parent_code": "N05",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N05-01-01",
+      "category_name": "餐椅",
+      "english_key": null,
+      "parent_code": "N05-01",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N05-01-02",
+      "category_name": "办公椅",
+      "english_key": null,
+      "parent_code": "N05-01",
+      "description": null,
+      "is_active": true,
+      "sort_order": 20
+    },
+    {
+      "category_code": "N05-02",
+      "category_name": "桌类",
+      "english_key": null,
+      "parent_code": "N05",
+      "description": null,
+      "is_active": true,
+      "sort_order": 20
+    },
+    {
+      "category_code": "N06-01",
+      "category_name": "家居篮",
+      "english_key": null,
+      "parent_code": "N06",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N06-01-01",
+      "category_name": "藤编家居篮",
+      "english_key": null,
+      "parent_code": "N06-01",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N06-02",
+      "category_name": "洗衣收纳",
+      "english_key": null,
+      "parent_code": "N06",
+      "description": null,
+      "is_active": true,
+      "sort_order": 20
+    },
+    {
+      "category_code": "N06-02-01",
+      "category_name": "洗衣篮",
+      "english_key": null,
+      "parent_code": "N06-02",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N06-03",
+      "category_name": "储物容器",
+      "english_key": null,
+      "parent_code": "N06",
+      "description": null,
+      "is_active": true,
+      "sort_order": 30
+    },
+    {
+      "category_code": "N06-03-01",
+      "category_name": "储物箱",
+      "english_key": null,
+      "parent_code": "N06-03",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N06-03-02",
+      "category_name": "收纳盒",
+      "english_key": null,
+      "parent_code": "N06-03",
+      "description": null,
+      "is_active": true,
+      "sort_order": 20
+    },
+    {
+      "category_code": "N06-04",
+      "category_name": "购物收纳",
+      "english_key": null,
+      "parent_code": "N06",
+      "description": null,
+      "is_active": true,
+      "sort_order": 40
+    },
+    {
+      "category_code": "N06-04-01",
+      "category_name": "购物篮",
+      "english_key": null,
+      "parent_code": "N06-04",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N08-01",
+      "category_name": "日用塑料容器",
+      "english_key": null,
+      "parent_code": "N08",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N08-01-01",
+      "category_name": "塑料水桶",
+      "english_key": null,
+      "parent_code": "N08-01",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N08-02",
+      "category_name": "日用塑料配件",
+      "english_key": null,
+      "parent_code": "N08",
+      "description": null,
+      "is_active": true,
+      "sort_order": 20
+    },
+    {
+      "category_code": "N08-02-01",
+      "category_name": "塑料衣架",
+      "english_key": null,
+      "parent_code": "N08-02",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N09-01",
+      "category_name": "建筑与家具五金",
+      "english_key": null,
+      "parent_code": "N09",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N09-01-01",
+      "category_name": "金属合页（独立零售）",
+      "english_key": null,
+      "parent_code": "N09-01",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N09-02",
+      "category_name": "零售紧固件",
+      "english_key": null,
+      "parent_code": "N09",
+      "description": null,
+      "is_active": true,
+      "sort_order": 20
+    },
+    {
+      "category_code": "N09-02-01",
+      "category_name": "紧固件零售包",
+      "english_key": null,
+      "parent_code": "N09-02",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N10-01",
+      "category_name": "加工设备",
+      "english_key": null,
+      "parent_code": "N10",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N10-01-01",
+      "category_name": "数控加工设备",
+      "english_key": null,
+      "parent_code": "N10-01",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N11-01",
+      "category_name": "连接与固定件",
+      "english_key": null,
+      "parent_code": "N11",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N11-01-01",
+      "category_name": "卡扣",
+      "english_key": null,
+      "parent_code": "N11-01",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N11-02",
+      "category_name": "结构支撑件",
+      "english_key": null,
+      "parent_code": "N11",
+      "description": null,
+      "is_active": true,
+      "sort_order": 20
+    },
+    {
+      "category_code": "N11-02-01",
+      "category_name": "支架",
+      "english_key": null,
+      "parent_code": "N11-02",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N11-03",
+      "category_name": "传动件",
+      "english_key": null,
+      "parent_code": "N11",
+      "description": null,
+      "is_active": true,
+      "sort_order": 30
+    },
+    {
+      "category_code": "N11-03-01",
+      "category_name": "轴类零件",
+      "english_key": null,
+      "parent_code": "N11-03",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N11-04",
+      "category_name": "标准紧固件",
+      "english_key": null,
+      "parent_code": "N11",
+      "description": null,
+      "is_active": true,
+      "sort_order": 40
+    },
+    {
+      "category_code": "N11-04-01",
+      "category_name": "装配用标准紧固件",
+      "english_key": null,
+      "parent_code": "N11-04",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N15-01",
+      "category_name": "工艺摆件",
+      "english_key": null,
+      "parent_code": "N15",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    },
+    {
+      "category_code": "N15-01-01",
+      "category_name": "藤编摆件",
+      "english_key": null,
+      "parent_code": "N15-01",
+      "description": null,
+      "is_active": true,
+      "sort_order": 10
+    }
+  ],
+  "attribute_templates": [
+    {
+      "category_code": "N02-01-01",
+      "template_version": 1,
+      "attributes": [
+        {
+          "attribute_code": "fabric_composition",
+          "definition_code": "fabric_composition",
+          "label": "面料成分",
+          "data_type": "text",
+          "required": true,
+          "unit": null,
+          "description": "企业原始填写，如 100% 棉、60% 棉 40% 涤纶",
+          "options": []
+        },
+        {
+          "attribute_code": "fabric_type",
+          "definition_code": "fabric_type",
+          "label": "面料类型",
+          "data_type": "single_select",
+          "required": true,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "knitted",
+              "label": "针织"
+            },
+            {
+              "value": "woven",
+              "label": "梭织"
+            },
+            {
+              "value": "other",
+              "label": "其他"
+            }
+          ]
+        },
+        {
+          "attribute_code": "fabric_weight",
+          "definition_code": "fabric_weight",
+          "label": "克重",
+          "data_type": "measurement",
+          "required": false,
+          "unit": "g/m²",
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "fit",
+          "definition_code": "fit",
+          "label": "版型",
+          "data_type": "single_select",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "slim",
+              "label": "修身"
+            },
+            {
+              "value": "regular",
+              "label": "常规"
+            },
+            {
+              "value": "loose",
+              "label": "宽松"
+            }
+          ]
+        },
+        {
+          "attribute_code": "neckline",
+          "definition_code": "neckline",
+          "label": "领型",
+          "data_type": "single_select",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "crew",
+              "label": "圆领"
+            },
+            {
+              "value": "lapel",
+              "label": "翻领"
+            },
+            {
+              "value": "other",
+              "label": "其他"
+            }
+          ]
+        },
+        {
+          "attribute_code": "audience",
+          "definition_code": "audience",
+          "label": "适用人群",
+          "data_type": "multi_select",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "men",
+              "label": "男"
+            },
+            {
+              "value": "women",
+              "label": "女"
+            },
+            {
+              "value": "unisex",
+              "label": "中性"
+            },
+            {
+              "value": "kids",
+              "label": "儿童"
+            }
+          ]
+        },
+        {
+          "attribute_code": "season",
+          "definition_code": "season",
+          "label": "季节",
+          "data_type": "multi_select",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "spring",
+              "label": "春"
+            },
+            {
+              "value": "summer",
+              "label": "夏"
+            },
+            {
+              "value": "autumn",
+              "label": "秋"
+            },
+            {
+              "value": "winter",
+              "label": "冬"
+            }
+          ]
+        },
+        {
+          "attribute_code": "size_system",
+          "definition_code": "size_system",
+          "label": "尺码体系",
+          "data_type": "single_select",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "cn",
+              "label": "中国码"
+            },
+            {
+              "value": "eu",
+              "label": "欧码"
+            },
+            {
+              "value": "us",
+              "label": "美码"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "category_code": "N06-02-01",
+      "template_version": 1,
+      "attributes": [
+        {
+          "attribute_code": "material",
+          "definition_code": "n06_02_01_material",
+          "label": "材料",
+          "data_type": "single_select",
+          "required": true,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "pp",
+              "label": "PP"
+            },
+            {
+              "value": "pe",
+              "label": "PE"
+            },
+            {
+              "value": "rattan",
+              "label": "藤"
+            },
+            {
+              "value": "bamboo",
+              "label": "竹"
+            },
+            {
+              "value": "metal",
+              "label": "金属"
+            },
+            {
+              "value": "other",
+              "label": "其他"
+            }
+          ]
+        },
+        {
+          "attribute_code": "forming",
+          "definition_code": "n06_02_01_forming",
+          "label": "成型方式",
+          "data_type": "single_select",
+          "required": true,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "injection",
+              "label": "注塑"
+            },
+            {
+              "value": "weaving",
+              "label": "编织"
+            },
+            {
+              "value": "welding",
+              "label": "焊接"
+            },
+            {
+              "value": "other",
+              "label": "其他"
+            }
+          ]
+        },
+        {
+          "attribute_code": "structure",
+          "definition_code": "n06_02_01_structure",
+          "label": "结构",
+          "data_type": "single_select",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "with_lid",
+              "label": "有盖"
+            },
+            {
+              "value": "no_lid",
+              "label": "无盖"
+            },
+            {
+              "value": "foldable",
+              "label": "可折叠"
+            }
+          ]
+        },
+        {
+          "attribute_code": "volume",
+          "definition_code": "volume",
+          "label": "容量",
+          "data_type": "measurement",
+          "required": false,
+          "unit": "L",
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "load_bearing",
+          "definition_code": "load_bearing",
+          "label": "承重",
+          "data_type": "measurement",
+          "required": false,
+          "unit": "kg",
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "stackable",
+          "definition_code": "stackable",
+          "label": "可叠放",
+          "data_type": "boolean",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "usage_env",
+          "definition_code": "usage_env",
+          "label": "使用环境",
+          "data_type": "single_select",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "indoor",
+              "label": "室内"
+            },
+            {
+              "value": "outdoor",
+              "label": "室外"
+            },
+            {
+              "value": "both",
+              "label": "室内外"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "category_code": "N06-01-01",
+      "template_version": 1,
+      "attributes": [
+        {
+          "attribute_code": "material",
+          "definition_code": "n06_01_01_material",
+          "label": "材料",
+          "data_type": "single_select",
+          "required": true,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "rattan",
+              "label": "藤"
+            },
+            {
+              "value": "bamboo",
+              "label": "竹"
+            },
+            {
+              "value": "mixed",
+              "label": "混编"
+            }
+          ]
+        },
+        {
+          "attribute_code": "forming",
+          "definition_code": "n06_01_01_forming",
+          "label": "编织/成型方式",
+          "data_type": "single_select",
+          "required": true,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "hand_woven",
+              "label": "手工编织"
+            },
+            {
+              "value": "machine_woven",
+              "label": "机器编织"
+            }
+          ]
+        },
+        {
+          "attribute_code": "size",
+          "definition_code": "n06_01_01_size",
+          "label": "尺寸",
+          "data_type": "text",
+          "required": false,
+          "unit": null,
+          "description": "长×宽×高，保留企业原始写法",
+          "options": []
+        },
+        {
+          "attribute_code": "usage_env",
+          "definition_code": "usage_env",
+          "label": "使用环境",
+          "data_type": "single_select",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "indoor",
+              "label": "室内"
+            },
+            {
+              "value": "outdoor",
+              "label": "室外"
+            },
+            {
+              "value": "both",
+              "label": "室内外"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "category_code": "N05-01",
+      "template_version": 1,
+      "attributes": [
+        {
+          "attribute_code": "main_material",
+          "definition_code": "main_material",
+          "label": "主材质",
+          "data_type": "single_select",
+          "required": true,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "metal",
+              "label": "金属"
+            },
+            {
+              "value": "wood",
+              "label": "木质"
+            },
+            {
+              "value": "plastic",
+              "label": "塑料"
+            },
+            {
+              "value": "mixed",
+              "label": "混合"
+            }
+          ]
+        },
+        {
+          "attribute_code": "load_bearing",
+          "definition_code": "load_bearing",
+          "label": "承重",
+          "data_type": "measurement",
+          "required": false,
+          "unit": "kg",
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "disassemblable",
+          "definition_code": "disassemblable",
+          "label": "可拆装",
+          "data_type": "boolean",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": []
+        }
+      ]
+    },
+    {
+      "category_code": "N05-01-02",
+      "template_version": 1,
+      "attributes": [
+        {
+          "attribute_code": "main_material",
+          "definition_code": "main_material",
+          "label": "主材质",
+          "data_type": "single_select",
+          "required": true,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "metal",
+              "label": "金属"
+            },
+            {
+              "value": "wood",
+              "label": "木质"
+            },
+            {
+              "value": "plastic",
+              "label": "塑料"
+            },
+            {
+              "value": "mixed",
+              "label": "混合"
+            }
+          ]
+        },
+        {
+          "attribute_code": "surface",
+          "definition_code": "surface",
+          "label": "表面处理",
+          "data_type": "text",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "structure",
+          "definition_code": "n05_01_02_structure",
+          "label": "结构方式",
+          "data_type": "text",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "load_bearing",
+          "definition_code": "load_bearing",
+          "label": "承重",
+          "data_type": "measurement",
+          "required": false,
+          "unit": "kg",
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "disassemblable",
+          "definition_code": "disassemblable",
+          "label": "可拆装",
+          "data_type": "boolean",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "scene",
+          "definition_code": "scene",
+          "label": "使用场景",
+          "data_type": "multi_select",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "office",
+              "label": "办公"
+            },
+            {
+              "value": "home",
+              "label": "家用"
+            },
+            {
+              "value": "public",
+              "label": "公共空间"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "category_code": "N08-01-01",
+      "template_version": 1,
+      "attributes": [
+        {
+          "attribute_code": "material_grade",
+          "definition_code": "material_grade",
+          "label": "材料牌号",
+          "data_type": "text",
+          "required": true,
+          "unit": null,
+          "description": "如 PP-H、HDPE；材料是属性，不决定分类",
+          "options": []
+        },
+        {
+          "attribute_code": "forming",
+          "definition_code": "n08_01_01_forming",
+          "label": "成型方式",
+          "data_type": "single_select",
+          "required": true,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "injection",
+              "label": "注塑"
+            },
+            {
+              "value": "blow",
+              "label": "吹塑"
+            },
+            {
+              "value": "other",
+              "label": "其他"
+            }
+          ]
+        },
+        {
+          "attribute_code": "volume",
+          "definition_code": "volume",
+          "label": "容量",
+          "data_type": "measurement",
+          "required": false,
+          "unit": "L",
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "wall_thickness",
+          "definition_code": "wall_thickness",
+          "label": "壁厚",
+          "data_type": "measurement",
+          "required": false,
+          "unit": "mm",
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "heat_resistance",
+          "definition_code": "heat_resistance",
+          "label": "耐温",
+          "data_type": "measurement",
+          "required": false,
+          "unit": "°C",
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "color",
+          "definition_code": "color",
+          "label": "颜色",
+          "data_type": "text",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": []
+        }
+      ]
+    },
+    {
+      "category_code": "N09-01-01",
+      "template_version": 1,
+      "attributes": [
+        {
+          "attribute_code": "base_material",
+          "definition_code": "base_material",
+          "label": "基材",
+          "data_type": "text",
+          "required": true,
+          "unit": null,
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "surface",
+          "definition_code": "surface",
+          "label": "表面处理",
+          "data_type": "text",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "size",
+          "definition_code": "n09_01_01_size",
+          "label": "尺寸",
+          "data_type": "text",
+          "required": false,
+          "unit": null,
+          "description": "长×宽×高或规格型号，保留企业原始写法",
+          "options": []
+        },
+        {
+          "attribute_code": "tolerance",
+          "definition_code": "tolerance",
+          "label": "公差",
+          "data_type": "measurement",
+          "required": false,
+          "unit": "mm",
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "strength_grade",
+          "definition_code": "strength_grade",
+          "label": "强度等级",
+          "data_type": "text",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": []
+        }
+      ]
+    },
+    {
+      "category_code": "N11-01-01",
+      "template_version": 1,
+      "attributes": [
+        {
+          "attribute_code": "material",
+          "definition_code": "n11_01_01_material",
+          "label": "材料",
+          "data_type": "single_select",
+          "required": true,
+          "unit": null,
+          "description": "材料只作属性：PP/PA 不改变分类归属",
+          "options": [
+            {
+              "value": "pp",
+              "label": "PP"
+            },
+            {
+              "value": "pa",
+              "label": "PA"
+            },
+            {
+              "value": "pom",
+              "label": "POM"
+            },
+            {
+              "value": "other",
+              "label": "其他"
+            }
+          ]
+        },
+        {
+          "attribute_code": "forming",
+          "definition_code": "n11_01_01_forming",
+          "label": "成型工艺",
+          "data_type": "single_select",
+          "required": false,
+          "unit": null,
+          "description": "工艺只作属性，不形成分类节点",
+          "options": [
+            {
+              "value": "injection",
+              "label": "注塑"
+            },
+            {
+              "value": "machining",
+              "label": "机加工"
+            },
+            {
+              "value": "other",
+              "label": "其他"
+            }
+          ]
+        },
+        {
+          "attribute_code": "tolerance",
+          "definition_code": "tolerance",
+          "label": "公差",
+          "data_type": "measurement",
+          "required": false,
+          "unit": "mm",
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "color",
+          "definition_code": "color",
+          "label": "颜色",
+          "data_type": "text",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": []
+        }
+      ]
+    },
+    {
+      "category_code": "N11-02-01",
+      "template_version": 1,
+      "attributes": [
+        {
+          "attribute_code": "material",
+          "definition_code": "n11_02_01_material",
+          "label": "材料",
+          "data_type": "single_select",
+          "required": true,
+          "unit": null,
+          "description": "金属/塑料只作属性，不改变分类归属",
+          "options": [
+            {
+              "value": "steel",
+              "label": "钢"
+            },
+            {
+              "value": "stainless",
+              "label": "不锈钢"
+            },
+            {
+              "value": "aluminum",
+              "label": "铝"
+            },
+            {
+              "value": "plastic",
+              "label": "塑料"
+            }
+          ]
+        },
+        {
+          "attribute_code": "forming",
+          "definition_code": "n11_02_01_forming",
+          "label": "成型工艺",
+          "data_type": "single_select",
+          "required": false,
+          "unit": null,
+          "description": "冲压/焊接/机加工均为工艺属性",
+          "options": [
+            {
+              "value": "stamping",
+              "label": "冲压"
+            },
+            {
+              "value": "welding",
+              "label": "焊接"
+            },
+            {
+              "value": "machining",
+              "label": "机加工"
+            }
+          ]
+        },
+        {
+          "attribute_code": "surface",
+          "definition_code": "surface",
+          "label": "表面处理",
+          "data_type": "text",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "tolerance",
+          "definition_code": "tolerance",
+          "label": "公差",
+          "data_type": "measurement",
+          "required": false,
+          "unit": "mm",
+          "description": null,
+          "options": []
+        }
+      ]
+    },
+    {
+      "category_code": "N11-03-01",
+      "template_version": 1,
+      "attributes": [
+        {
+          "attribute_code": "material",
+          "definition_code": "n11_03_01_material",
+          "label": "材料",
+          "data_type": "single_select",
+          "required": true,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "steel",
+              "label": "钢"
+            },
+            {
+              "value": "stainless",
+              "label": "不锈钢"
+            },
+            {
+              "value": "aluminum",
+              "label": "铝"
+            }
+          ]
+        },
+        {
+          "attribute_code": "machining",
+          "definition_code": "machining",
+          "label": "加工工艺",
+          "data_type": "single_select",
+          "required": false,
+          "unit": null,
+          "description": "车削/磨削是工艺属性；加工服务本身不进入产品分类",
+          "options": [
+            {
+              "value": "turning",
+              "label": "车削"
+            },
+            {
+              "value": "milling",
+              "label": "铣削"
+            },
+            {
+              "value": "grinding",
+              "label": "磨削"
+            }
+          ]
+        },
+        {
+          "attribute_code": "diameter",
+          "definition_code": "diameter",
+          "label": "直径",
+          "data_type": "measurement",
+          "required": false,
+          "unit": "mm",
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "tolerance",
+          "definition_code": "tolerance",
+          "label": "公差",
+          "data_type": "measurement",
+          "required": false,
+          "unit": "mm",
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "hardness",
+          "definition_code": "hardness",
+          "label": "硬度",
+          "data_type": "text",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": []
+        }
+      ]
+    },
+    {
+      "category_code": "N10-01-01",
+      "template_version": 1,
+      "attributes": [
+        {
+          "attribute_code": "equipment_type",
+          "definition_code": "equipment_type",
+          "label": "设备类型",
+          "data_type": "text",
+          "required": true,
+          "unit": null,
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "workpiece",
+          "definition_code": "workpiece",
+          "label": "加工对象",
+          "data_type": "text",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "work_range",
+          "definition_code": "work_range",
+          "label": "加工范围",
+          "data_type": "text",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "power",
+          "definition_code": "power",
+          "label": "功率",
+          "data_type": "measurement",
+          "required": false,
+          "unit": "kW",
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "voltage",
+          "definition_code": "voltage",
+          "label": "电压",
+          "data_type": "measurement",
+          "required": false,
+          "unit": "V",
+          "description": null,
+          "options": []
+        },
+        {
+          "attribute_code": "control_mode",
+          "definition_code": "control_mode",
+          "label": "控制方式",
+          "data_type": "single_select",
+          "required": false,
+          "unit": null,
+          "description": null,
+          "options": [
+            {
+              "value": "cnc",
+              "label": "数控"
+            },
+            {
+              "value": "manual",
+              "label": "手动"
+            },
+            {
+              "value": "plc",
+              "label": "PLC"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "checksum": {
+    "algorithm": "sha256",
+    "canonicalization": "UTF-8 JSON of the manifest without the top-level 'checksum' key, sort_keys=True, ensure_ascii=False, separators=(',', ':')",
+    "value": "61bb2fc2e2d8902d1a90a9434d1fd4bbd119d8a554f09e3476b6f8e98391862e"
+  }
+}

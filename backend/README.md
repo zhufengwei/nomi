@@ -86,6 +86,12 @@ For an existing database, do not run the initial bootstrap SQL manually or blind
 
 Enterprise/factory/product/capacity information is enterprise-declared. API validation checks payload shape and completeness; it does not establish that a claim is true. Submission is not admission. NOMI does not perform third-party factory verification, certification, field inspection or product testing in Phase 1.
 
+## NOMI taxonomy v1 bounded seed (local/dev operator tooling)
+
+The bounded V1 taxonomy seed is a versioned manifest (`app/taxonomy/nomi_taxonomy_v1_seed.json`: 18 top-level + 40 child categories, 11 attribute templates) applied only through the operator CLI `scripts/seed_nomi_taxonomy_v1.py`. It is not an Alembic migration and never runs at application startup. Default mode is preview/dry-run and writes nothing; `--apply` performs INSERT-only writes in a single transaction and aborts on any conflicting existing row (no UPDATE/DELETE, no overwrite of published content). The manifest SHA-256 checksum is verified before any database access. Only `gnb_product_category`, `product_attribute_definition`, `product_attribute_option` and `product_category_attribute` are written; enterprise categories, product relations and product rows are never touched. **Local/dev databases only — never run against production or a shared database without separate approval.**
+
+Full rules (checksum/versioning, sort order, attribute definition scoping, conflict semantics, exit codes) are in `docs/product/NOMI_TAXONOMY_V1_SEED_OPERATOR_NOTES.md`.
+
 ## Platform operator bootstrap and offboarding
 
 The initial platform access manager is provisioned only through the controlled out-of-band SQL procedure in `backend/scripts/bootstrap_first_platform_operator.sql`, after the intended operator has completed verified OIDC login. The script refuses to proceed if the account is not uniquely active or an active platform role already exists. Never expose this operation as a public API.
@@ -111,7 +117,7 @@ The OIDC provider, issuer, audience, JWKS endpoint and production credentials ar
 
 ```powershell
 pytest -q
-ruff check app tests alembic
+ruff check app tests scripts alembic
 ```
 
 The migration branch's GitHub Actions backend job has passed Alembic `upgrade head`, 81 tests and Ruff. PostgreSQL 16 schema assertions and prototype contract tests also pass. This is CI evidence, not a production deployment or backup/restore drill.
