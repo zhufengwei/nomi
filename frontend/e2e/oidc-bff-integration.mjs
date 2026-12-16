@@ -1117,7 +1117,7 @@ function latestUploadedVersion(filename) {
     LEFT JOIN file_asset_version_scan_state ss
       ON ss.file_asset_version_id = fav.id
     LEFT JOIN LATERAL (
-      SELECT a.attachment_status
+      SELECT a.attachment_status, a.scan_status
       FROM supplier_application_attachment a
       WHERE a.file_asset_version_id = fav.id
         AND a.deleted_at IS NULL
