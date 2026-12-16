@@ -172,7 +172,7 @@ PR #6 叠加在 PR #2 之上，因此运行代码 = PR #6 HEAD `569ea27`。本�
 | 真实浏览器 E2E | **NOT RUN** | 本轮为源码静态审计，未启动前端/后端，未执行 Playwright 或手工浏览器验收 |
 | 生产 OIDC | **未配置** | `config.py:18-21` 的 issuer/audience/JWKS 为空；登录页对 `oidc_not_configured` 有提示（`login/page.tsx`） |
 | 对象存储 | **未接入** | 使用本地私有目录 `private_storage_root`（`config.py:22`）与 `storage/local.py`；无 S3/OSS provider |
-| 扫描器与 worker | **NOT IMPLEMENTED** | 默认 `UnavailableMalwareScanner`（`storage/scanning.py:31`）；`docker-compose.yml` 无 worker 服务；scanner callback 仅入站接口 |
+| 扫描器与 worker | **已实现可选组件，未在真实环境部署验证** | `backend/app/storage/clamav.py`（ClamAV TCP zINSTREAM 适配器）与 `scanner_worker.py`（受控队列 + 签名回调 + 有界重试）已实现；fnOS compose 增加默认不启用的 `scanner` profile；API 默认仍 `UnavailableMalwareScanner`，未配置/启用时 fail-closed |
 | 数据库迁移 / PG16 测试 | **本地隔离库已验证（非生产）** | V2.1 在隔离 PG16 测试库执行迁移 0031 upgrade/downgrade 与 `tests/test_upload_lifecycle.py`；未在真实部署执行迁移 |
 | 平台后台权限实配 | **未验证** | 仅有 `require_platform_permission` 代码路径；未在真实身份环境验证 |
 | 线索/采购/目录/审计检索/统计 | **未实现** | 见 §2.1、§4；不能按页面原型或相邻消息类型推断已实现 |

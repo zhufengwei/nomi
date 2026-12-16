@@ -295,29 +295,48 @@ JPEG/PNG 且不得传 `step_code`；`enterprise_file` 不得传产品/型号/规
 
 ## 7. 部署：scanner/provider/dispatcher 与 fail-closed
 
-当前 `deployment/fnos/docker-compose.yml`：
+`deployment/fnos/docker-compose.yml`：
 
-- 只有 API、frontend、Caddy、Logto、PostgreSQL 等基础服务，**没有独立 scanner/dispatcher
-  worker 服务**；`backend/app/storage/scanning.py` 默认扫描器仍为
-  `UnavailableMalwareScanner`（fail-closed）。
+- 默认服务只包含 API、frontend、Caddy、Logto、PostgreSQL；`backend/app/storage/scanning.py`
+  默认 API 扫描器仍为 `UnavailableMalwareScanner`（fail-closed）。
+- 新增可选 `scanner` profile（默认不启动）：
+  - `clamav`：ClamAV `clamd`（仅 Docker 内网 TCP 3310，不发布宿主机端口；病毒库卷
+    `nomi_clamav_data`；镜像由 `CLAMAV_IMAGE` 指定，示例默认 `clamav/clamav:stable`，
+    生产前需固定已验证 tag/digest）；
+  - `scanner-worker`：`python -m app.storage.scanner_worker`，使用 `nomi_runtime` DB
+    角色（只调用已授权的受控函数与 SELECT），只读挂载 `data/uploads`。
+- 实现模块：`backend/app/storage/clamav.py`（zINSTREAM 流式扫描并同步计算 SHA-256，
+  仅 clamd `OK` 且摘要匹配才返回 clean；超时/连接/协议/超长/摘要不符均非 clean）与
+  `backend/app/storage/scanner_worker.py`（领取租约任务 → 读取版本对象/校验元数据 →
+  ClamAV 扫描 → 签名回调；回调投递失败经 `release_scan_job_dispatch_failure` 有界重试；
+  不直接写状态表）。
 - 环境变量：
   - `SUPPLIER_SCANNER_PROVIDER_ID`：留空或设为 `unavailable` 表示没有真实扫描器；
     此时上传/旧附件上传都不会创建 scan job，canonical 状态保持 `pending/unavailable`，
     所有绑定/下载被拒绝。非空值表示期望的 provider 标识（必须与回调路径 provider 一致）。
   - `SUPPLIER_SCANNER_WEBHOOK_SECRET`：回调 HMAC 密钥，至少 32 字节；未配置或过短时
     回调路由返回 404（视为未配置），不得伪造回调。
+  - `SUPPLIER_SCANNER_CALLBACK_BASE_URL`：worker 回调根地址（compose 内默认
+    `http://api:8000/api/v1/internal/scanner`）。
+  - `SUPPLIER_SCANNER_CLAMAV_HOST` / `SUPPLIER_SCANNER_CLAMAV_PORT` /
+    `SUPPLIER_SCANNER_CLAMAV_TIMEOUT_SECONDS`：clamd 内网连接与扫描超时。
+  - `SUPPLIER_SCANNER_CALLBACK_TIMEOUT_SECONDS`、`SUPPLIER_SCANNER_WORKER_BATCH_SIZE`
+    （默认 1）、`SUPPLIER_SCANNER_WORKER_LEASE_SECONDS`、
+    `SUPPLIER_SCANNER_WORKER_MAX_DISPATCH_ATTEMPTS`、
+    `SUPPLIER_SCANNER_WORKER_POLL_INTERVAL_SECONDS`；worker 启动时校验租约覆盖
+    `batch_size × (clamav_timeout + callback_timeout) + 15s`，否则拒绝启动。
   - `SUPPLIER_UPLOAD_INTENT_TTL_SECONDS`：通用会话与旧上传意图有效期（默认 600s，60–1800）。
-- 启用真实扫描需要部署额外的受控 dispatcher/worker（不在本仓库 compose 内）：
-  1. 配置可信 provider id 与 ≥32 字节 webhook secret；
-  2. worker 以受控 DB 角色通过 `claim_scan_jobs` 领取租约任务（支持 `attachment_id IS NULL`
-     的版本任务），从私有存储读取版本对象并扫描；
-  3. 以签名回调 `POST /api/v1/internal/scanner/{provider_id}/callback` 提交
-     `clean`/`malicious`/`error` 判定；派发失败调用
-     `release_scan_job_dispatch_failure` 做有界重试；
-  4. 验证回调后列表/详情状态与受控读取。
-- `backend/scripts/dispatch_browser_e2e_scan.py` 是**仅测试**脚本：要求
-  `NOMI_E2E_SCANNER_TEST_ONLY=1`、限制 loopback DB/回调地址，禁止用于生产。
-- 未接入真实扫描器前：部署保持 fail-closed，不能声称上传/扫描/产品图片生产可用。
+- 启用真实扫描（需运维明确授权；本分支未在 NAS/真实 ClamAV 环境部署验证）：
+  1. 配置可信 provider id、≥32 字节 webhook secret 与可选 ClamAV 参数；
+  2. 运行 `docker compose --profile scanner up -d --build clamav scanner-worker`；
+  3. 检查 worker 日志与 clamd 健康后，验证 scan job 被领取并完成签名回调；任何失败
+     保持非 clean / fail-closed。
+- 未配置或未启动 scanner profile 时：部署保持 fail-closed，不能声称上传/扫描/产品图片
+  生产可用。`backend/scripts/dispatch_browser_e2e_scan.py` 仍是**仅测试**脚本（要求
+  `NOMI_E2E_SCANNER_TEST_ONLY=1`、限制 loopback DB/回调地址），禁止用于生产。
+- 测试：`backend/tests/test_clamav_scanner.py` 与 `backend/tests/test_scanner_worker.py`
+  使用回环 fake clamd + 隔离 PG16 + 真实 FastAPI 回调路由验证 clean/malicious/error、
+  摘要/对象缺失、回调失败有界重试与 legacy 附件任务；未使用真实病毒库/未在 NAS 运行。
 
 ## 8. 迁移、恢复与回滚
 
