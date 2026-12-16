@@ -76,10 +76,10 @@ jobs:
           heads="$(alembic heads)"
           echo "$heads"
           test "$(echo "$heads" | grep -c '(head)')" = "1"
-          echo "$heads" | grep -q '^0030_self_service_enterprise '
+          echo "$heads" | grep -q '^0031_enterprise_upload_lifecycle '
           psql "$PSQL_URL" -v ON_ERROR_STOP=1 -Atc \
-            "SELECT version_num FROM alembic_version" | grep -qx '0030_self_service_enterprise'
-          test "$(psql "$PSQL_URL" -Atc "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('enterprise_registration','enterprise_ownership_claim')")" = "2"
+            "SELECT version_num FROM alembic_version" | grep -qx '0031_enterprise_upload_lifecycle'
+          test "$(psql "$PSQL_URL" -Atc "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('enterprise_registration','enterprise_ownership_claim','upload_session','file_asset_version_scan_state')")" = "4"
       - name: Seed isolated platform-auth E2E fixtures
         working-directory: backend
         env:

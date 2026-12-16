@@ -822,6 +822,13 @@ def test_generic_product_image_upload_scan_bind_read_and_cross_tenant_denials(en
     )
     assert images.status_code == 200, images.text
     assert [item["image_id"] for item in images.json()["items"]] == [image_id]
+    product_detail = env.client.get(
+        f"/api/v1/workbench/products/{product_id}",
+        params={"enterprise_id": str(enterprise_id)},
+        headers=viewer["headers"],
+    )
+    assert product_detail.status_code == 200, product_detail.text
+    assert [item["image_id"] for item in product_detail.json()["images"]] == [image_id]
     image_content = env.client.get(
         f"/api/v1/workbench/products/{product_id}/images/{image_id}/content",
         params={"enterprise_id": str(enterprise_id)},

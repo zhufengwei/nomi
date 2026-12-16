@@ -441,7 +441,7 @@ async def get_product(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    await _membership_role(session, account["id"], enterprise_id)
+    role = await _membership_role(session, account["id"], enterprise_id)
     product_result = await session.execute(
         text(
             """
@@ -599,21 +599,67 @@ async def get_product(
               AND pi.enterprise_id = :enterprise_id
               AND fa.ownership_scope = 'enterprise_owned'
               AND fa.archived_at IS NULL
-              AND EXISTS (
-                  SELECT 1
-                  FROM supplier_application_attachment a
-                  JOIN supplier_application sa ON sa.id = a.application_id
-                  WHERE a.file_asset_id = fa.id
-                    AND a.file_asset_version_id = fav.id
-                    AND sa.enterprise_id = :enterprise_id
-                    AND a.attachment_status = 'available'
-                    AND a.scan_status = 'clean'
-                    AND a.deleted_at IS NULL
+              AND (CAST(:is_manager AS boolean) OR fa.visibility <> 'restricted')
+              AND (
+                  EXISTS (
+                      SELECT 1 FROM file_asset_version_scan_state ss
+                      WHERE ss.file_asset_version_id = fav.id
+                        AND ss.scan_status = 'clean'
+                        AND ss.availability_status = 'available'
+                        AND COALESCE(
+                            fav.detected_mime_type,
+                            (SELECT a.detected_mime_type
+                             FROM supplier_application_attachment a
+                             WHERE a.file_asset_id = fa.id
+                               AND a.file_asset_version_id = fav.id
+                               AND a.deleted_at IS NULL
+                             ORDER BY a.created_at DESC, a.id DESC
+                             LIMIT 1)
+                        ) IN ('image/jpeg', 'image/png')
+                  )
+                  OR (
+                      NOT EXISTS (
+                          SELECT 1 FROM file_asset_version_scan_state ss
+                          WHERE ss.file_asset_version_id = fav.id
+                      )
+                      AND EXISTS (
+                          SELECT 1
+                          FROM supplier_application_attachment a
+                          JOIN supplier_application sa ON sa.id = a.application_id
+                          WHERE a.file_asset_id = fa.id
+                            AND a.file_asset_version_id = fav.id
+                            AND sa.enterprise_id = :enterprise_id
+                            AND a.attachment_status = 'available'
+                            AND a.scan_status = 'clean'
+                            AND a.deleted_at IS NULL
+                            AND a.detected_mime_type IN ('image/jpeg', 'image/png')
+                      )
+                  )
+              )
+              AND (
+                  fa.owner_enterprise_id = :enterprise_id
+                  OR (
+                      fa.owner_enterprise_id IS NULL
+                      AND EXISTS (
+                          SELECT 1
+                          FROM supplier_application_attachment owner_attachment
+                          JOIN supplier_application owner_application
+                            ON owner_application.id = owner_attachment.application_id
+                          WHERE owner_attachment.file_asset_id = fa.id
+                            AND owner_attachment.file_asset_version_id = fav.id
+                            AND owner_application.enterprise_id = :enterprise_id
+                            AND owner_attachment.deleted_at IS NULL
+                      )
+                  )
               )
             ORDER BY pi.sort_order, pi.created_at
             """
         ),
-        {"product_id": product_id, "enterprise_id": enterprise_id},
+        {
+            "product_id": product_id,
+            "enterprise_id": enterprise_id,
+            "is_manager": role in {"owner", "admin"},
+        },
     )
     data["images"] = [dict(row) for row in images.mappings().all()]
     return data
