@@ -1,0 +1,2 @@
+psql:/tmp/t9.sql:4: ERROR:  active writer membership required for the session enterprise
+CONTEXT:  PL/pgSQL function nomi_complete_upload_session(text,uuid,text,text,bigint,text,text) line 73 at RAISE

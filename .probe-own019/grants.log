@@ -1,0 +1,9 @@
+psql:/tmp/grants.sql:45: WARNING:  no privileges were granted for "public"
+GRANT
+GRANT
+REVOKE
+GRANT
+DO
+DO
+DO
+DO

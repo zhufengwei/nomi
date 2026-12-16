@@ -1,0 +1,47 @@
+== invite user2
+psql:/tmp/writers.sql:2: ERROR:  permission denied for function nomi_assert_enterprise_owner
+CONTEXT:  SQL statement "SELECT nomi_assert_enterprise_owner(NEW.enterprise_id)"
+PL/pgSQL function nomi_guard_enterprise_owner() line 12 at PERFORM
+psql:/tmp/writers.sql:3: ERROR:  syntax error at or near ":"
+LINE 1: SELECT :'inv' AS invited_id;
+               ^
+== duplicate invite
+psql:/tmp/writers.sql:5: ERROR:  permission denied for function nomi_assert_enterprise_owner
+CONTEXT:  SQL statement "SELECT nomi_assert_enterprise_owner(NEW.enterprise_id)"
+PL/pgSQL function nomi_guard_enterprise_owner() line 12 at PERFORM
+== revoke invitation
+== invite again then decline
+psql:/tmp/writers.sql:7: ERROR:  syntax error at or near ":"
+LINE 1: SELECT nomi_revoke_membership_invitation(:'inv','22222222-22...
+                                                 ^
+psql:/tmp/writers.sql:9: ERROR:  permission denied for function nomi_assert_enterprise_owner
+CONTEXT:  SQL statement "SELECT nomi_assert_enterprise_owner(NEW.enterprise_id)"
+PL/pgSQL function nomi_guard_enterprise_owner() line 12 at PERFORM
+psql:/tmp/writers.sql:10: ERROR:  syntax error at or near ":"
+LINE 1: SELECT nomi_respond_membership_invitation(:'inv2','11111111-...
+                                                  ^
+== invite third then accept
+psql:/tmp/writers.sql:12: ERROR:  permission denied for function nomi_assert_enterprise_owner
+CONTEXT:  SQL statement "SELECT nomi_assert_enterprise_owner(NEW.enterprise_id)"
+PL/pgSQL function nomi_guard_enterprise_owner() line 12 at PERFORM
+psql:/tmp/writers.sql:13: ERROR:  syntax error at or near ":"
+LINE 1: SELECT nomi_respond_membership_invitation(:'inv3','11111111-...
+                                                  ^
+== update accepted member to viewer
+== admin self-promote
+psql:/tmp/writers.sql:15: ERROR:  syntax error at or near ":"
+LINE 1: SELECT nomi_update_enterprise_member(:'inv3','22222222-2222-...
+                                             ^
+== admin invites admin
+psql:/tmp/writers.sql:17: ERROR:  admins cannot change their own membership
+CONTEXT:  PL/pgSQL function nomi_update_enterprise_member(uuid,uuid,uuid,character varying,character varying) line 42 at RAISE
+psql:/tmp/writers.sql:19: ERROR:  only an owner may invite an admin
+CONTEXT:  PL/pgSQL function nomi_invite_enterprise_member(uuid,uuid,uuid,character varying) line 26 at RAISE
+== cross-tenant invite
+psql:/tmp/writers.sql:21: ERROR:  enterprise owner or admin required
+CONTEXT:  PL/pgSQL function nomi_invite_enterprise_member(uuid,uuid,uuid,character varying) line 23 at RAISE
+== events
+ action | count 
+--------+-------
+(0 rows)
+

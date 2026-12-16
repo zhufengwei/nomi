@@ -1,0 +1,8 @@
+           step            
+---------------------------
+ revoke unconsumed session
+(1 row)
+
+UPDATE 1
+psql:/tmp/t11.sql:7: ERROR:  upload session revoked
+CONTEXT:  PL/pgSQL function nomi_complete_upload_session(text,uuid,text,text,bigint,text,text) line 50 at RAISE

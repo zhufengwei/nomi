@@ -1,0 +1,15 @@
+== demote second owner (allowed)
+    nomi_update_enterprise_member     
+--------------------------------------
+ 33333333-3333-4333-8333-333333333335
+(1 row)
+
+== demote last owner (must fail)
+psql:/tmp/last.sql:4: ERROR:  the last active owner cannot be removed or demoted
+CONTEXT:  PL/pgSQL function nomi_update_enterprise_member(uuid,uuid,uuid,character varying,character varying) line 68 at RAISE
+== owners active
+ count 
+-------
+     1
+(1 row)
+

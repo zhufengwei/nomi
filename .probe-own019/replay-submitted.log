@@ -1,0 +1,6 @@
+== applicant replay after submit
+== enterprise application replay after submit
+psql:/tmp/rs.sql:4: ERROR:  application is no longer editable
+CONTEXT:  PL/pgSQL function nomi_complete_upload_session(text,uuid,text,text,bigint,text,text) line 103 at RAISE
+psql:/tmp/rs.sql:8: ERROR:  application is no longer editable
+CONTEXT:  PL/pgSQL function nomi_complete_upload_session(text,uuid,text,text,bigint,text,text) line 103 at RAISE

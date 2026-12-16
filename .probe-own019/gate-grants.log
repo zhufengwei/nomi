@@ -1,0 +1,11 @@
+psql:/tmp/grants-new.sql:45: WARNING:  no privileges were granted for "public"
+GRANT
+GRANT
+REVOKE
+GRANT
+CREATE FUNCTION
+REVOKE
+DO
+DO
+DO
+DO

@@ -1,0 +1,16 @@
+== runtime INSERT membership
+psql:/tmp/neg.sql:3: ERROR:  permission denied for table enterprise_membership
+== runtime UPDATE role
+psql:/tmp/neg.sql:5: ERROR:  permission denied for table enterprise_membership
+== runtime UPDATE column status
+psql:/tmp/neg.sql:7: ERROR:  permission denied for table enterprise_membership
+== runtime DELETE membership
+psql:/tmp/neg.sql:9: ERROR:  permission denied for table enterprise_membership
+== runtime INSERT event
+psql:/tmp/neg.sql:12: ERROR:  permission denied for table enterprise_membership_event
+== runtime SELECT membership (allowed)
+ count 
+-------
+     4
+(1 row)
+

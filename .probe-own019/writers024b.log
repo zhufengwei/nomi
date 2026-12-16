@@ -1,0 +1,52 @@
+== invite user2
+              invited_id              
+--------------------------------------
+ 8b90dc4e-b449-4ac9-85db-90dd8f5b2e70
+(1 row)
+
+== duplicate invite
+psql:/tmp/writers.sql:5: ERROR:  membership is already active or invited
+CONTEXT:  PL/pgSQL function nomi_invite_enterprise_member(uuid,uuid,uuid,character varying) line 40 at RAISE
+== revoke invitation
+  nomi_revoke_membership_invitation   
+--------------------------------------
+ 8b90dc4e-b449-4ac9-85db-90dd8f5b2e70
+(1 row)
+
+== invite again then decline
+ nomi_respond_membership_invitation 
+------------------------------------
+ revoked
+(1 row)
+
+== invite third then accept
+ nomi_respond_membership_invitation 
+------------------------------------
+ active
+(1 row)
+
+== update accepted member to viewer
+    nomi_update_enterprise_member     
+--------------------------------------
+ 1c3608f3-5823-4b0d-8b28-df1586698297
+(1 row)
+
+== admin self-promote
+psql:/tmp/writers.sql:17: ERROR:  admins cannot change their own membership
+CONTEXT:  PL/pgSQL function nomi_update_enterprise_member(uuid,uuid,uuid,character varying,character varying) line 42 at RAISE
+== admin invites admin
+psql:/tmp/writers.sql:19: ERROR:  only an owner may invite an admin
+CONTEXT:  PL/pgSQL function nomi_invite_enterprise_member(uuid,uuid,uuid,character varying) line 26 at RAISE
+== cross-tenant invite
+== events
+psql:/tmp/writers.sql:21: ERROR:  enterprise owner or admin required
+CONTEXT:  PL/pgSQL function nomi_invite_enterprise_member(uuid,uuid,uuid,character varying) line 23 at RAISE
+    action    | count 
+--------------+-------
+ accepted     |     1
+ declined     |     1
+ invited      |     3
+ revoked      |     1
+ role_changed |     1
+(5 rows)
+

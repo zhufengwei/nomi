@@ -1,0 +1,34 @@
+== scenario full-set
+grant rc=0
+priv: t|f|f|f|f|f
+== helper
+t
+== scenario missing nomi_invite_enterprise_member(uuid, uuid, uuid, varchar)
+grant rc=0
+priv: t|t|t|t|t|t
+complete: f
+== scenario missing nomi_respond_membership_invitation(uuid, uuid, boolean)
+grant rc=0
+priv: t|t|t|t|t|t
+complete: f
+== scenario missing nomi_revoke_membership_invitation(uuid, uuid, uuid)
+grant rc=0
+priv: t|t|t|t|t|t
+complete: f
+== scenario missing nomi_update_enterprise_member(uuid, uuid, uuid, varchar, varchar)
+grant rc=0
+priv: t|t|t|t|t|t
+complete: f
+== scenario signature drift
+grant rc=0
+priv: t|t|t|t|t|t
+complete: f
+== scenario restored full-set
+grant rc=0
+priv: t|f|f|f|f|f
+== scenario idempotent rerun
+grant rc=0
+grant rc=0
+priv: t|f|f|f|f|f
+== scenario missing event table not required, helper only checks four writers
+t

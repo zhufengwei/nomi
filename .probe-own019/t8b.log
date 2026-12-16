@@ -1,0 +1,3 @@
+SET
+psql:/tmp/t7b.sql:3: ERROR:  canceling statement due to lock timeout
+CONTEXT:  while updating tuple (0,2) in relation "enterprise_membership"

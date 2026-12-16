@@ -1,0 +1,2 @@
+psql:/tmp/t3.sql:4: ERROR:  upload session expired
+CONTEXT:  PL/pgSQL function nomi_complete_upload_session(text,uuid,text,text,bigint,text,text) line 53 at RAISE

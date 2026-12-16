@@ -1,0 +1,2 @@
+psql:/tmp/t9b.sql:13: ERROR:  upload session requires an active writer membership for the session enterprise
+CONTEXT:  PL/pgSQL function nomi_guard_upload_session() line 88 at RAISE

@@ -1,0 +1,182 @@
+DO
+DO
+DO
+DO
+DO
+DO
+DO
+DO
+DO
+DO
+DO
+DO
+CREATE TABLE
+CREATE INDEX
+CREATE INDEX
+ALTER TABLE
+ALTER TABLE
+CREATE INDEX
+ALTER TABLE
+ALTER TABLE
+CREATE TABLE
+CREATE INDEX
+ALTER TABLE
+ALTER TABLE
+CREATE INDEX
+COMMENT
+ALTER TABLE
+ALTER TABLE
+CREATE TABLE
+CREATE INDEX
+CREATE TABLE
+CREATE INDEX
+CREATE TABLE
+CREATE INDEX
+ALTER TABLE
+ALTER TABLE
+CREATE INDEX
+CREATE INDEX
+CREATE INDEX
+UPDATE 0
+ALTER TABLE
+ALTER TABLE
+UPDATE 0
+INSERT 0 0
+CREATE FUNCTION
+CREATE TRIGGER
+CREATE FUNCTION
+CREATE TRIGGER
+CREATE FUNCTION
+CREATE TRIGGER
+CREATE FUNCTION
+CREATE TRIGGER
+CREATE FUNCTION
+CREATE TRIGGER
+CREATE FUNCTION
+ALTER FUNCTION
+REVOKE
+GRANT
+CREATE FUNCTION
+CREATE TRIGGER
+CREATE FUNCTION
+ALTER FUNCTION
+REVOKE
+GRANT
+CREATE FUNCTION
+CREATE TRIGGER
+CREATE FUNCTION
+CREATE TRIGGER
+CREATE FUNCTION
+ALTER FUNCTION
+REVOKE
+GRANT
+CREATE FUNCTION
+ALTER FUNCTION
+REVOKE
+GRANT
+CREATE FUNCTION
+ALTER FUNCTION
+REVOKE
+GRANT
+CREATE FUNCTION
+CREATE VIEW
+CREATE FUNCTION
+ALTER FUNCTION
+REVOKE
+CREATE FUNCTION
+ALTER FUNCTION
+REVOKE
+CREATE FUNCTION
+ALTER FUNCTION
+REVOKE
+GRANT
+CREATE FUNCTION
+ALTER FUNCTION
+REVOKE
+GRANT
+CREATE FUNCTION
+ALTER FUNCTION
+REVOKE
+GRANT
+CREATE FUNCTION
+CREATE TRIGGER
+CREATE FUNCTION
+REVOKE
+GRANT
+CREATE FUNCTION
+REVOKE
+GRANT
+CREATE FUNCTION
+REVOKE
+GRANT
+CREATE FUNCTION
+REVOKE
+GRANT
+REVOKE
+GRANT
+GRANT
+REVOKE
+REVOKE
+GRANT
+GRANT
+REVOKE
+GRANT
+REVOKE
+REVOKE
+GRANT
+REVOKE
+GRANT
+DO
+REVOKE
+REVOKE
+REVOKE
+REVOKE
+psql:/tmp/pr8.sql:3735: WARNING:  no privileges were granted for "public"
+GRANT
+GRANT
+REVOKE
+GRANT
+REVOKE
+psql:/tmp/pr8.sql:3750: WARNING:  no privileges were granted for "public"
+GRANT
+REVOKE
+REVOKE
+REVOKE
+DO
+GRANT
+GRANT
+GRANT
+GRANT
+GRANT
+GRANT
+GRANT
+GRANT
+GRANT
+GRANT
+GRANT
+GRANT
+ALTER DEFAULT PRIVILEGES
+ALTER DEFAULT PRIVILEGES
+DO
+DO
+DO
+ file_asset_version_id | canonical_scan_status | canonical_availability | attachment_scan_status | attachment_status | attachment_rows 
+-----------------------+-----------------------+------------------------+------------------------+-------------------+-----------------
+(0 rows)
+
+ product_image_id | file_asset_id | file_asset_version_id 
+------------------+---------------+-----------------------
+(0 rows)
+
+ scan_job_id | job_status | verdict | canonical_scan_status 
+-------------+------------+---------+-----------------------
+(0 rows)
+
+ scan_job_id | status | lease_expires_at | proof_id | issued_at | expires_at | consumed_at | invalidated_at 
+-------------+--------+------------------+----------+-----------+------------+-------------+----------------
+(0 rows)
+
+ relation_id | file_asset_id | relation_type | enterprise_id | factory_profile_id | product_id | owner_enterprise_id | target_enterprise_id 
+-------------+---------------+---------------+---------------+--------------------+------------+---------------------+----------------------
+(0 rows)
+

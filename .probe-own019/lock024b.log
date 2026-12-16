@@ -1,0 +1,5 @@
+SET
+psql:/tmp/b.sql:5: ERROR:  canceling statement due to lock timeout
+CONTEXT:  while locking tuple (0,1) in relation "enterprise"
+SQL statement "SELECT 1 FROM enterprise WHERE id = p_enterprise_id FOR UPDATE"
+PL/pgSQL function nomi_update_enterprise_member(uuid,uuid,uuid,character varying,character varying) line 11 at PERFORM
