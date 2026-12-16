@@ -179,26 +179,41 @@ async def receive_scanner_callback(
                     "job_id": callback.job_id,
                 },
             )
-            await session.execute(
+            attachment_update = await session.execute(
                 text(
                     """
                     UPDATE supplier_application_attachment
                     SET attachment_status = :attachment_status,
                         scan_status = :scan_status,
-                        verified_at = CASE WHEN :scan_status = 'clean' THEN now() ELSE NULL END
+                        verified_at = CASE WHEN :is_clean THEN now() ELSE NULL END
                     WHERE id = :attachment_id
                       AND file_asset_version_id = :version_id
                       AND sha256 = :object_sha256
+                    RETURNING id
                     """
                 ),
                 {
                     "attachment_status": attachment_status,
                     "scan_status": scan_status,
+                    # A separate boolean bind keeps the CASE condition unambiguously
+                    # boolean for asyncpg; :scan_status is only assigned to a varchar
+                    # column, so PostgreSQL never has to reconcile two inferred types.
+                    "is_clean": callback.verdict == "clean",
                     "attachment_id": callback.attachment_id,
                     "version_id": callback.file_asset_version_id,
                     "object_sha256": callback.object_sha256,
                 },
             )
+            updated_attachment_ids = attachment_update.scalars().all()
+            if (
+                attachment_update.rowcount != 1
+                or len(updated_attachment_ids) != 1
+                or str(updated_attachment_ids[0]) != str(callback.attachment_id)
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Attachment is no longer awaiting this scan result",
+                )
     except IntegrityError as exc:
         await session.rollback()
         raise HTTPException(status_code=409, detail="Scanner event conflicts with existing evidence") from exc

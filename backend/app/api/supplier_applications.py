@@ -50,11 +50,13 @@ async def _require_enterprise_editor(
         text(
             """
             SELECT 1
-            FROM enterprise_membership
-            WHERE user_account_id = CAST(:account_id AS uuid)
-              AND enterprise_id = :enterprise_id
-              AND membership_status = 'active'
-              AND membership_role IN ('owner', 'admin', 'editor')
+            FROM enterprise_membership em
+            JOIN enterprise e ON e.id = em.enterprise_id
+            WHERE em.user_account_id = CAST(:account_id AS uuid)
+              AND em.enterprise_id = :enterprise_id
+              AND em.membership_status = 'active'
+              AND em.membership_role IN ('owner', 'admin', 'editor')
+              AND e.record_status = 'active'
             """
         ),
         {"account_id": account_id, "enterprise_id": enterprise_id},
@@ -103,12 +105,14 @@ async def _get_owned_application(
     membership = await session.execute(
         text(
             """
-            SELECT membership_role
-            FROM enterprise_membership
-            WHERE user_account_id = CAST(:account_id AS uuid)
-              AND enterprise_id = CAST(:enterprise_id AS uuid)
-              AND membership_status = 'active'
-              AND membership_role IN ('owner', 'admin', 'editor', 'viewer')
+            SELECT em.membership_role
+            FROM enterprise_membership em
+            JOIN enterprise e ON e.id = em.enterprise_id
+            WHERE em.user_account_id = CAST(:account_id AS uuid)
+              AND em.enterprise_id = CAST(:enterprise_id AS uuid)
+              AND em.membership_status = 'active'
+              AND em.membership_role IN ('owner', 'admin', 'editor', 'viewer')
+              AND e.record_status = 'active'
             """
         ),
         {"account_id": account_id, "enterprise_id": enterprise_id},
@@ -228,10 +232,12 @@ async def list_supplier_applications(
                 AND EXISTS (
                     SELECT 1
                     FROM enterprise_membership em
+                    JOIN enterprise e ON e.id = em.enterprise_id
                     WHERE em.enterprise_id = supplier_application.enterprise_id
                       AND em.user_account_id = CAST(:account_id AS uuid)
                       AND em.membership_status = 'active'
                       AND em.membership_role IN ('owner', 'admin', 'editor', 'viewer')
+                      AND e.record_status = 'active'
                 )
             )
             ORDER BY updated_at DESC, id

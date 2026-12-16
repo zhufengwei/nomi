@@ -7,6 +7,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_account
+from app.core.enterprise_access import find_active_enterprise_membership_identity
 from app.db.session import get_db_session
 
 router = APIRouter(prefix="/workbench/messages", tags=["factory-workbench-messages"])
@@ -59,43 +60,43 @@ class ConversationDecision(BaseModel):
     decision: Literal["accept", "decline"]
 
 
+async def _membership_identity(
+    session: AsyncSession,
+    account_id: str,
+    enterprise_id: UUID,
+) -> dict[str, Any]:
+    membership = await find_active_enterprise_membership_identity(
+        session, account_id, enterprise_id
+    )
+    if membership is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active enterprise membership required",
+        )
+    return membership
+
+
 async def _membership_role(
     session: AsyncSession,
     account_id: str,
     enterprise_id: UUID,
 ) -> str:
-    result = await session.execute(
-        text(
-            """
-            SELECT membership_role
-            FROM enterprise_membership
-            WHERE user_account_id = CAST(:account_id AS uuid)
-              AND enterprise_id = :enterprise_id
-              AND membership_status = 'active'
-            """
-        ),
-        {"account_id": account_id, "enterprise_id": enterprise_id},
-    )
-    role = result.scalar_one_or_none()
-    if role is None:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Active enterprise membership required",
-        )
-    return role
+    membership = await _membership_identity(session, account_id, enterprise_id)
+    return membership["membership_role"]
 
 
 async def _require_writer(
     session: AsyncSession,
     account_id: str,
     enterprise_id: UUID,
-) -> None:
-    role = await _membership_role(session, account_id, enterprise_id)
-    if role not in {"owner", "admin", "editor"}:
+) -> str:
+    membership = await _membership_identity(session, account_id, enterprise_id)
+    if membership["membership_role"] not in {"owner", "admin", "editor"}:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Enterprise editor membership required",
         )
+    return membership["membership_id"]
 
 
 async def _get_conversation(
@@ -143,7 +144,7 @@ async def create_conversation(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    await _require_writer(session, account["id"], payload.enterprise_id)
+    membership_id = await _require_writer(session, account["id"], payload.enterprise_id)
     if payload.enterprise_id == payload.recipient_enterprise_id:
         raise HTTPException(status_code=422, detail="An enterprise cannot message itself")
 
@@ -170,10 +171,12 @@ async def create_conversation(
                 """
                 INSERT INTO platform_conversation
                     (conversation_type, subject, initiator_account_id,
-                     initiator_enterprise_id, recipient_enterprise_id)
+                     initiator_enterprise_id, initiator_membership_id,
+                     recipient_enterprise_id)
                 VALUES
                     (:conversation_type, :subject, CAST(:account_id AS uuid),
-                     :enterprise_id, :recipient_enterprise_id)
+                     :enterprise_id, CAST(:membership_id AS uuid),
+                     :recipient_enterprise_id)
                 RETURNING id::text AS id, status, created_at
                 """
             ),
@@ -182,6 +185,7 @@ async def create_conversation(
                 "subject": payload.subject.strip(),
                 "account_id": account["id"],
                 "enterprise_id": payload.enterprise_id,
+                "membership_id": membership_id,
                 "recipient_enterprise_id": payload.recipient_enterprise_id,
             },
         )
@@ -191,16 +195,17 @@ async def create_conversation(
                 """
                 INSERT INTO platform_message
                     (conversation_id, sender_kind, sender_account_id,
-                     sender_enterprise_id, message_type, body)
+                     sender_enterprise_id, sender_membership_id, message_type, body)
                 VALUES
                     (CAST(:conversation_id AS uuid), 'user', CAST(:account_id AS uuid),
-                     :enterprise_id, :message_type, :body)
+                     :enterprise_id, CAST(:membership_id AS uuid), :message_type, :body)
                 """
             ),
             {
                 "conversation_id": conversation["id"],
                 "account_id": account["id"],
                 "enterprise_id": payload.enterprise_id,
+                "membership_id": membership_id,
                 "message_type": payload.conversation_type,
                 "body": payload.body.strip(),
             },
@@ -368,7 +373,7 @@ async def mark_conversation_read(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> None:
-    await _membership_role(session, account["id"], enterprise_id)
+    membership = await _membership_identity(session, account["id"], enterprise_id)
     await _get_conversation(session, conversation_id, enterprise_id)
     await session.commit()
     async with session.begin():
@@ -376,14 +381,23 @@ async def mark_conversation_read(
             text(
                 """
                 INSERT INTO platform_conversation_read_state
-                    (conversation_id, account_id, last_read_at)
+                    (conversation_id, account_id, enterprise_id,
+                     membership_id, last_read_at)
                 VALUES
-                    (:conversation_id, CAST(:account_id AS uuid), now())
+                    (:conversation_id, CAST(:account_id AS uuid),
+                     :enterprise_id, CAST(:membership_id AS uuid), now())
                 ON CONFLICT (conversation_id, account_id) DO UPDATE
-                SET last_read_at = now(), updated_at = now()
+                SET enterprise_id = EXCLUDED.enterprise_id,
+                    membership_id = EXCLUDED.membership_id,
+                    last_read_at = now(), updated_at = now()
                 """
             ),
-            {"conversation_id": conversation_id, "account_id": account["id"]},
+            {
+                "conversation_id": conversation_id,
+                "account_id": account["id"],
+                "enterprise_id": enterprise_id,
+                "membership_id": membership["membership_id"],
+            },
         )
 
 
@@ -394,7 +408,7 @@ async def decide_conversation(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    await _require_writer(session, account["id"], payload.enterprise_id)
+    membership_id = await _require_writer(session, account["id"], payload.enterprise_id)
     conversation = await _get_conversation(session, conversation_id, payload.enterprise_id)
     if conversation["recipient_enterprise_id"] != str(payload.enterprise_id):
         raise HTTPException(status_code=403, detail="Only the recipient enterprise may decide this request")
@@ -426,11 +440,13 @@ async def decide_conversation(
                     """
                     INSERT INTO enterprise_cooperation_relationship
                         (initiator_enterprise_id, recipient_enterprise_id,
-                         source_conversation_id, relationship_type, accepted_by_account_id)
+                         source_conversation_id, relationship_type,
+                         accepted_by_account_id, accepted_by_membership_id)
                     VALUES
                         (CAST(:initiator_enterprise_id AS uuid),
                          CAST(:recipient_enterprise_id AS uuid),
-                         :conversation_id, :relationship_type, CAST(:account_id AS uuid))
+                         :conversation_id, :relationship_type,
+                         CAST(:account_id AS uuid), CAST(:membership_id AS uuid))
                     RETURNING id::text AS id
                     """
                 ),
@@ -440,6 +456,7 @@ async def decide_conversation(
                     "conversation_id": conversation_id,
                     "relationship_type": conversation["conversation_type"],
                     "account_id": account["id"],
+                    "membership_id": membership_id,
                 },
             )
             relationship_id = created.scalar_one()
@@ -453,7 +470,7 @@ async def reply_to_conversation(
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
-    await _require_writer(session, account["id"], payload.enterprise_id)
+    membership_id = await _require_writer(session, account["id"], payload.enterprise_id)
     conversation = await _get_conversation(session, conversation_id, payload.enterprise_id)
     if conversation["status"] == "closed":
         raise HTTPException(status_code=409, detail="Conversation is closed")
@@ -465,10 +482,10 @@ async def reply_to_conversation(
                 """
                 INSERT INTO platform_message
                     (conversation_id, sender_kind, sender_account_id,
-                     sender_enterprise_id, message_type, body)
+                     sender_enterprise_id, sender_membership_id, message_type, body)
                 VALUES
                     (:conversation_id, 'user', CAST(:account_id AS uuid),
-                     :enterprise_id, 'text', :body)
+                     :enterprise_id, CAST(:membership_id AS uuid), 'text', :body)
                 RETURNING id::text AS id, created_at
                 """
             ),
@@ -476,6 +493,7 @@ async def reply_to_conversation(
                 "conversation_id": conversation_id,
                 "account_id": account["id"],
                 "enterprise_id": payload.enterprise_id,
+                "membership_id": membership_id,
                 "body": payload.body.strip(),
             },
         )

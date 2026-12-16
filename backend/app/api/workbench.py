@@ -8,6 +8,10 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_account
+from app.core.enterprise_access import (
+    find_active_enterprise_membership_role,
+    get_enterprise_review_status,
+)
 from app.db.session import get_db_session
 
 router = APIRouter(prefix="/workbench", tags=["factory-workbench"])
@@ -42,24 +46,19 @@ class PartnerBookmarkCreate(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
+class PartnerRelationshipEnd(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enterprise_id: UUID
+    reason: str | None = Field(default=None, max_length=500)
+
+
 async def _membership_role(
     session: AsyncSession,
     account_id: str,
     enterprise_id: UUID,
 ) -> str:
-    result = await session.execute(
-        text(
-            """
-            SELECT membership_role
-            FROM enterprise_membership
-            WHERE user_account_id = CAST(:account_id AS uuid)
-              AND enterprise_id = :enterprise_id
-              AND membership_status = 'active'
-            """
-        ),
-        {"account_id": account_id, "enterprise_id": enterprise_id},
-    )
-    role = result.scalar_one_or_none()
+    role = await find_active_enterprise_membership_role(session, account_id, enterprise_id)
     if role is None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -148,6 +147,7 @@ async def list_active_organizations(
                 e.id::text AS enterprise_id,
                 e.legal_name,
                 em.membership_role,
+                er.review_status,
                 COALESCE((
                     SELECT string_agg(bt.business_type, ', ' ORDER BY bt.business_type)
                     FROM enterprise_business_type bt
@@ -161,6 +161,7 @@ async def list_active_organizations(
                 ) AS factory_count
             FROM enterprise_membership em
             JOIN enterprise e ON e.id = em.enterprise_id
+            LEFT JOIN enterprise_registration er ON er.enterprise_id = e.id
             WHERE em.user_account_id = CAST(:account_id AS uuid)
               AND em.membership_status = 'active'
               AND e.record_status = 'active'
@@ -212,6 +213,18 @@ async def update_directory_profile(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> dict[str, Any]:
     await _require_write_membership(session, account["id"], payload.enterprise_id)
+    review_status = await get_enterprise_review_status(session, payload.enterprise_id)
+    if payload.visibility_scope == "platform" and review_status in (
+        "pending_review",
+        "rejected",
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Enterprise registration has not passed platform review; "
+                "platform directory listing is limited to reviewed enterprises"
+            ),
+        )
     await session.commit()
     async with session.begin():
         result = await session.execute(
@@ -277,16 +290,22 @@ async def search_enterprises(
                 WHERE e.record_status = 'active'
                   AND (
                     e.id = :enterprise_id
-                    OR d.visibility_scope = 'platform'
+                    OR (
+                      d.visibility_scope = 'platform'
+                      AND d.searchable_fields
+                          ?| ARRAY['name', 'location', 'business_types', 'products']::text[]
+                    )
                   )
             ),
             enterprise_matches AS (
                 SELECT
                     'enterprise'::text AS entity_type,
                     e.id::text AS entity_id,
-                    e.legal_name AS name,
+                    CASE WHEN e.is_own OR e.searchable_fields ? 'name'
+                         THEN e.legal_name ELSE NULL END AS name,
                     e.id::text AS enterprise_id,
-                    e.legal_name AS enterprise_name,
+                    CASE WHEN e.is_own OR e.searchable_fields ? 'name'
+                         THEN e.legal_name ELSE NULL END AS enterprise_name,
                     CASE WHEN e.is_own OR e.searchable_fields ? 'location'
                          THEN COALESCE(e.registered_city, e.registered_admin_area_1)
                          ELSE NULL END AS location,
@@ -335,9 +354,11 @@ async def search_enterprises(
                 SELECT DISTINCT
                     'factory'::text AS entity_type,
                     fp.id::text AS entity_id,
-                    fp.profile_name AS name,
+                    CASE WHEN e.is_own OR e.searchable_fields ? 'name'
+                         THEN fp.profile_name ELSE NULL END AS name,
                     e.id::text AS enterprise_id,
-                    e.legal_name AS enterprise_name,
+                    CASE WHEN e.is_own OR e.searchable_fields ? 'name'
+                         THEN e.legal_name ELSE NULL END AS enterprise_name,
                     CASE WHEN e.is_own OR e.searchable_fields ? 'location'
                          THEN COALESCE(loc.city, e.registered_city)
                          ELSE NULL END AS location,
@@ -383,9 +404,11 @@ async def search_enterprises(
                 SELECT
                     'product'::text AS entity_type,
                     p.id::text AS entity_id,
-                    p.product_name AS name,
+                    CASE WHEN e.is_own OR e.searchable_fields ? 'products'
+                         THEN p.product_name ELSE NULL END AS name,
                     e.id::text AS enterprise_id,
-                    e.legal_name AS enterprise_name,
+                    CASE WHEN e.is_own OR e.searchable_fields ? 'name'
+                         THEN e.legal_name ELSE NULL END AS enterprise_name,
                     CASE WHEN e.is_own OR e.searchable_fields ? 'location'
                          THEN e.registered_city ELSE NULL END AS location,
                     'product'::text AS summary
@@ -452,25 +475,50 @@ async def list_partner_bookmarks(
     enterprise_id: UUID,
     account: Annotated[dict[str, Any], Depends(get_current_account)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    q: Annotated[str | None, Query(max_length=160)] = None,
+    include_ended: bool = False,
 ) -> dict[str, Any]:
     await _membership_role(session, account["id"], enterprise_id)
+    like = f"%{q.strip()}%" if q and q.strip() else None
     result = await session.execute(
         text(
             """
             SELECT
                 b.target_enterprise_id::text AS enterprise_id,
-                e.legal_name,
-                e.country_code,
-                e.registered_city,
+                CASE
+                    WHEN d.visibility_scope = 'platform' AND d.searchable_fields ? 'name'
+                    THEN e.legal_name
+                    ELSE NULL
+                END AS legal_name,
+                CASE
+                    WHEN d.visibility_scope = 'platform' AND d.searchable_fields ? 'location'
+                    THEN e.country_code
+                    ELSE NULL
+                END AS country_code,
+                CASE
+                    WHEN d.visibility_scope = 'platform' AND d.searchable_fields ? 'location'
+                    THEN e.registered_city
+                    ELSE NULL
+                END AS registered_city,
                 b.note,
                 b.created_at
             FROM enterprise_partner_bookmark b
             JOIN enterprise e ON e.id = b.target_enterprise_id
+            LEFT JOIN enterprise_directory_profile d ON d.enterprise_id = e.id
             WHERE b.owner_enterprise_id = :enterprise_id
+              AND (
+                CAST(:like AS text) IS NULL
+                OR (
+                    d.visibility_scope = 'platform'
+                    AND d.searchable_fields ? 'name'
+                    AND e.legal_name ILIKE CAST(:like AS text)
+                )
+                OR COALESCE(b.note, '') ILIKE CAST(:like AS text)
+              )
             ORDER BY b.created_at DESC
             """
         ),
-        {"enterprise_id": enterprise_id},
+        {"enterprise_id": enterprise_id, "like": like},
     )
     relationships = await session.execute(
         text(
@@ -482,7 +530,10 @@ async def list_partner_bookmarks(
                 other.country_code,
                 other.registered_city,
                 r.relationship_type,
+                r.relationship_status,
                 r.accepted_at,
+                r.ended_at,
+                r.end_reason,
                 CASE WHEN r.initiator_enterprise_id = :enterprise_id
                      THEN 'initiated' ELSE 'received' END AS direction
             FROM enterprise_cooperation_relationship r
@@ -494,15 +545,213 @@ async def list_partner_bookmarks(
               END
             WHERE (r.initiator_enterprise_id = :enterprise_id
                    OR r.recipient_enterprise_id = :enterprise_id)
-              AND r.relationship_status = 'active'
-            ORDER BY r.accepted_at DESC
+              AND (CAST(:include_ended AS boolean) OR r.relationship_status = 'active')
+              AND (
+                CAST(:like AS text) IS NULL
+                OR other.legal_name ILIKE CAST(:like AS text)
+              )
+            ORDER BY (r.relationship_status = 'active') DESC, r.accepted_at DESC
             """
         ),
-        {"enterprise_id": enterprise_id},
+        {
+            "enterprise_id": enterprise_id,
+            "include_ended": include_ended,
+            "like": like,
+        },
     )
     return {
         "items": [dict(row) for row in result.mappings().all()],
         "relationships": [dict(row) for row in relationships.mappings().all()],
+    }
+
+
+@router.post("/partners/relationships/{relationship_id}/end")
+async def end_partner_relationship(
+    relationship_id: UUID,
+    payload: PartnerRelationshipEnd,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    await _require_write_membership(session, account["id"], payload.enterprise_id)
+    await session.commit()
+    async with session.begin():
+        result = await session.execute(
+            text(
+                """
+                UPDATE enterprise_cooperation_relationship
+                SET relationship_status = 'ended',
+                    ended_by_account_id = CAST(:account_id AS uuid),
+                    ended_at = now(),
+                    end_reason = :reason,
+                    updated_at = now()
+                WHERE id = :relationship_id
+                  AND relationship_status = 'active'
+                  AND (initiator_enterprise_id = :enterprise_id
+                       OR recipient_enterprise_id = :enterprise_id)
+                RETURNING id::text AS relationship_id, relationship_status, ended_at
+                """
+            ),
+            {
+                "relationship_id": relationship_id,
+                "enterprise_id": payload.enterprise_id,
+                "account_id": account["id"],
+                "reason": payload.reason.strip() if payload.reason else None,
+            },
+        )
+        ended = result.mappings().one_or_none()
+    if ended is None:
+        raise HTTPException(status_code=404, detail="Active cooperation relationship not found")
+    return dict(ended)
+
+
+@router.get("/partners/{target_enterprise_id}")
+async def get_partner_detail(
+    target_enterprise_id: UUID,
+    enterprise_id: UUID,
+    account: Annotated[dict[str, Any], Depends(get_current_account)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> dict[str, Any]:
+    await _membership_role(session, account["id"], enterprise_id)
+    target_result = await session.execute(
+        text(
+            """
+            SELECT e.id::text AS enterprise_id, e.legal_name, e.country_code,
+                   e.registered_city, e.registered_admin_area_1,
+                   d.visibility_scope, COALESCE(d.searchable_fields, '[]'::jsonb) AS searchable_fields
+            FROM enterprise e
+            LEFT JOIN enterprise_directory_profile d ON d.enterprise_id = e.id
+            WHERE e.id = :target_enterprise_id AND e.record_status = 'active'
+            """
+        ),
+        {"target_enterprise_id": target_enterprise_id},
+    )
+    target = target_result.mappings().one_or_none()
+    if target is None or target_enterprise_id == enterprise_id:
+        raise HTTPException(status_code=404, detail="Partner enterprise not found")
+
+    bookmark_result = await session.execute(
+        text(
+            """
+            SELECT note FROM enterprise_partner_bookmark
+            WHERE owner_enterprise_id = :enterprise_id
+              AND target_enterprise_id = :target_enterprise_id
+            """
+        ),
+        {"enterprise_id": enterprise_id, "target_enterprise_id": target_enterprise_id},
+    )
+    bookmark = bookmark_result.mappings().one_or_none()
+
+    relationship_result = await session.execute(
+        text(
+            """
+            SELECT id::text AS relationship_id, relationship_type, accepted_at,
+                   CASE WHEN initiator_enterprise_id = :enterprise_id
+                        THEN 'initiated' ELSE 'received' END AS direction
+            FROM enterprise_cooperation_relationship
+            WHERE relationship_status = 'active'
+              AND (
+                  (initiator_enterprise_id = :enterprise_id
+                   AND recipient_enterprise_id = :target_enterprise_id)
+                  OR
+                  (recipient_enterprise_id = :enterprise_id
+                   AND initiator_enterprise_id = :target_enterprise_id)
+              )
+            ORDER BY accepted_at DESC
+            LIMIT 1
+            """
+        ),
+        {"enterprise_id": enterprise_id, "target_enterprise_id": target_enterprise_id},
+    )
+    relationship = relationship_result.mappings().one_or_none()
+
+    fields = set(target["searchable_fields"] or [])
+    is_public = target["visibility_scope"] == "platform"
+    if not is_public and bookmark is None and relationship is None:
+        raise HTTPException(status_code=404, detail="Partner enterprise not available")
+
+    name_visible = is_public and "name" in fields
+    location_visible = is_public and "location" in fields
+    business_types_visible = is_public and "business_types" in fields
+    products_visible = is_public and "products" in fields
+
+    business_types: list[str] = []
+    if business_types_visible:
+        business_result = await session.execute(
+            text(
+                """
+                SELECT business_type
+                FROM enterprise_business_type
+                WHERE enterprise_id = :target_enterprise_id
+                ORDER BY business_type
+                """
+            ),
+            {"target_enterprise_id": target_enterprise_id},
+        )
+        business_types = list(business_result.scalars().all())
+
+    products: list[dict[str, str]] = []
+    if products_visible:
+        product_result = await session.execute(
+            text(
+                """
+                SELECT id::text AS product_id, product_name
+                FROM product
+                WHERE enterprise_id = :target_enterprise_id
+                ORDER BY product_name
+                LIMIT 100
+                """
+            ),
+            {"target_enterprise_id": target_enterprise_id},
+        )
+        products = [dict(row) for row in product_result.mappings().all()]
+
+    factories: list[dict[str, Any]] = []
+    if name_visible or location_visible:
+        factory_result = await session.execute(
+            text(
+                """
+                SELECT fp.id::text AS factory_id,
+                       CASE WHEN :name_visible THEN fp.profile_name ELSE NULL END AS factory_name,
+                       CASE WHEN :location_visible THEN COALESCE(loc.city, e.registered_city) ELSE NULL END AS location
+                FROM enterprise_factory_relation efr
+                JOIN factory_profile fp ON fp.id = efr.factory_profile_id
+                JOIN enterprise e ON e.id = efr.enterprise_id
+                LEFT JOIN LATERAL (
+                    SELECT string_agg(DISTINCT f.city, ', ' ORDER BY f.city) AS city
+                    FROM factory_profile_facility fpf
+                    JOIN facility f ON f.id = fpf.facility_id
+                    WHERE fpf.factory_profile_id = fp.id
+                      AND fpf.relation_status = 'active'
+                      AND f.record_status = 'active'
+                ) loc ON TRUE
+                WHERE efr.enterprise_id = :target_enterprise_id
+                  AND efr.relation_status = 'active'
+                  AND fp.profile_status = 'active'
+                ORDER BY fp.profile_name
+                LIMIT 100
+                """
+            ),
+            {
+                "target_enterprise_id": target_enterprise_id,
+                "name_visible": name_visible,
+                "location_visible": location_visible,
+            },
+        )
+        factories = [dict(row) for row in factory_result.mappings().all()]
+
+    return {
+        "enterprise_id": str(target_enterprise_id),
+        "legal_name": target["legal_name"] if name_visible else None,
+        "country_code": target["country_code"] if location_visible else None,
+        "registered_city": target["registered_city"] if location_visible else None,
+        "registered_admin_area_1": target["registered_admin_area_1"] if location_visible else None,
+        "business_types": business_types,
+        "products": products,
+        "factories": factories,
+        "is_bookmarked": bookmark is not None,
+        "note": bookmark["note"] if bookmark is not None else None,
+        "relationship": dict(relationship) if relationship is not None else None,
+        "public_profile_available": name_visible,
     }
 
 
@@ -528,7 +777,22 @@ async def create_partner_bookmark(
         {"target_enterprise_id": payload.target_enterprise_id},
     )
     if visible.scalar_one_or_none() is None:
-        raise HTTPException(status_code=404, detail="Platform-visible enterprise not found")
+        existing_bookmark = await session.execute(
+            text(
+                """
+                SELECT 1
+                FROM enterprise_partner_bookmark
+                WHERE owner_enterprise_id = :owner_enterprise_id
+                  AND target_enterprise_id = :target_enterprise_id
+                """
+            ),
+            {
+                "owner_enterprise_id": payload.enterprise_id,
+                "target_enterprise_id": payload.target_enterprise_id,
+            },
+        )
+        if existing_bookmark.scalar_one_or_none() is None:
+            raise HTTPException(status_code=404, detail="Platform-visible enterprise not found")
 
     await session.commit()
     async with session.begin():

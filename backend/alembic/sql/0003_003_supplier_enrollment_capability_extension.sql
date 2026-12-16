@@ -121,7 +121,7 @@ CREATE TABLE IF NOT EXISTS file_asset (
  storage_key TEXT NOT NULL UNIQUE, original_name VARCHAR(255), mime_type VARCHAR(160),
  byte_size BIGINT CHECK(byte_size IS NULL OR byte_size>=0), sha256 CHAR(64),
  uploaded_by_account_id UUID NOT NULL, ownership_scope VARCHAR(24) NOT NULL
- CHECK(ownership_scope IN ('enterprise_owned','operator_private','platform_managed','sourced_external')),
+ CHECK(ownership_scope IN ('enterprise_owned','applicant_owned','operator_private','platform_managed','sourced_external')),
  visibility VARCHAR(24) NOT NULL DEFAULT 'private'
  CHECK(visibility IN ('private','shared_with_operator','restricted','public')),
  created_at TIMESTAMPTZ NOT NULL DEFAULT now(), archived_at TIMESTAMPTZ

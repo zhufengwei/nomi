@@ -4,7 +4,8 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.auth import get_current_account
+from app.core.auth import get_current_account, get_verified_identity, has_verified_email
+from app.core.identity import VerifiedIdentity
 from app.db.session import get_db_session
 
 router = APIRouter()
@@ -26,5 +27,9 @@ async def database_health(
 @router.get("/auth/me", tags=["identity"])
 async def current_account(
     account: Annotated[dict[str, str | None], Depends(get_current_account)],
-) -> dict[str, str | None]:
-    return account
+    identity: Annotated[VerifiedIdentity, Depends(get_verified_identity)],
+) -> dict[str, object]:
+    # `email_verified` reflects the freshly verified signed access token, not
+    # browser-reported state. Login stays allowed when false; boundaries such
+    # as enterprise creation enforce it server-side.
+    return {**account, "email_verified": has_verified_email(identity)}

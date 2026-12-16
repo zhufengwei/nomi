@@ -1,4 +1,3 @@
-from datetime import date
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -9,6 +8,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth import get_current_account
+from app.core.enterprise_access import find_active_enterprise_membership_role
 from app.db.session import get_db_session
 
 router = APIRouter(prefix="/workbench/products", tags=["factory-workbench-products"])
@@ -21,7 +21,7 @@ class FactoryProductRelation(BaseModel):
     production_relation_type: Literal[
         "self_manufactured", "oem", "odm", "contract_manufactured",
         "authorized_production", "other"
-    ] = "self_manufactured"
+    ]
 
 
 class VariantSpecificationInput(BaseModel):
@@ -73,39 +73,6 @@ class ProductMoqInput(BaseModel):
         return self
 
 
-class ProductPriceTierInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    model_index: int | None = Field(default=None, ge=0)
-    variant_index: int | None = Field(default=None, ge=0)
-    minimum_quantity: Decimal = Field(gt=0)
-    maximum_quantity: Decimal | None = Field(default=None, gt=0)
-    currency_code: str = Field(min_length=3, max_length=3)
-    price_amount: Decimal = Field(gt=0)
-    price_unit_code: str = Field(min_length=1, max_length=48)
-    visibility_scope: Literal["private", "platform", "selected_partners"] = "private"
-    valid_from: date | None = None
-    valid_until: date | None = None
-
-    @field_validator("currency_code")
-    @classmethod
-    def normalize_currency_code(cls, value: str) -> str:
-        normalized = value.strip().upper()
-        if len(normalized) != 3 or not normalized.isalpha():
-            raise ValueError("Currency code must be a three-letter ISO code")
-        return normalized
-
-    @model_validator(mode="after")
-    def validate_tier(self):
-        if self.variant_index is not None and self.model_index is None:
-            raise ValueError("variant_index requires model_index")
-        if self.maximum_quantity is not None and self.maximum_quantity < self.minimum_quantity:
-            raise ValueError("maximum_quantity cannot be less than minimum_quantity")
-        if self.valid_from and self.valid_until and self.valid_until < self.valid_from:
-            raise ValueError("valid_until cannot be earlier than valid_from")
-        return self
-
-
 class ProductCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -118,7 +85,6 @@ class ProductCreate(BaseModel):
     factory_relations: list[FactoryProductRelation] = Field(min_length=1)
     models: list[ProductModelInput] = Field(default_factory=list)
     moqs: list[ProductMoqInput] = Field(default_factory=list)
-    price_tiers: list[ProductPriceTierInput] = Field(default_factory=list)
 
     @field_validator("product_name")
     @classmethod
@@ -145,19 +111,7 @@ async def _membership_role(
     account_id: str,
     enterprise_id: UUID,
 ) -> str:
-    result = await session.execute(
-        text(
-            """
-            SELECT membership_role
-            FROM enterprise_membership
-            WHERE user_account_id = CAST(:account_id AS uuid)
-              AND enterprise_id = :enterprise_id
-              AND membership_status = 'active'
-            """
-        ),
-        {"account_id": account_id, "enterprise_id": enterprise_id},
-    )
-    role = result.scalar_one_or_none()
+    role = await find_active_enterprise_membership_role(session, account_id, enterprise_id)
     if role is None:
         raise HTTPException(status_code=403, detail="Active enterprise membership required")
     return role
@@ -244,8 +198,7 @@ async def list_products(
                 COALESCE(factories.items, '[]'::jsonb) AS factories,
                 (SELECT count(*) FROM product_model pm WHERE pm.product_id = p.id) AS model_count,
                 (SELECT count(*) FROM product_image pi WHERE pi.product_id = p.id) AS image_count,
-                (SELECT count(*) FROM product_moq moq WHERE moq.product_id = p.id) AS moq_count,
-                (SELECT count(*) FROM product_price_tier tier WHERE tier.product_id = p.id) AS price_tier_count
+                (SELECT count(*) FROM product_moq moq WHERE moq.product_id = p.id) AS moq_count
             FROM product p
             LEFT JOIN LATERAL (
                 SELECT epc.category_name
@@ -290,17 +243,40 @@ async def create_product(
     valid_factories = await session.execute(
         text(
             """
-            SELECT factory_profile_id
-            FROM enterprise_factory_relation
-            WHERE enterprise_id = :enterprise_id
-              AND factory_profile_id = ANY(:factory_ids)
-              AND relation_status = 'active'
+            SELECT DISTINCT ON (efr.factory_profile_id)
+                   efr.factory_profile_id,
+                   efr.id AS enterprise_factory_relation_id,
+                   efr.relation_type
+            FROM enterprise_factory_relation efr
+            WHERE efr.enterprise_id = :enterprise_id
+              AND efr.factory_profile_id = ANY(:factory_ids)
+              AND efr.relation_status = 'active'
+            ORDER BY efr.factory_profile_id, efr.created_at, efr.id
             """
         ),
         {"enterprise_id": payload.enterprise_id, "factory_ids": factory_ids},
     )
-    if len(valid_factories.scalars().all()) != len(factory_ids):
+    factory_relations = {
+        row["factory_profile_id"]: (
+            row["relation_type"],
+            row["enterprise_factory_relation_id"],
+        )
+        for row in valid_factories.mappings().all()
+    }
+    if len(factory_relations) != len(factory_ids):
         raise HTTPException(status_code=422, detail="Every producing factory must belong to this enterprise")
+    for relation in payload.factory_relations:
+        if (
+            relation.production_relation_type == "self_manufactured"
+            and factory_relations[relation.factory_id][0] in {"partner", "other"}
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "A partner or other factory relation cannot be declared as "
+                    "self_manufactured; choose the actual production relation"
+                ),
+            )
 
     await session.commit()
     async with session.begin():
@@ -348,15 +324,19 @@ async def create_product(
                 text(
                     """
                     INSERT INTO product_factory_relation
-                        (product_id, factory_profile_id, production_relation_type)
+                        (product_id, factory_profile_id, production_relation_type,
+                         enterprise_id, enterprise_factory_relation_id)
                     VALUES
-                        (CAST(:product_id AS uuid), :factory_id, :relation_type)
+                        (CAST(:product_id AS uuid), :factory_id, :relation_type,
+                         :enterprise_id, :enterprise_factory_relation_id)
                     """
                 ),
                 {
                     "product_id": product_id,
                     "factory_id": relation.factory_id,
                     "relation_type": relation.production_relation_type,
+                    "enterprise_id": payload.enterprise_id,
+                    "enterprise_factory_relation_id": factory_relations[relation.factory_id][1],
                 },
             )
 
@@ -451,45 +431,6 @@ async def create_product(
                 },
             )
 
-        for tier in payload.price_tiers:
-            model_id = None
-            variant_id = None
-            if tier.model_index is not None:
-                if tier.model_index >= len(model_ids):
-                    raise HTTPException(status_code=422, detail="Price tier model_index is out of range")
-                model_id = model_ids[tier.model_index]
-            if tier.variant_index is not None:
-                variant_id = variant_ids.get((tier.model_index, tier.variant_index))
-                if variant_id is None:
-                    raise HTTPException(status_code=422, detail="Price tier variant_index is out of range")
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO product_price_tier
-                        (product_id, model_id, variant_id, minimum_quantity, maximum_quantity,
-                         currency_code, price_amount, price_unit_code, visibility_scope,
-                         valid_from, valid_until)
-                    VALUES
-                        (CAST(:product_id AS uuid), CAST(:model_id AS uuid),
-                         CAST(:variant_id AS uuid), :minimum_quantity, :maximum_quantity,
-                         :currency_code, :price_amount, :price_unit_code, :visibility_scope,
-                         :valid_from, :valid_until)
-                    """
-                ),
-                {
-                    "product_id": product_id,
-                    "model_id": model_id,
-                    "variant_id": variant_id,
-                    "minimum_quantity": tier.minimum_quantity,
-                    "maximum_quantity": tier.maximum_quantity,
-                    "currency_code": tier.currency_code,
-                    "price_amount": tier.price_amount,
-                    "price_unit_code": tier.price_unit_code,
-                    "visibility_scope": tier.visibility_scope,
-                    "valid_from": tier.valid_from,
-                    "valid_until": tier.valid_until,
-                },
-            )
     return {"product_id": product_id}
 
 
@@ -505,7 +446,7 @@ async def get_product(
         text(
             """
             SELECT p.id::text AS product_id, p.product_name, p.description, p.material,
-                   p.brand_name, p.created_at, p.updated_at
+                   p.brand_name, p.created_at, p.updated_at, p.configuration_version
             FROM product p
             WHERE p.id = :product_id AND p.enterprise_id = :enterprise_id
             """
@@ -531,6 +472,43 @@ async def get_product(
         {"product_id": product_id, "enterprise_id": enterprise_id},
     )
     data["categories"] = [dict(row) for row in category_result.mappings().all()]
+
+    platform_category_result = await session.execute(
+        text(
+            """
+            SELECT category.id::text AS category_id,
+                   category.scheme_code,
+                   category.scheme_version,
+                   category.category_code,
+                   category.category_name,
+                   link.is_primary,
+                   link.confirmed_by_enterprise,
+                   link.confirmed_at
+            FROM product_gnb_category link
+            JOIN gnb_product_category category ON category.id = link.category_id
+            WHERE link.product_id = :product_id
+              AND category.scheme_code = :scheme_code
+              AND category.scheme_version = :scheme_version
+            ORDER BY link.is_primary DESC, category.category_code
+            """
+        ),
+        {
+            "product_id": product_id,
+            "scheme_code": "NOMI",
+            "scheme_version": "v1",
+        },
+    )
+    platform_categories = [dict(row) for row in platform_category_result.mappings().all()]
+    primary_platform_category = next(
+        (row for row in platform_categories if row["is_primary"]), None
+    )
+    data["primary_platform_category"] = primary_platform_category
+    if primary_platform_category is not None:
+        data["classification_status"] = "platform_classified"
+    elif data["categories"]:
+        data["classification_status"] = "enterprise_only"
+    else:
+        data["classification_status"] = "unclassified"
 
     factory_result = await session.execute(
         text(
@@ -602,34 +580,40 @@ async def get_product(
     )
     data["moqs"] = [dict(row) for row in moqs.mappings().all()]
 
-    tiers = await session.execute(
-        text(
-            """
-            SELECT id::text AS price_tier_id, model_id::text AS model_id,
-                   variant_id::text AS variant_id, minimum_quantity, maximum_quantity,
-                   currency_code, price_amount, price_unit_code, visibility_scope,
-                   valid_from, valid_until
-            FROM product_price_tier
-            WHERE product_id = :product_id
-            ORDER BY model_id NULLS FIRST, variant_id NULLS FIRST, minimum_quantity
-            """
-        ),
-        {"product_id": product_id},
-    )
-    data["price_tiers"] = [dict(row) for row in tiers.mappings().all()]
-
     images = await session.execute(
         text(
             """
-            SELECT id::text AS image_id, model_id::text AS model_id,
-                   variant_id::text AS variant_id, original_filename, mime_type,
-                   size_bytes, checksum_sha256, caption, sort_order, is_primary
-            FROM product_image
-            WHERE product_id = :product_id
-            ORDER BY sort_order, created_at
+            SELECT pi.id::text AS image_id, pi.model_id::text AS model_id,
+                   pi.variant_id::text AS variant_id,
+                   pi.file_asset_id::text AS file_asset_id,
+                   pi.file_asset_version_id::text AS file_asset_version_id,
+                   pi.original_filename, pi.mime_type,
+                   pi.size_bytes, pi.checksum_sha256, pi.caption,
+                   pi.sort_order, pi.is_primary
+            FROM product_image pi
+            JOIN file_asset fa ON fa.id = pi.file_asset_id
+            JOIN file_asset_version fav
+              ON fav.id = pi.file_asset_version_id
+             AND fav.file_asset_id = pi.file_asset_id
+            WHERE pi.product_id = :product_id
+              AND pi.enterprise_id = :enterprise_id
+              AND fa.ownership_scope = 'enterprise_owned'
+              AND fa.archived_at IS NULL
+              AND EXISTS (
+                  SELECT 1
+                  FROM supplier_application_attachment a
+                  JOIN supplier_application sa ON sa.id = a.application_id
+                  WHERE a.file_asset_id = fa.id
+                    AND a.file_asset_version_id = fav.id
+                    AND sa.enterprise_id = :enterprise_id
+                    AND a.attachment_status = 'available'
+                    AND a.scan_status = 'clean'
+                    AND a.deleted_at IS NULL
+              )
+            ORDER BY pi.sort_order, pi.created_at
             """
         ),
-        {"product_id": product_id},
+        {"product_id": product_id, "enterprise_id": enterprise_id},
     )
     data["images"] = [dict(row) for row in images.mappings().all()]
     return data
@@ -654,9 +638,11 @@ async def update_product(
                     description = :description,
                     material = :material,
                     brand_name = :brand_name,
-                    updated_at = now()
+                    updated_at = now(),
+                    configuration_version = configuration_version + 1
                 WHERE id = :product_id AND enterprise_id = :enterprise_id
-                RETURNING id::text AS product_id, product_name, description, material, brand_name
+                RETURNING id::text AS product_id, product_name, description, material,
+                          brand_name, configuration_version
                 """
             ),
             {

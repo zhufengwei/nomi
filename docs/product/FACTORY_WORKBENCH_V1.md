@@ -61,7 +61,7 @@ Manage enterprise product records and their actual producing-factory relationshi
 - Material where applicable
 - Brand where applicable
 - MOQ
-- Optional price tiers with currency, quantity range, unit, validity, and visibility controls
+- The product center is MOQ-only: no product price or price-tier fields (currency, amount, price unit, disclosure scope, validity) are collected or stored through the API, exposed, or rendered
 - One or more actual producing factories, with factory-specific declared capacity
 
 A product catalog record is not proof that the enterprise manufactures the product. The actual producing factory must be explicitly related. One product may be produced by multiple factories; capacity declarations remain factory-specific.

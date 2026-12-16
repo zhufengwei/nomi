@@ -25,12 +25,24 @@ coverage/
 # Local data and uploads
 data/
 uploads/
-storage/
+/storage/
 *.sqlite
 *.db
+
+# Local Logto/E2E scratch (development only)
+/.tmp-bin/
+/.frontend*.log
+/.backend*.log
+/.e2e-*.log
+/.logto-e2e-*.log
+/.mail-sink.log
+frontend/e2e/.tmp-*.mjs
 
 # Editors and OS
 .DS_Store
 Thumbs.db
 .idea/
 .vscode/
+
+# E2E 运行产物（不提交，复跑即重新生成）
+frontend/e2e/last-report.json
