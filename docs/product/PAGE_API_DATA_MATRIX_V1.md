@@ -4,7 +4,7 @@
 - 审计对象（运行代码）：`fix/nomi-core-acceptance-v1` @ `569ea27a267a26bc0af42a4d52124cdba8fc2c9a`（PR #6）；V2.1 增量：`feat/enterprise-upload-lifecycle-v1`（基于 main `6769d4ce15ff8f66aad0dfb554d649e84e3815e3`，Issue #7 通用上传生命周期，Draft PR 待审查）
 - 上游基线：`design/page-inventory-v1` @ `2e40d6261fa408ab2f6070c1145cb94410404a4b`（PR #2），base `main`
 - 文档所在分支：`design/page-inventory-v1`（PR #2，仍为 Draft）；本 V2.1 更新在 `feat/enterprise-upload-lifecycle-v1`
-- 关联设计：PR #8 `design/enterprise-upload-lifecycle-v1` @ `52d1a2ac6276d635ba93bd8a17cedb480fa6133f`（设计提案）；Issue #7 通用上传生命周期已按最小风险方案实现迁移 `0031_enterprise_upload_lifecycle`（扫描 worker/对象存储仍未实现）
+- 关联设计：PR #8 `design/enterprise-upload-lifecycle-v1` @ `52d1a2ac6276d635ba93bd8a17cedb480fa6133f`（设计提案）；Issue #7 通用上传生命周期已按最小风险方案实现迁移 `0031_enterprise_upload_lifecycle`（扫描 worker/对象存储适配器已实现可选组件，真实环境仍未部署验证）
 - 对应页面清单：`docs/product/PAGE_DESIGN_INVENTORY_V1.md`
 - 文档用途：区分“页面存在”“API 存在”“业务闭环已实现”三种状态，并固定当前代码事实。
 - 证据边界：V2.0 为源码静态审计；V2.1 增量基于本地隔离 PG16 集成测试与代码实现记录，未在生产 OIDC/真实 scanner/对象存储环境运行，未在真实部署执行迁移。状态表示“代码路径存在”，不表示环境已配置或业务已验收。
@@ -139,7 +139,7 @@ PR #6 叠加在 PR #2 之上，因此运行代码 = PR #6 HEAD `569ea27`。本�
 | 平台供应商目录管理 | 未实现 | 平台侧仅审核路由；`supplier_admission` 表未被代码引用；企业目录资料由企业自维护（`workbench.py:175/208`） | 审核通过 ≠ 入库；企业自报资料 ≠ 平台维护目录 | 最小：平台只读检索已通过申请的企业/工厂/产品摘要 + 状态筛选；不编辑企业自报数据，不新增核验结论 | ADM 权限、supplier_admission 语义定义 | 3 |
 | 平台审计检索 | 部分实现（仅写入） | 写入见 §2.1；无查询端点 | 审核详情是业务事件视图，不等于审计检索 | 最小：`GET /platform/audit-events`，按 actor/action/resource/time 过滤 + 分页；只读、平台权限；不做导出 | 平台权限、索引/保留策略 | 1（风险最低，复用现有表） |
 | 平台运营统计 | 未实现 | 无平台聚合 API；`/workbench/summary`（`workbench.py:86`）仅企业维度 | 企业工作台统计不能冒充平台运营 KPI | 最小：只读聚合（待审数量、按状态分布、平均审核时长），全部来自真实表；无虚构指标 | 平台权限、统计口径 | 2 |
-| 文件中心与独立文件生命周期 | 部分实现 | `workbench_files.py` + `files/page.tsx` + `upload_sessions.py`；通用上传会话/canonical scan state 已实现（迁移 0031），版本替换仍缺 | 申请附件是入库材料；文件中心是通用资产；旧附件保留为兼容投影 | 最小：先把“独立上传会话 + canonical scan state + 版本替换”作为单一受控路径；Issue #7 已完成上传会话/canonical scan state 与产品图片/文件中心接入，版本替换仍未实施 | 真实 scanner worker/provider、对象存储 | 4（外部扫描/存储能力仍待接入） |
+| 文件中心与独立文件生命周期 | 部分实现 | `workbench_files.py` + `files/page.tsx` + `upload_sessions.py`；通用上传会话/canonical scan state 已实现（迁移 0031），对象存储适配器已实现（默认 local/可选 S3 兼容），版本替换仍缺 | 申请附件是入库材料；文件中心是通用资产；旧附件保留为兼容投影 | 最小：先把“独立上传会话 + canonical scan state + 版本替换”作为单一受控路径；Issue #7 已完成上传会话/canonical scan state 与产品图片/文件中心接入，版本替换仍未实施 | 真实环境部署验证（scanner worker/provider、S3 兼容对象存储） | 4（真实扫描/对象存储部署验证仍待完成） |
 
 ## 5. 业务对象边界
 
@@ -159,7 +159,7 @@ PR #6 叠加在 PR #2 之上，因此运行代码 = PR #6 HEAD `569ea27`。本�
 | 1 | 平台审计检索 | 只读列表 + 过滤 + 分页 | 平台审计页（表格/筛选） | `GET /platform/audit-events` + 权限码 | `platform_audit_event` | 导出、修改、删除 |
 | 2 | 平台运营统计 | 真实计数与状态分布 | 平台首页卡片/表格 | 只读聚合端点 | application/review/audit | 虚构 KPI、预测 |
 | 3 | 平台供应商目录（只读） | 已通过申请的企业/工厂/产品摘要 | 平台目录列表/详情 | 只读检索 + 平台权限 | application、enterprise、factory、product | 编辑企业自报数据、认证标签 |
-| 4 | 独立文件生命周期 | 上传会话 + canonical scan state + 版本替换 | 文件中心上传/版本 UI | 迁移 0031 + `upload_sessions.py` + `nomi_*` 受控函数（通用上传/canonical 已实现）；版本替换待实现 | file_asset/version、scan_state、scan job、scanner worker | 版本替换需另行设计；真实 scanner worker/对象存储外部未接入 |
+| 4 | 独立文件生命周期 | 上传会话 + canonical scan state + 版本替换 | 文件中心上传/版本 UI | 迁移 0031 + `upload_sessions.py` + `nomi_*` 受控函数（通用上传/canonical/存储适配器已实现）；版本替换待实现 | file_asset/version、scan_state、scan job、scanner worker、对象存储 | 版本替换需另行设计；真实环境部署验证（scanner worker/对象存储 bucket）仍未完成 |
 | 5 | 官网线索中心 | 提交 + 平台只读列表 | 官网表单 + 平台线索页 | 提交 API、线索查询 API | 新线索表、隐私/留存策略 | CRM 漏斗、营销自动化 |
 | 6 | 采购寻源 | 需求记录 + 列表/详情 | 采购方工作台（另立范围） | 需求 CRUD + 消息关联 | 新需求表、采购方权限 | 报价、撮合、合同、支付 |
 
@@ -171,7 +171,7 @@ PR #6 叠加在 PR #2 之上，因此运行代码 = PR #6 HEAD `569ea27`。本�
 |---|---|---|
 | 真实浏览器 E2E | **NOT RUN** | 本轮为源码静态审计，未启动前端/后端，未执行 Playwright 或手工浏览器验收 |
 | 生产 OIDC | **未配置** | `config.py:18-21` 的 issuer/audience/JWKS 为空；登录页对 `oidc_not_configured` 有提示（`login/page.tsx`） |
-| 对象存储 | **未接入** | 使用本地私有目录 `private_storage_root`（`config.py:22`）与 `storage/local.py`；无 S3/OSS provider |
+| 对象存储 | **适配器已实现可选组件，未在真实环境部署验证** | `storage/factory.py` 选择 `local`（默认，`storage/local.py`）或 S3 兼容私有后端（`storage/s3.py`，boto3，条件防覆盖+校验和）；API 上传/读取与 scanner worker 均走统一工厂；默认仍为本地私有目录，未连接真实 S3/MinIO |
 | 扫描器与 worker | **已实现可选组件，未在真实环境部署验证** | `backend/app/storage/clamav.py`（ClamAV TCP zINSTREAM 适配器）与 `scanner_worker.py`（受控队列 + 签名回调 + 有界重试）已实现；fnOS compose 增加默认不启用的 `scanner` profile；API 默认仍 `UnavailableMalwareScanner`，未配置/启用时 fail-closed |
 | 数据库迁移 / PG16 测试 | **本地隔离库已验证（非生产）** | V2.1 在隔离 PG16 测试库执行迁移 0031 upgrade/downgrade 与 `tests/test_upload_lifecycle.py`；未在真实部署执行迁移 |
 | 平台后台权限实配 | **未验证** | 仅有 `require_platform_permission` 代码路径；未在真实身份环境验证 |

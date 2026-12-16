@@ -254,9 +254,11 @@ cd deployment/fnos && docker compose up -d --build
 - 通用企业上传生命周期（迁移 0031）已实现：产品图片与文件中心上传不再要求
   `supplier_application`，复用统一 `file_asset`/`file_asset_version` 与既有扫描任务/回调
   系统，canonical 扫描状态为 `file_asset_version_scan_state`；旧供应商申请附件路径保留。
-- **对象存储与文件版本替换仍未实现**；当前私有本地上传目录挂载于 `data/uploads`。
-  NOMI Taxonomy V1 seed 不会在部署时自动应用（`seed_nomi_taxonomy_v1.py --apply` 在生产
-  `APP_ENV` 下默认拒绝，需单独授权与操作）。
+- **对象存储适配器已实现，默认仍使用本地私有目录**：`PRIVATE_STORAGE_BACKEND=local`
+  使用 `data/uploads`；可选 `PRIVATE_STORAGE_BACKEND=s3` 接入 S3 兼容私有对象存储
+  （默认不启用、未在真实 S3/MinIO/NAS 环境验证，不会自动创建 bucket 或迁移旧对象）。
+  **文件版本替换仍未实现**。NOMI Taxonomy V1 seed 不会在部署时自动应用
+  （`seed_nomi_taxonomy_v1.py --apply` 在生产 `APP_ENV` 下默认拒绝，需单独授权与操作）。
 - Logto OSS 版页面保留 “Powered by Logto” 标识；管理员密码只保存在 NAS 的
   `.env.logto-admin`（0600），请尽快登录控制台修改并妥善保管。
 
@@ -271,7 +273,7 @@ cd deployment/fnos && docker compose up -d --build
     边计算 SHA-256；只有 clamd 返回 `OK` 且摘要匹配才返回 `clean`，超时/连接失败/
     协议错误/超长/摘要不符一律返回非 clean。
   - `backend/app/storage/scanner_worker.py`：通过受控 `claim_scan_jobs` 领取租约任务，
-    从只读挂载读取不可变对象，扫描后以签名回调
+    经统一存储工厂读取不可变对象（local 为只读挂载；s3 为只读存储包装），扫描后以签名回调
     `POST /api/v1/internal/scanner/{provider_id}/callback` 提交判定；回调投递失败调用
     `release_scan_job_dispatch_failure` 做有界重试；不直接写扫描状态表，不伪造 clean。
 - `.env` 关键变量：
@@ -312,6 +314,38 @@ cd deployment/fnos && docker compose up -d --build
   真实 ClamAV 病毒库或 NAS 部署验证。
 - 详细 API/状态机/回滚说明见 `docs/product/ENTERPRISE_UPLOAD_LIFECYCLE_API_V1.md`。
 
+### 私有对象存储（local / S3 兼容后端）
+
+- 实现：`backend/app/storage/base.py`（存储协议/对象 key 校验）、`local.py`（默认本地
+  适配器）、`s3.py`（S3 兼容适配器）、`factory.py`（后端选择与配置校验）。API 上传/
+  读取/清理与 scanner worker 均通过 `get_private_storage()`，`storage_key` 语义不变，
+  **不需要新迁移或新增数据库权限**。
+- 默认 `PRIVATE_STORAGE_BACKEND=local`，继续使用 `data/uploads`，现有部署行为不变；
+  scanner worker 仍只读挂载该目录。
+- 可选 `PRIVATE_STORAGE_BACKEND=s3`（仅配置项；本分支未在真实 S3/MinIO/NAS 启用）：
+  - 必填：`PRIVATE_STORAGE_S3_ENDPOINT_URL`（http/https origin，不含凭据/路径）、
+    `PRIVATE_STORAGE_S3_BUCKET`、`PRIVATE_STORAGE_S3_REGION`、
+    `PRIVATE_STORAGE_S3_ACCESS_KEY_ID`、`PRIVATE_STORAGE_S3_SECRET_ACCESS_KEY`；
+    可选 `PRIVATE_STORAGE_S3_ADDRESSING_STYLE`（默认 `path`）、
+    `PRIVATE_STORAGE_S3_TIMEOUT_SECONDS`（默认 30）。
+  - 配置在 API 启动与 worker 启动时校验；选择 `s3` 但配置缺失/非法时 fail-fast 拒绝
+    启动，**不会静默回退到本地目录**。
+  - 适配器使用条件写入 `If-None-Match: *` 保证 key 不可覆盖（已存在返回冲突而非覆盖），
+    并在 PutObject 发送 `x-amz-checksum-sha256`；不支持这些语义的 S3 兼容服务会失败
+    （fail-closed）。bucket 必须由运维预先创建并保持私有：禁止匿名读、公共 ACL、
+    公共 bucket policy 或公开 CDN 源；外部 endpoint 必须使用 TLS；凭证仅放部署 secrets，
+    不要写入仓库或日志。scanner worker 代码层只读，运维侧应为其使用只读权限凭证/策略。
+  - 从 `local` 切换到 `s3` 不会自动迁移对象：必须先按既有 `storage_key` 复制
+    `data/uploads` 中所有被引用的不可变对象到目标 bucket 并校验 SHA-256，确认完整后
+    再切换 `PRIVATE_STORAGE_BACKEND` 并重建 `api`/`scanner-worker`；未完成迁移前不得
+    仅改配置，否则已上传对象将不可读取（fail-closed，不泄露/不伪造内容）。
+  - 当前不含对象生命周期清理/保留策略、bucket 自动创建、跨后端自动迁移或签名 URL；
+    下载仍经受控 API 流式代理。
+- 测试：`backend/tests/test_private_object_storage.py` 覆盖配置校验、local/S3 只读
+  边界、key 校验、条件写入/摘要/AccessDenied/连接失败错误映射，以及通过回环
+  fake S3 HTTP 服务驱动真实 boto3 客户端完成 put/open/exists/delete/防覆盖；未连接
+  真实 MinIO/AWS S3，也未在 NAS 部署验证。
+
 ## 9. 常见问题
 
 | 现象 | 处理 |
@@ -326,4 +360,6 @@ cd deployment/fnos && docker compose up -d --build
 | 浏览器提示证书不受信任 | Caddy 内部 CA 自签证书，信任或导入 `root.crt` |
 | 上传成功但图片绑定 409 / 文件下载被拒 | 扫描器未配置/worker 未启动或扫描尚未 clean（fail-closed 预期）；配置 provider + 启动 `--profile scanner` 并确认回调完成 |
 | `scanner-worker` 启动即退出 / 日志 `SUPPLIER_SCANNER_PROVIDER_ID` 或 secret 错误 | 未配置或过短的 provider id / webhook secret；补齐 `.env` 后重建 worker；未配置时不要强制启动，API 保持 fail-closed |
+| `api`/`scanner-worker` 启动报 `PRIVATE_STORAGE_*` 配置错误 | `PRIVATE_STORAGE_BACKEND=s3` 时 endpoint/bucket/region/凭证/address style 缺失或非法；补齐 `.env` 后重建服务（不会回退 local） |
+| S3 模式下上传失败/下载 404 | 检查 bucket 私有配置、凭证权限、endpoint 连通性、服务是否支持 `If-None-Match: *` 与 SHA-256 checksum，以及旧对象是否已从 local 完整迁移；失败保持 fail-closed |
 | 8443/8444/8445 被占用 | 修改 `Caddyfile` 与 compose 端口映射，并同步 `.env` 中所有公开 URL |

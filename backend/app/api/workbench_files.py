@@ -16,7 +16,7 @@ from app.core.auth import get_current_account
 from app.core.config import get_settings
 from app.core.enterprise_access import find_active_enterprise_membership_role
 from app.db.session import get_db_session
-from app.storage.local import LocalPrivateStorage
+from app.storage.factory import get_private_storage
 from app.storage.streaming import iter_file_chunks
 
 router = APIRouter(prefix="/workbench/files", tags=["enterprise-file-center"])
@@ -982,10 +982,10 @@ async def download_enterprise_file(
             if version_id is None:
                 raise HTTPException(status_code=409, detail="No clean and available file version exists")
         version = await _require_clean_version(session, asset_id, version_id, enterprise_id)
-    storage = LocalPrivateStorage(get_settings().private_storage_root)
+    storage = get_private_storage(get_settings())
     try:
         file_obj = await run_in_threadpool(storage.open, version["storage_key"])
-    except (FileNotFoundError, ValueError):
+    except (FileNotFoundError, ValueError, OSError):
         raise HTTPException(status_code=404, detail="File content not found") from None
     filename = quote(version["file_name"] or asset["original_name"] or "enterprise-file")
     return StreamingResponse(

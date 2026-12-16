@@ -52,6 +52,7 @@ from app.api.workbench_products import router as workbench_products_router
 from app.api.workbench_search import router as workbench_search_router
 from app.core.config import get_settings
 from app.db.session import dispose_engine
+from app.storage.factory import validate_private_storage_settings
 
 
 @asynccontextmanager
@@ -62,6 +63,7 @@ async def lifespan(_: FastAPI):
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    validate_private_storage_settings(settings)
     app = FastAPI(title=settings.app_name, version="0.1.0", lifespan=lifespan)
     # CORS is an explicit origin allowlist in every environment, including production.
     # Bearer-token APIs do not need cross-origin cookies; never enable credentialed CORS.

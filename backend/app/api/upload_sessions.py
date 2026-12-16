@@ -30,7 +30,7 @@ from app.api.workbench_products import _require_writer
 from app.core.auth import get_current_account
 from app.core.config import get_settings
 from app.db.session import get_db_session
-from app.storage.local import LocalPrivateStorage
+from app.storage.factory import get_private_storage
 
 router = APIRouter(prefix="/workbench/upload-sessions", tags=["enterprise-upload-sessions"])
 
@@ -409,7 +409,7 @@ async def upload_session_content(
                     )
 
                 if row["consumed_at"] is None:
-                    storage = LocalPrivateStorage(settings.private_storage_root)
+                    storage = get_private_storage(settings)
                     stored = await run_in_threadpool(
                         storage.put,
                         row["storage_key"],
@@ -476,7 +476,7 @@ async def upload_session_content(
                 )
     except Exception:
         if stored_key is not None:
-            storage = LocalPrivateStorage(settings.private_storage_root)
+            storage = get_private_storage(settings)
             await run_in_threadpool(storage.delete, stored_key)
         raise
     finally:

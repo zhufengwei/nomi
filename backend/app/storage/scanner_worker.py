@@ -36,8 +36,9 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import Settings, get_settings
+from app.storage.base import StorageAdapter
 from app.storage.clamav import ClamAvTcpScanner
-from app.storage.local import LocalPrivateStorage
+from app.storage.factory import get_private_storage
 from app.storage.scan_jobs import claim_scan_jobs, release_scan_job_dispatch_failure
 from app.storage.scanning import MalwareScanResult, MalwareScanStatus, is_scan_approved
 from app.storage.scanning_webhook import sign_scanner_webhook
@@ -187,7 +188,7 @@ class ScanWorker:
         config: ScanWorkerConfig,
         session_factory: async_sessionmaker[AsyncSession],
         scanner: Any,
-        storage: LocalPrivateStorage,
+        storage: StorageAdapter,
         callback_sender: CallbackSender | None = None,
     ) -> None:
         self.config = config
@@ -380,7 +381,7 @@ def build_worker(settings: Settings) -> tuple[ScanWorker, Any, str]:
         timeout_seconds=config.clamav_timeout_seconds,
         max_bytes=config.max_object_bytes,
     )
-    storage = LocalPrivateStorage(settings.private_storage_root, read_only=True)
+    storage = get_private_storage(settings, read_only=True)
     worker = ScanWorker(
         config=config,
         session_factory=session_factory,

@@ -5,7 +5,7 @@ import tempfile
 from pathlib import Path
 from typing import BinaryIO
 
-from app.storage.base import StoredObject
+from app.storage.base import StoredObject, validate_storage_key
 
 
 class LocalPrivateStorage:
@@ -13,6 +13,7 @@ class LocalPrivateStorage:
 
     def __init__(self, root: str | Path, *, read_only: bool = False) -> None:
         self.root = Path(root).expanduser().resolve()
+        self.read_only = read_only
         if read_only:
             if not self.root.is_dir():
                 raise FileNotFoundError("Private storage root does not exist")
@@ -21,12 +22,7 @@ class LocalPrivateStorage:
         os.chmod(self.root, 0o700)
 
     def _target_path(self, key: str, *, create_parents: bool = False) -> Path:
-        if not isinstance(key, str) or not key or "\\" in key or "\x00" in key:
-            raise ValueError("Invalid storage key")
-
-        parts = key.split("/")
-        if any(part in ("", ".", "..") or ":" in part for part in parts):
-            raise ValueError("Invalid storage key")
+        parts = validate_storage_key(key)
 
         current = self.root
         for part in parts[:-1]:
@@ -48,6 +44,8 @@ class LocalPrivateStorage:
     def put(self, key: str, source: BinaryIO, *, max_bytes: int) -> StoredObject:
         if max_bytes <= 0:
             raise ValueError("max_bytes must be greater than zero")
+        if self.read_only:
+            raise PermissionError("Private storage is read-only")
 
         target = self._target_path(key, create_parents=True)
         if target.exists():
@@ -101,6 +99,8 @@ class LocalPrivateStorage:
             raise
 
     def delete(self, key: str) -> None:
+        if self.read_only:
+            raise PermissionError("Private storage is read-only")
         target = self._target_path(key)
         target.unlink(missing_ok=True)
 

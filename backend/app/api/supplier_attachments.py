@@ -21,7 +21,7 @@ from app.api.upload_errors import upload_http_error
 from app.core.auth import get_current_account
 from app.core.config import get_settings
 from app.db.session import get_db_session
-from app.storage.local import LocalPrivateStorage
+from app.storage.factory import get_private_storage
 
 router = APIRouter(prefix="/supplier-applications", tags=["supplier-attachments"])
 
@@ -390,7 +390,7 @@ async def upload_supplier_attachment(
                 if application["status"] not in ("draft", "supplement_required"):
                     raise HTTPException(status_code=409, detail="Supplier application is not editable")
 
-                storage = LocalPrivateStorage(settings.private_storage_root)
+                storage = get_private_storage(settings)
                 stored = await run_in_threadpool(
                     storage.put,
                     intent["storage_key"],
@@ -460,7 +460,7 @@ async def upload_supplier_attachment(
                 )
     except Exception:
         if stored_key is not None:
-            storage = LocalPrivateStorage(settings.private_storage_root)
+            storage = get_private_storage(settings)
             await run_in_threadpool(storage.delete, stored_key)
         raise
     finally:
@@ -532,7 +532,7 @@ async def download_supplier_attachment(
         raise HTTPException(status_code=404, detail="Verified attachment not found")
 
     settings = get_settings()
-    storage = LocalPrivateStorage(settings.private_storage_root)
+    storage = get_private_storage(settings)
     try:
         handle = await run_in_threadpool(storage.open, attachment["storage_key"])
     except (FileNotFoundError, ValueError, OSError) as exc:

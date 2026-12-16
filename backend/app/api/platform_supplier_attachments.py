@@ -13,7 +13,7 @@ from starlette.responses import StreamingResponse
 from app.core.config import get_settings
 from app.core.platform_permissions import require_platform_permission
 from app.db.session import get_db_session
-from app.storage.local import LocalPrivateStorage
+from app.storage.factory import get_private_storage
 
 router = APIRouter(
     prefix="/platform/supplier-applications",
@@ -156,7 +156,7 @@ async def download_platform_supplier_attachment(
     if attachment is None:
         raise HTTPException(status_code=404, detail="Verified attachment not found")
 
-    storage = LocalPrivateStorage(get_settings().private_storage_root)
+    storage = get_private_storage(get_settings())
     try:
         handle = await run_in_threadpool(storage.open, attachment["storage_key"])
     except (FileNotFoundError, ValueError, OSError) as exc:

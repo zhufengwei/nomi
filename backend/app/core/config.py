@@ -25,6 +25,14 @@ class Settings(BaseSettings):
         default_factory=lambda: ["RS256", "ES256", "ES384", "PS256"]
     )
     private_storage_root: str = "var/private-uploads"
+    private_storage_backend: str = "local"
+    private_storage_s3_endpoint_url: str = ""
+    private_storage_s3_bucket: str = ""
+    private_storage_s3_region: str = "us-east-1"
+    private_storage_s3_access_key_id: str = Field(default="", repr=False)
+    private_storage_s3_secret_access_key: str = Field(default="", repr=False)
+    private_storage_s3_addressing_style: str = "path"
+    private_storage_s3_timeout_seconds: int = Field(default=30, ge=1, le=300)
     supplier_attachment_max_bytes: int = Field(default=20 * 1024 * 1024, ge=1, le=100 * 1024 * 1024)
     supplier_upload_intent_ttl_seconds: int = Field(default=600, ge=60, le=1800)
     supplier_scanner_provider_id: str = ""
