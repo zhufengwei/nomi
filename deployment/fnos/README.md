@@ -21,7 +21,7 @@ PostgreSQL 角色分离 + Alembic 迁移 + 最小权限授权 + FastAPI + 自托
 | `frontend` | Next.js 生产前端（含 BFF `/api/auth/*`、`/api/backend/*`） | 无（仅 Docker 内网） |
 | `caddy` | 反向代理 + 内部 CA 自签 TLS | `0.0.0.0:8443/8444/8445` |
 
-公开入口（默认 `NOMI_PUBLIC_HOST=192.168.100.133`）：
+公开入口（默认 `NOMI_PUBLIC_HOST=nas.local`）：
 
 - `https://<host>:8443`：NOMI 前端入口（工作台 / 平台管理后台 `/platform-admin`）
 - `https://<host>:8444`：Logto OIDC（issuer `https://<host>:8444/oidc`）
@@ -114,6 +114,12 @@ curl -skI https://127.0.0.1:8443/login     # 200/3xx
 > `docker cp nomi-supplier-caddy-1:/data/caddy/pki/authorities/local/root.crt ./nomi-caddy-root.crt`。
 > 若需公网域名 + 可信证书，应改为经既有 TLS 入口/受控 ACME 签发，并同步更新
 > `.env` 中的 `NOMI_PUBLIC_HOST`、`NOMI_OIDC_*`、`NOMI_PUBLIC_ORIGINS` 与 Logto 端点。
+>
+> **必须使用主机名而不是裸 IP**：多数客户端对 IP 字面量不发 TLS SNI，Caddy 内部
+> 证书匹配会握手失败（`tlsv1 alert internal error`）。默认使用 fnOS 的
+> `nas.local`（mDNS，Windows/macOS 可直接解析；其他设备可在路由器/本地 hosts
+> 添加 `192.168.100.133 nas.local`）。如改用其他主机名，请同步替换 `.env` 中
+> 所有 `nas.local`。
 
 ## 5. Logto 初始化（首次部署一次）
 
@@ -123,7 +129,7 @@ curl -skI https://127.0.0.1:8443/login     # 200/3xx
 在装有 Node 22 + Chrome 的电脑上，先建立 SSH 隧道（保持运行）：
 
 ```powershell
-ssh -N -L 3301:127.0.0.1:3301 -L 3302:127.0.0.1:3302 admin@192.168.100.133
+ssh -N -L 3301:127.0.0.1:3301 -L 3302:127.0.0.1:3302 admin@nas.local
 ```
 
 另开终端，在仓库根目录读取 NAS 上 `.env.logto-admin` 里的 `LOGTO_ADMIN_PASSWORD`
@@ -141,10 +147,10 @@ SPA 应用、默认角色 `nomi_user`、HTTP Email connector 占位）：
 ```powershell
 $env:LOGTO_ENDPOINT = "http://127.0.0.1:3301"
 $env:LOGTO_ADMIN_ENDPOINT = "http://127.0.0.1:3302"
-$env:LOGTO_API_RESOURCE_INDICATOR = "https://192.168.100.133:8443/api/v1"
+$env:LOGTO_API_RESOURCE_INDICATOR = "https://nas.local:8443/api/v1"
 $env:LOGTO_SPA_APP_NAME = "NOMI Web"
-$env:LOGTO_SPA_REDIRECT_URI = "https://192.168.100.133:8443/api/auth/callback"
-$env:LOGTO_SPA_POST_LOGOUT_URI = "https://192.168.100.133:8443/login"
+$env:LOGTO_SPA_REDIRECT_URI = "https://nas.local:8443/api/auth/callback"
+$env:LOGTO_SPA_POST_LOGOUT_URI = "https://nas.local:8443/login"
 $env:LOGTO_EMAIL_CONNECTOR_ENDPOINT = "http://mail-relay:4318/logto-email"
 node scripts/provision-logto.mjs
 ```
@@ -152,8 +158,8 @@ node scripts/provision-logto.mjs
 记录输出的 SPA `client id`（非敏感），然后在 NAS 上编辑 `.env`：
 
 ```dotenv
-LOGTO_ENDPOINT=https://192.168.100.133:8444
-LOGTO_ADMIN_ENDPOINT=https://192.168.100.133:8445
+LOGTO_ENDPOINT=https://nas.local:8444
+LOGTO_ADMIN_ENDPOINT=https://nas.local:8445
 NOMI_OIDC_CLIENT_ID=<provision 输出的 client id>
 ```
 
@@ -163,7 +169,7 @@ docker compose up -d logto frontend   # 重建容器以加载最终端点与 cli
 
 ### 登录体验与邮件
 
-- 登录 `https://192.168.100.133:8445` 进入 Logto 管理控制台（浏览器接受自签证书）：
+- 登录 `https://nas.local:8445` 进入 Logto 管理控制台（浏览器接受自签证书）：
   - **Sign-in experience**：注册标识 `Email` + 邮箱验证码；登录 `Email + Password`；
     忘记密码 `Email verification code`（与开发脚本
     `scripts/configure-logto-dev-experience.mjs --show` 展示的目标一致）。

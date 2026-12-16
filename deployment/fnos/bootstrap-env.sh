@@ -13,7 +13,7 @@ if [ -f .env ]; then
   exit 1
 fi
 
-PUBLIC_HOST="${NOMI_PUBLIC_HOST:-192.168.100.133}"
+PUBLIC_HOST="${NOMI_PUBLIC_HOST:-nas.local}"
 PG_VOLUME="${NOMI_PG_VOLUME:-nomi_prod_postgres_data}"
 LEGACY_ENV="${NOMI_LEGACY_ENV:-}"
 rand() {

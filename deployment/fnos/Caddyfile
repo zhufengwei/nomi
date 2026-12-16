@@ -12,17 +12,17 @@
 	admin off
 }
 
-https://{$NOMI_PUBLIC_HOST:192.168.100.133}:8443 {
+https://{$NOMI_PUBLIC_HOST:nas.local}:8443 {
 	tls internal
 	reverse_proxy frontend:3000
 }
 
-https://{$NOMI_PUBLIC_HOST:192.168.100.133}:8444 {
+https://{$NOMI_PUBLIC_HOST:nas.local}:8444 {
 	tls internal
 	reverse_proxy logto:3001
 }
 
-https://{$NOMI_PUBLIC_HOST:192.168.100.133}:8445 {
+https://{$NOMI_PUBLIC_HOST:nas.local}:8445 {
 	tls internal
 	reverse_proxy logto:3002
 }

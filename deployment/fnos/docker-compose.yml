@@ -262,7 +262,7 @@ services:
       - "${CADDY_BIND:-0.0.0.0}:8444:8444"
       - "${CADDY_BIND:-0.0.0.0}:8445:8445"
     environment:
-      NOMI_PUBLIC_HOST: ${NOMI_PUBLIC_HOST:-192.168.100.133}
+      NOMI_PUBLIC_HOST: ${NOMI_PUBLIC_HOST:-nas.local}
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
