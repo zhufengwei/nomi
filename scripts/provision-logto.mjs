@@ -40,7 +40,6 @@ const appName = process.env.LOGTO_SPA_APP_NAME || "NOMI Web (dev)";
 const redirectUri = process.env.LOGTO_SPA_REDIRECT_URI || "http://localhost:3100/api/auth/callback";
 const postLogoutRedirectUri = process.env.LOGTO_SPA_POST_LOGOUT_URI || "http://localhost:3100/login";
 const corsOrigin = new URL(redirectUri).origin;
-const emailConnectorEndpoint = process.env.LOGTO_EMAIL_CONNECTOR_ENDPOINT || "http://host.docker.internal:4318/logto-email";
 const apiPermissionName = process.env.LOGTO_API_PERMISSION || "access";
 const roleName = process.env.LOGTO_USER_ROLE || "nomi_user";
 
@@ -540,33 +539,6 @@ async function createApplication(cdp) {
   return appId;
 }
 
-async function ensureEmailConnector(cdp) {
-  await cdp.send("Page.navigate", { url: `${adminEndpoint}/console/connectors/passwordless` });
-  await waitFor(() => cdp.evaluate("document.body.innerText.includes('Email and SMS connectors')"), "connectors page");
-  await sleep(1200);
-  const configured = await cdp.evaluate("/HTTP Email/i.test(document.body.textContent || '')");
-  if (configured) {
-    console.log("Email connector already present: HTTP Email");
-    return;
-  }
-  await cdp.send("Page.navigate", { url: `${adminEndpoint}/console/connectors/passwordless/create/Email` });
-  await waitFor(() => cdp.evaluate("Boolean(document.querySelector('input[type=radio][value=http-email]'))"), "email connector list");
-  await cdp.evaluate("(() => { const input = document.querySelector('input[type=radio][value=http-email]'); (input.closest('[role=radio]') || input).click(); return true; })()");
-  await sleep(600);
-  if (!(await clickByText(cdp, "Next"))) throw new Error("Next button not found on connector list");
-  await waitFor(() => cdp.evaluate("Boolean(document.querySelector('input[name=\"formConfig.endpoint\"]'))"), "http email connector form");
-  await fillInput(cdp, "formConfig.endpoint", emailConnectorEndpoint);
-  const authorization = process.env.LOGTO_EMAIL_CONNECTOR_AUTHORIZATION;
-  if (authorization) await fillInput(cdp, "formConfig.authorization", authorization);
-  await sleep(300);
-  if (!(await clickByText(cdp, "Save and Done"))) throw new Error("Save and Done button not found");
-  await waitFor(() => cdp.evaluate("!location.pathname.includes('/guide/http-email')"), "connector saved");
-  await sleep(1200);
-  const active = await cdp.evaluate("/HTTP Email/i.test(document.body.textContent || '')");
-  if (!active) throw new Error("email connector was not activated");
-  console.log(`Configured email connector: HTTP Email -> ${emailConnectorEndpoint}`);
-}
-
 async function ensureDefaultApiResource(cdp) {
   await cdp.send("Page.navigate", { url: `${adminEndpoint}/console/api-resources` });
   await waitFor(() => cdp.evaluate(`document.body.textContent.includes(${JSON.stringify(resourceName)})`), "api resources list");
@@ -829,7 +801,6 @@ async function main(profileDir) {
   await ensureApiAccessTokenClaims(cdp);
   const appId = await createApplication(cdp);
   await configureApplication(cdp, appId);
-  await ensureEmailConnector(cdp);
   await ensureRole(cdp);
 
   const discovery = await (await fetch(`${endpoint}/oidc/.well-known/openid-configuration`)).json();
