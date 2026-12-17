@@ -7,8 +7,8 @@
  * `jwt.accessToken` customizer so the claims are cryptographically bound to
  * the access token Logto issues for the NOMI API resource.
  *
- * Username is the end-user sign-in identifier. Email remains optional profile
- * data; its verification state is mirrored only when a primary email exists.
+ * Username is the end-user sign-in identifier. Email claims are intentionally
+ * omitted; they are not needed for NOMI authentication or authorization.
  *
  * Contract for Logto 1.40.1 (`JwtCustomizerLibrary.runScriptInLocalVm`):
  * the script must define a top-level `getCustomJwtClaims` function and return
@@ -18,12 +18,6 @@
 export const NOMI_ACCESS_TOKEN_CLAIMS_SCRIPT = `const getCustomJwtClaims = async ({ context }) => {
   const user = (context && context.user) || {};
   const claims = {};
-  if (user.primaryEmail) {
-    claims.email = user.primaryEmail;
-    claims.email_verified = true;
-  } else {
-    claims.email_verified = false;
-  }
   if (user.name || user.username) {
     claims.name = user.name || user.username;
   }
