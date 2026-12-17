@@ -195,29 +195,6 @@ services:
       - "${LOGTO_INTERNAL_BIND:-127.0.0.1}:${LOGTO_INTERNAL_ADMIN_PORT:-3302}:3002"
     logging: *default-logging
 
-  # Logto HTTP Email connector 的中继：把验证码邮件经运维提供的 SMTP 发出。
-  # 仅位于 Docker 内网（不发布宿主机端口）；未填 SMTP_HOST 时投递返回 502。
-  mail-relay:
-    image: python:3.13-alpine
-    restart: unless-stopped
-    environment:
-      MAIL_RELAY_PORT: "4318"
-      MAIL_RELAY_PATH: /logto-email
-      SMTP_HOST: ${SMTP_HOST:-}
-      SMTP_PORT: ${SMTP_PORT:-587}
-      SMTP_SECURITY: ${SMTP_SECURITY:-starttls}
-      SMTP_USERNAME: ${SMTP_USERNAME:-}
-      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
-      SMTP_FROM: ${SMTP_FROM:-}
-      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-NOMI}
-      SMTP_TIMEOUT_SECONDS: ${SMTP_TIMEOUT_SECONDS:-15}
-      LOGTO_EMAIL_AUTHORIZATION: ${LOGTO_EMAIL_AUTHORIZATION:-}
-      TZ: ${TZ:-Asia/Shanghai}
-    volumes:
-      - ./mail_relay.py:/app/mail_relay.py:ro
-    command: ["python", "/app/mail_relay.py"]
-    logging: *default-logging
-
   frontend:
     build:
       # 前端镜像需要仓库根的上下文；Dockerfile 放在本目录。
