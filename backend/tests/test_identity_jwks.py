@@ -325,6 +325,29 @@ def test_username_only_access_tokens_can_create_enterprises() -> None:
             engine = create_engine(settings.database_url.replace("+asyncpg", "+psycopg"))
             try:
                 with engine.begin() as connection:
+                    connection.execute(
+                        text(
+                            """
+                            DELETE FROM platform_audit_event
+                            WHERE actor_account_id IN (
+                                SELECT id FROM user_account
+                                WHERE identity_provider = :provider_id
+                                  AND subject_id = ANY(:subjects)
+                            )
+                            OR resource_id IN (
+                                SELECT id FROM enterprise WHERE legal_name = ANY(:names)
+                            )
+                            OR metadata->>'enterprise_id' IN (
+                                SELECT id::text FROM enterprise WHERE legal_name = ANY(:names)
+                            )
+                            """
+                        ),
+                        {
+                            "provider_id": provider_id,
+                            "subjects": list(subjects.values()),
+                            "names": enterprise_names,
+                        },
+                    )
                     leaked_enterprises = [
                         row[0]
                         for row in connection.execute(
