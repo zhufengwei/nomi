@@ -11,9 +11,15 @@ ROOT = Path(__file__).resolve().parent
 API_BASE = "https://comtradeapi.un.org/public/v1/preview/C/A/HS"
 ALLOWED_FLOWS = {"M", "X"}
 
+
 class Handler(BaseHTTPRequestHandler):
     def _send(self, status, body, content_type="application/json; charset=utf-8"):
-        payload = body if isinstance(body, bytes) else body.encode("utf-8")
+        if isinstance(body, bytes):
+            payload = body
+        elif content_type.startswith("application/json"):
+            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        else:
+            payload = str(body).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
@@ -80,6 +86,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         print("[NOMI]", fmt % args)
+
 
 if __name__ == "__main__":
     host, port = "127.0.0.1", 8765
