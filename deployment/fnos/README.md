@@ -151,7 +151,6 @@ $env:LOGTO_API_RESOURCE_INDICATOR = "https://nas.local:8443/api/v1"
 $env:LOGTO_SPA_APP_NAME = "NOMI Web"
 $env:LOGTO_SPA_REDIRECT_URI = "https://nas.local:8443/api/auth/callback"
 $env:LOGTO_SPA_POST_LOGOUT_URI = "https://nas.local:8443/login"
-$env:LOGTO_EMAIL_CONNECTOR_ENDPOINT = "http://mail-relay:4318/logto-email"
 node scripts/provision-logto.mjs
 ```
 
@@ -167,22 +166,15 @@ NOMI_OIDC_CLIENT_ID=<provision 输出的 client id>
 docker compose up -d logto frontend   # 重建容器以加载最终端点与 client id
 ```
 
-### 登录体验与邮件
+### 登录体验（无需邮件服务器）
 
 - 登录 `https://nas.local:8445` 进入 Logto 管理控制台（浏览器接受自签证书）：
-  - **Sign-in experience**：注册标识 `Email` + 邮箱验证码；登录 `Email + Password`；
-    忘记密码 `Email verification code`（与开发脚本
-    `scripts/configure-logto-dev-experience.mjs --show` 展示的目标一致）。
-  - **Connectors → Email**：provision 脚本会创建指向 `http://mail-relay:4318/logto-email`
-    的 HTTP Email connector；`mail-relay` 容器（`mail_relay.py`，仅 Docker 内网）
-    把 Logto 的验证码邮件经 `.env` 中的 SMTP 设置发出。在 `.env` 填写
-    `SMTP_HOST`、`SMTP_PORT`（默认 587）、`SMTP_SECURITY`（`starttls`/`ssl`/`none`）、
-    `SMTP_USERNAME`、`SMTP_PASSWORD`、`SMTP_FROM`、`SMTP_FROM_NAME` 后执行
-    `docker compose up -d mail-relay`。**未配置 SMTP 前，新用户无法完成邮箱验证，
-    自助创建企业会被后端 403 `verified_email_required` 拒绝**；登录/只读工作台仍可用。
-  - Custom JWT claims（`email`/`email_verified`/`name`）已由 provision 脚本写入，
-    不要在控制台清除；`email_verified` 仅在用户主邮箱通过验证后为 `true`。
-- 首位平台管理员：先在 `https://nas.local:8443` 正常注册并完成邮箱验证（至少登录一次，
+  - **Sign-in experience**：注册标识选择 `Username`，启用 `Create your password`，关闭邮箱/手机号验证。
+  - **Sign-in**：只启用 `Username + Password`。
+  - 不配置 Email connector，不需要 SMTP、Mailpit 或邮件中继服务。
+  - **密码找回**：由于账号不绑定邮箱，关闭自助邮件找回；用户忘记密码时，由经过授权的平台运维在 Logto 用户管理中核验身份后重置密码，并记录操作。不得通过共享初始密码或非安全渠道传递密码。
+  - API Custom JWT claims（`name` / `preferred_username`）由 provision 脚本写入，仅用于可选展示信息；NOMI 认证与企业创建以签名访问令牌的 `sub` 为准。
+- 首位平台管理员：先在 `https://nas.local:8443` 使用用户名 + 密码正常注册并登录一次，
   使 `user_account` 行创建），然后由运维在 NAS 上执行线下受控 SQL
   （`backend/scripts/bootstrap_platform_admin.sql`，要求目标与授权账号均为 active，
   授予 `platform_admin` 并写入 `platform_access.bootstrap_platform_admin` 审计）：
@@ -198,7 +190,7 @@ docker compose up -d logto frontend   # 重建容器以加载最终端点与 cli
   ```
 
   其中 `subject_id` 与 `user_account.id` 可由只读查询获得：
-  `SELECT id, subject_id, email FROM user_account WHERE email = '<管理员邮箱>';`。
+  `SELECT id, subject_id, display_name FROM user_account WHERE identity_provider = 'logto' AND subject_id = '<Logto 用户 sub>';`。
   迁移只创建平台角色/权限，不会自动给任何账号授权；之后可在 `/platform-admin` 使用。
 
 ## 6. 备份与恢复
@@ -299,7 +291,7 @@ cd deployment/fnos && docker compose up -d --build
 | `db-grants` 报 runtime 权限残留/函数 EXECUTE 不符 | 不要手工给 `nomi_runtime` 授权；按脚本报错清理后重跑 |
 | 登录跳转 `oidc_not_configured` | `.env` 中 OIDC 变量未填或未重建 `frontend` |
 | 登录后回跳 `invalid_identity_token` / 401 | `OIDC_ISSUER` / `NOMI_OIDC_ISSUER` 与 Logto 最终 `LOGTO_ENDPOINT` 不一致；确认已用最终 HTTPS 端点重建 `logto` 与 `frontend` |
-| 创建企业 403 `verified_email_required` | 用户邮箱未验证（Logto 未配置可用邮件连接器或未完成验证码） |
+| 用户忘记密码 | 通过授权的 Logto 管理员在用户管理中核验身份并重置；当前不提供邮件自助找回 |
 | 浏览器提示证书不受信任 | Caddy 内部 CA 自签证书，信任或导入 `root.crt` |
 | 上传成功但图片绑定 409 / 文件下载被拒 | 扫描器未配置或扫描尚未 clean（fail-closed 预期）；配置真实 provider/dispatcher 并完成回调 |
 | 8443/8444/8445 被占用 | 修改 `Caddyfile` 与 compose 端口映射，并同步 `.env` 中所有公开 URL |
