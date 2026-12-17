@@ -174,6 +174,7 @@ docker compose up -d logto frontend   # 重建容器以加载最终端点与 cli
   - 不配置 Email connector，不需要 SMTP、Mailpit 或邮件中继服务。
   - **密码找回**：由于账号不绑定邮箱，关闭自助邮件找回；用户忘记密码时，由经过授权的平台运维在 Logto 用户管理中核验身份后重置密码，并记录操作。不得通过共享初始密码或非安全渠道传递密码。
   - API Custom JWT claims（`name` / `preferred_username`）由 provision 脚本写入，仅用于可选展示信息；NOMI 认证与企业创建以签名访问令牌的 `sub` 为准。
+- **已有账号切换**：生产环境不能直接关闭旧邮箱登录。先保留 Email + Password（仍不需要邮件服务器）作为过渡入口，让旧用户补齐唯一 username；确认旧账号均可用用户名登录后，再关闭 Email 登录。详细步骤见 `deployment/logto/README.md` 的“现有账号切换注意事项”。
 - 首位平台管理员：先在 `https://nas.local:8443` 使用用户名 + 密码正常注册并登录一次，
   使 `user_account` 行创建，然后由运维在 NAS 上执行线下受控 SQL
   （`backend/scripts/bootstrap_platform_admin.sql`，要求目标与授权账号均为 active，
