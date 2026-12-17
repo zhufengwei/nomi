@@ -161,7 +161,7 @@ jobs:
           NOMI_OIDC_POST_LOGOUT_REDIRECT_URI: http://localhost:3000/login
           NOMI_OIDC_ISSUER: ${{ env.E2E_OIDC_ISSUER }}
           NOMI_OIDC_JWKS_URL: ${{ env.E2E_OIDC_JWKS_URL }}
-          NOMI_OIDC_SCOPE: openid profile email
+          NOMI_OIDC_SCOPE: openid profile
           NOMI_OIDC_RESOURCE: ${{ env.E2E_OIDC_AUDIENCE }}
         run: |
           nohup npm run start -- --hostname 127.0.0.1 --port 3000 > /tmp/nomi-next.log 2>&1 &
