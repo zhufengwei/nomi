@@ -210,6 +210,7 @@ async function registerIfSignIn(cdp, username, password) {
     await waitFor(() => cdp.evaluate("location.pathname.includes('/register') || Boolean(document.querySelector('input[name=identifier]'))"), "Logto register page", 30000);
   }
 
+  // Logto renders the username identifier with either field name across hosted UI builds.
   await waitFor(() => cdp.evaluate("Boolean(document.querySelector('input[name=identifier], input[name=username]'))"), "Logto username identifier input", 30000);
   const identifierSelector = await cdp.evaluate("document.querySelector('input[name=identifier]') ? 'input[name=identifier]' : 'input[name=username]'");
   await setInput(cdp, identifierSelector, username);
