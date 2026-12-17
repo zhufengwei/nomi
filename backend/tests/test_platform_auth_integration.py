@@ -1281,7 +1281,8 @@ def test_enterprise_creation_allows_username_only_identity(monkeypatch) -> None:
                         ),
                         {"ids": account_ids},
                     ).scalar_one()
-                    == len(account_ids)                )
+                    == len(account_ids)
+                )
                 assert (
                     connection.execute(
                         text(
@@ -1291,7 +1292,8 @@ def test_enterprise_creation_allows_username_only_identity(monkeypatch) -> None:
                         ),
                         {"ids": account_ids},
                     ).scalar_one()
-                    == len(account_ids)                )
+                    == len(account_ids)
+                )
                 assert (
                     connection.execute(
                         text(
@@ -1301,7 +1303,8 @@ def test_enterprise_creation_allows_username_only_identity(monkeypatch) -> None:
                         ),
                         {"ids": account_ids},
                     ).scalar_one()
-                    == len(account_ids)                )
+                    == len(account_ids)
+                )
     finally:
         with engine.begin() as connection:
             enterprise_ids = [
