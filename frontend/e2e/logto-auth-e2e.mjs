@@ -210,8 +210,9 @@ async function registerIfSignIn(cdp, username, password) {
     await waitFor(() => cdp.evaluate("location.pathname.includes('/register') || Boolean(document.querySelector('input[name=identifier]'))"), "Logto register page", 30000);
   }
 
-  await waitFor(() => cdp.evaluate("Boolean(document.querySelector('input[name=identifier]'))"), "Logto username identifier input", 30000);
-  await setInput(cdp, "input[name=identifier]", username);
+  await waitFor(() => cdp.evaluate("Boolean(document.querySelector('input[name=identifier], input[name=username]'))"), "Logto username identifier input", 30000);
+  const identifierSelector = await cdp.evaluate("document.querySelector('input[name=identifier]') ? 'input[name=identifier]' : 'input[name=username]'");
+  await setInput(cdp, identifierSelector, username);
   assert(
     await clickSubmitLabel(cdp, ["注册", "继续", "Continue", "Create account", "Next"]),
     "Logto username registration step did not expose a continue button",
@@ -296,6 +297,7 @@ async function main() {
     const payload = JSON.parse(Buffer.from(access.value.split(".")[1], "base64url").toString("utf8"));
     assert(payload.aud === API_RESOURCE, `Access token audience is not the API resource: ${payload.aud}`);
     assert(typeof payload.sub === "string" && payload.sub.length > 0, "Access token subject missing");
+    assert(!("email" in payload) && !("email_verified" in payload), "Username-only Logto access token must not include email claims");
     // Username is the authentication identifier. Email is intentionally absent
     // and must not be required by FastAPI account resolution.
     assert(
