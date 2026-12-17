@@ -50,7 +50,7 @@ node scripts/provision-logto.mjs
 
 ## 开发租户：用户名 + 密码（无邮箱依赖）
 
-开发栈的默认租户是“用户名注册、不做邮箱验证”。真实 E2E 需要邮箱注册 + 验证码 + 找回密码，可用脚本把**隔离租户**切换为：
+开发栈与真实浏览器 E2E 统一使用用户名 + 密码，无需邮箱验证。可用脚本把**隔离租户**配置为：
 
 ```powershell
 node scripts/configure-logto-dev-experience.mjs
@@ -118,7 +118,7 @@ node e2e/logto-auth-e2e.mjs
 
 ## 已知限制（本阶段）
 
-- **短信**：未配置短信连接器，也不在 V1 范围；Logto 控制台中保留 SMS 能力，但 NOMI 不支持短信登录/验证，企业创建边界也只接受已验证邮箱声明，不接受手机号/短信替代。
+- **短信**：不在 V1 登录范围；NOMI 只启用用户名 + 密码。
 - **邮件**：NOMI 注册、登录和企业创建不依赖邮件服务。关闭 Logto 邮件找回；忘记密码由授权管理员在 Logto 用户管理中核验身份后重置。
 - **企业创建/成为 Owner**：已实现自助创建企业（`POST /workbench/enterprises`，创建者为 Owner，待平台审核/非认证）；仅要求有效签名 OIDC 访问令牌，不要求 email 或 `email_verified`。
 - 开发栈默认 `LOGTO_NODE_ENV=development` 以放宽 localhost CORS；生产必须使用 `production` 并以 TLS 终止。
