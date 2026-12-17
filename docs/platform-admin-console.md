@@ -56,8 +56,8 @@ BFF 重定向与写请求来源校验**不再**盲目信任 `Host`、`request.ur
 
 ## 6. 自助创建企业与受控认领（ADDENDUM）
 
-- **账号与审核解耦**：新用户通过 OIDC 提供方注册/邮箱验证/登录后，FastAPI 首次 `/auth/me` 自动建立 `user_account`；企业入驻审核状态与登录互不阻塞。新账号没有企业时工作台显示「创建企业」入口与邀请列表，同时提供「申请加入 / 认领已有企业」受控入口。
-- **邮箱验证门禁（P1 修复）**：FastAPI 只信任经 JWKS 验签的访问令牌中的身份声明；Logto 默认 API 访问令牌不含 `email`/`email_verified`，由 `scripts/provision-logto.mjs` 幂等配置 API Access token Custom JWT claims（开发租户脚本 `scripts/configure-logto-dev-experience.mjs` 同样写入），脚本仅在 `primaryEmail` 存在时返回 `email_verified: true`。`/auth/me` 返回 `email_verified`；未验证身份仍可登录并显示工作台提示，但 `POST /workbench/enterprises` 在开启事务前返回 403 `verified_email_required`，不会创建企业、注册、成员、成员事件或成功审计行；不支持短信/手机号验证。一次性 IdP E2E 覆盖 `email_verified=false` 与缺失声明两种身份，真实 Logto E2E 断言签名访问令牌中的已验证邮箱声明到达 FastAPI。
+- **账号与审核解耦**：新用户通过 OIDC 提供方以用户名 + 密码注册/登录后，FastAPI 首次 `/auth/me` 自动建立 `user_account`；企业入驻审核状态与登录互不阻塞。新账号没有企业时工作台显示「创建企业」入口与邀请列表，同时提供「申请加入 / 认领已有企业」受控入口。
+- **用户名登录与企业准入**：NOMI 以经过 JWKS 验签的 OIDC 访问令牌 `sub` 映射内部账号；邮箱为可选资料，不作为注册、登录或创建企业的前置条件。`POST /workbench/enterprises` 只要求有效登录身份；企业资料审核、法人授权、平台权限与企业成员关系仍由独立流程控制。
 - **创建企业 API**：`POST /api/v1/workbench/enterprises`（201；幂等重放 200）。
   - 支持 `Idempotency-Key`（按账号+key 唯一，指纹不同返回 409 `idempotency_key_conflict`；同指纹重放返回原结果 `idempotent_replay=true`）。
   - 事务内按账号、规范化企业名称、规范化注册号顺序获取 PostgreSQL advisory lock，配合唯一索引防止并发重复创建。
