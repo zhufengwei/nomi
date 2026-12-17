@@ -5,7 +5,6 @@ import { runInNewContext } from "node:vm";
 import { NOMI_ACCESS_TOKEN_CLAIMS_SCRIPT } from "../../scripts/logto-access-token-claims.mjs";
 
 async function runClaims(context: unknown) {
-  // Mirrors Logto 1.40.1 `runScriptFunctionInLocalVm(script, "getCustomJwtClaims", payload)`.
   const getCustomJwtClaims = runInNewContext(
     `${NOMI_ACCESS_TOKEN_CLAIMS_SCRIPT};getCustomJwtClaims;`,
     {},
@@ -16,27 +15,24 @@ async function runClaims(context: unknown) {
     { getCustomJwtClaims, payload: { context } },
     { timeout: 3000 },
   );
-  // Objects created inside node:vm have a different realm prototype; mimic
-  // Logto serializing the returned claims into the signed JWT payload.
   return JSON.parse(JSON.stringify(result));
 }
 
-test("Logto API custom claims emit verified email and name for verified users", async () => {
+test("Logto API custom claims expose username for username-only accounts", async () => {
   const claims = await runClaims({
-    user: { primaryEmail: "verified@example.test", name: "Verified User" },
+    user: { username: "nomi_buyer_01", name: "" },
   });
   assert.deepEqual(claims, {
-    email: "verified@example.test",
-    email_verified: true,
-    name: "Verified User",
+    name: "nomi_buyer_01",
+    preferred_username: "nomi_buyer_01",
   });
 });
 
-test("Logto API custom claims never assert email_verified=true without a primary email", async () => {
-  assert.deepEqual(await runClaims({ user: {} }), { email_verified: false });
-  assert.deepEqual(await runClaims({ user: { primaryEmail: "", name: "No Email" } }), {
-    email_verified: false,
-    name: "No Email",
-  });
-  assert.deepEqual(await runClaims({}), { email_verified: false });
+test("Logto API custom claims do not emit email or email_verified", async () => {
+  assert.deepEqual(await runClaims({ user: {} }), {});
+  assert.deepEqual(
+    await runClaims({ user: { primaryEmail: "legacy@example.test", username: "legacy_user" } }),
+    { name: "legacy_user", preferred_username: "legacy_user" },
+  );
+  assert.deepEqual(await runClaims({}), {});
 });
