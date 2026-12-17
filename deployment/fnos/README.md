@@ -142,7 +142,7 @@ node scripts/setup-logto-admin.mjs
 ```
 
 创建初始管理员后执行 provision（创建 API 资源、权限、Custom JWT claims、
-SPA 应用、默认角色 `nomi_user`、HTTP Email connector 占位）：
+SPA 应用、默认角色 `nomi_user`；不创建 Email connector）：
 
 ```powershell
 $env:LOGTO_ENDPOINT = "http://127.0.0.1:3301"
