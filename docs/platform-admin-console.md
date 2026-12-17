@@ -103,7 +103,7 @@ BFF 重定向与写请求来源校验**不再**盲目信任 `Host`、`request.ur
 
 - 后端：`pytest -q`、`ruff check app tests`；新增 `backend/tests/test_platform_auth_integration.py` 覆盖 B3/B5/D、并发创建与单 head/权限断言；迁移守卫测试更新以反映 merge/rollback 语义。
 - 前端：`npm test`（含 jose ID Token 负向用例、public-origin/Host/X-Forwarded/Origin/returnTo 负向用例）、`npm run lint`、`npm run typecheck`、`npm run build`。
-- Chromium E2E：`.github/workflows/platform-auth-integration-e2e.yml`（隔离 PostgreSQL 16 + 一次性 OIDC 提供方 + 真实 FastAPI + 生产 Next.js + Chromium）运行 `frontend/e2e/platform-auth-e2e.mjs`，覆盖注册→邮箱验证→登录→创建企业→Owner→刷新保持、未验证邮箱（false/缺失声明）登录允许但 UI/API 创建企业 403 且数据库无企业/注册/成员/成员事件行、重复创建/认领/未授权加入拒绝与审计、平台登录与审核+审计、Owner/Admin 拒绝、归档企业 API 拒绝且不撤销成员、离岗撤销+停用与自撤销 409、Host/X-Forwarded/跨源写拒绝、移动端 390×844 无横向溢出。
+- Chromium E2E：`.github/workflows/platform-auth-integration-e2e.yml`（隔离 PostgreSQL 16 + 一次性 OIDC 提供方 + 真实 FastAPI + 生产 Next.js + Chromium）运行 `frontend/e2e/platform-auth-e2e.mjs`，覆盖用户名 + 密码注册/登录、无邮箱身份创建企业→Owner→刷新保持、企业审核和权限边界、重复创建/认领/未授权加入拒绝与审计、平台登录与审核+审计、Owner/Admin 拒绝、归档企业 API 拒绝且不撤销成员、离岗撤销+停用与自撤销 409、Host/X-Forwarded/跨源写拒绝、移动端 390×844 无横向溢出。
 - 现有 OIDC Browser Integration 工作流保持运行并已为 Next.js 生产服务注入 `NOMI_PUBLIC_ORIGINS`、`NOMI_OIDC_JWKS_URL` 与 `NOMI_TRUST_PROXY_HEADERS=false`。
 
 ## 10. 文件中心与受控全局搜索集成（PR #46）
