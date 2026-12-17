@@ -29,8 +29,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
-        if parsed.path == "/":
-            self._send(200, (ROOT / "index.html").read_bytes(), "text/html; charset=utf-8")
+        if parsed.path in {"/", "/index.html", "/buyers.html"}:
+            page = "buyers.html" if parsed.path == "/buyers.html" else "index.html"
+            self._send(200, (ROOT / page).read_bytes(), "text/html; charset=utf-8")
             return
         if parsed.path != "/api/trade":
             self._send(404, {"error": "Not found"})
