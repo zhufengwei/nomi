@@ -215,12 +215,10 @@ def test_auth_me_uses_real_ephemeral_jwks_signature_issuer_and_audience() -> Non
                 engine.dispose()
 
 
-def test_enterprise_creation_rejects_missing_or_false_email_verified_jwks_tokens() -> None:
-    # Real signed JWKS tokens that model a real Logto tenant without (or with a
-    # broken) API Custom JWT claims script: email present with email_verified
-    # false, email present without email_verified, and Logto's default access
-    # token with neither claim. Login must stay allowed; enterprise creation
-    # must return a clear 403 and leave no enterprise/membership/registration.
+def test_username_only_access_tokens_can_create_enterprises() -> None:
+    # Real signed JWKS tokens with false/missing email claims and the default
+    # Logto claim set must still authenticate and create enterprises. Email is
+    # optional profile data, not an account or ownership requirement.
     signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     kid = f"nomi-claims-ci-{uuid4().hex}"
     issuer = f"http://127.0.0.1/claims-test-issuer/{uuid4().hex}"
@@ -291,10 +289,8 @@ def test_enterprise_creation_rejects_missing_or_false_email_verified_jwks_tokens
                             "registration_number": f"9133JWK{suffix.upper()}{index}",
                         },
                     )
-                    assert created.status_code == 403, (label, created.text)
-                    detail = created.json()["detail"]
-                    assert detail["code"] == "verified_email_required", (label, detail)
-                    assert "sms/phone verification is not supported" in detail["message"].lower()
+                    assert created.status_code == 201, (label, created.text)
+                    assert created.json()["legal_name"] == name, (label, created.json())
 
             engine = create_engine(settings.database_url.replace("+asyncpg", "+psycopg"))
             try:
@@ -304,7 +300,7 @@ def test_enterprise_creation_rejects_missing_or_false_email_verified_jwks_tokens
                             text("SELECT count(*) FROM enterprise WHERE legal_name = ANY(:names)"),
                             {"names": enterprise_names},
                         ).scalar_one()
-                        == 0
+                        == len(enterprise_names)
                     )
                     for table, column in (
                         ("enterprise_registration", "created_by_account_id"),
@@ -320,7 +316,7 @@ def test_enterprise_creation_rejects_missing_or_false_email_verified_jwks_tokens
                                 ),
                                 {"ids": account_ids},
                             ).scalar_one()
-                            == 0
+                            == len(account_ids)
                         ), table
             finally:
                 engine.dispose()
