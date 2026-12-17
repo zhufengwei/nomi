@@ -2,17 +2,13 @@
  * NOMI API access-token custom JWT claims for Logto 1.40.1.
  *
  * Logto's default API access token does NOT include user profile claims such as
- * email/name. NOMI's FastAPI verifies the signed access token and relies on
- * `email` + `email_verified` from that signed token (never on browser headers
- * or an unverified ID token). This script is installed as the Logto
+ * optional profile claims. NOMI's FastAPI authenticates by the signed `sub`
+ * and never requires email claims. This script is installed as the Logto
  * `jwt.accessToken` customizer so the claims are cryptographically bound to
  * the access token Logto issues for the NOMI API resource.
  *
- * Logto's own OIDC `email_verified` claim is `Boolean(user.primaryEmail)` (in
- * Logto, a primary email only exists after the sign-up/verification flow has
- * verified it). We mirror that mapping explicitly and never emit `true`
- * without a primary email. SMS/phone verification is intentionally not
- * supported by NOMI and is never emitted here.
+ * Username is the end-user sign-in identifier. Email remains optional profile
+ * data; its verification state is mirrored only when a primary email exists.
  *
  * Contract for Logto 1.40.1 (`JwtCustomizerLibrary.runScriptInLocalVm`):
  * the script must define a top-level `getCustomJwtClaims` function and return
@@ -28,8 +24,11 @@ export const NOMI_ACCESS_TOKEN_CLAIMS_SCRIPT = `const getCustomJwtClaims = async
   } else {
     claims.email_verified = false;
   }
-  if (user.name) {
-    claims.name = user.name;
+  if (user.name || user.username) {
+    claims.name = user.name || user.username;
+  }
+  if (user.username) {
+    claims.preferred_username = user.username;
   }
   return claims;
 };`;
