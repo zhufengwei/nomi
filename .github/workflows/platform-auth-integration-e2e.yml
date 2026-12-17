@@ -196,10 +196,11 @@ jobs:
           test "$(policy "SELECT count(*) FROM platform_audit_event WHERE action = 'enterprise.claim.requested' AND outcome = 'denied'")" -ge 1
           test "$(policy "SELECT count(*) FROM platform_audit_event WHERE action = 'platform_access.offboard_role_revoked' AND outcome = 'success'")" -ge 1
           test "$(policy "SELECT count(*) FROM user_account WHERE identity_provider = '${E2E_OIDC_PROVIDER_ID}' AND subject_id IN ('pa-unverified-${E2E_RUN_SUFFIX}','pa-missing-verified-${E2E_RUN_SUFFIX}')")" = "2"
-          test "$(policy "SELECT count(*) FROM enterprise e WHERE e.legal_name LIKE '未验证企业 UI %${E2E_RUN_SUFFIX}' OR e.legal_name LIKE '未验证企业 API %${E2E_RUN_SUFFIX}'")" = "0"
-          test "$(policy "SELECT count(*) FROM enterprise_registration er JOIN user_account ua ON ua.id = er.created_by_account_id WHERE ua.identity_provider = '${E2E_OIDC_PROVIDER_ID}' AND ua.subject_id IN ('pa-unverified-${E2E_RUN_SUFFIX}','pa-missing-verified-${E2E_RUN_SUFFIX}')")" = "0"
-          test "$(policy "SELECT count(*) FROM enterprise_membership em JOIN user_account ua ON ua.id = em.user_account_id WHERE ua.identity_provider = '${E2E_OIDC_PROVIDER_ID}' AND ua.subject_id IN ('pa-unverified-${E2E_RUN_SUFFIX}','pa-missing-verified-${E2E_RUN_SUFFIX}')")" = "0"
-          test "$(policy "SELECT count(*) FROM enterprise_membership_event eme JOIN user_account ua ON ua.id = eme.target_account_id WHERE ua.identity_provider = '${E2E_OIDC_PROVIDER_ID}' AND ua.subject_id IN ('pa-unverified-${E2E_RUN_SUFFIX}','pa-missing-verified-${E2E_RUN_SUFFIX}')")" = "0"
+          test "$(policy "SELECT count(*) FROM enterprise e WHERE e.legal_name LIKE '无邮箱企业 %${E2E_RUN_SUFFIX}'")" = "2"
+          test "$(policy "SELECT count(*) FROM enterprise_registration er JOIN user_account ua ON ua.id = er.created_by_account_id WHERE ua.identity_provider = '${E2E_OIDC_PROVIDER_ID}' AND ua.subject_id IN ('pa-unverified-${E2E_RUN_SUFFIX}','pa-missing-verified-${E2E_RUN_SUFFIX}')")" = "2"
+          test "$(policy "SELECT count(*) FROM enterprise_membership em JOIN user_account ua ON ua.id = em.user_account_id WHERE ua.identity_provider = '${E2E_OIDC_PROVIDER_ID}' AND ua.subject_id IN ('pa-unverified-${E2E_RUN_SUFFIX}','pa-missing-verified-${E2E_RUN_SUFFIX}')")" = "2"
+          test "$(policy "SELECT count(*) FROM enterprise_membership_event eme JOIN user_account ua ON ua.id = eme.target_account_id WHERE ua.identity_provider = '${E2E_OIDC_PROVIDER_ID}' AND ua.subject_id IN ('pa-unverified-${E2E_RUN_SUFFIX}','pa-missing-verified-${E2E_RUN_SUFFIX}')")" = "2"
+          test "$(policy "SELECT count(*) FROM platform_audit_event pae JOIN user_account ua ON ua.id = pae.actor_account_id WHERE pae.action = 'enterprise.self_registration.created' AND ua.identity_provider = '${E2E_OIDC_PROVIDER_ID}' AND ua.subject_id IN ('pa-unverified-${E2E_RUN_SUFFIX}','pa-missing-verified-${E2E_RUN_SUFFIX}')")" = "2"
           echo "PostgreSQL readback PASS for platform-auth integration E2E"
       - name: Dump E2E logs on failure
         if: failure()
