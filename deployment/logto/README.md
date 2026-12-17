@@ -37,7 +37,7 @@ node scripts/provision-logto.mjs
 
 1. API 资源 `NOMI API`，标识 `http://127.0.0.1:8000/api/v1`，并设为 **Default API**（Logto 只为资源签发 JWT 访问令牌；否则返回不透明令牌）。
 2. API 权限 `access`。
-3. **API Access token Custom JWT claims**：通过租户 Management API `PUT /api/configs/jwt-customizer/access-token` 写入 `scripts/logto-access-token-claims.mjs` 的脚本（`getCustomJwtClaims` 返回 `email`/`email_verified`/`name`，`blockIssuanceOnError=true`）并回读校验。脚本使用管理控制台登录会话保存在浏览器 localStorage 中的 Management API 访问令牌完成调用，令牌只读入内存、不打印、不落盘。Logto 默认 API 访问令牌不含 email/name；缺少该配置时 FastAPI 会认为邮箱未验证，企业创建返回 403 `verified_email_required`。
+3. **API Access token Custom JWT claims**：通过租户 Management API `PUT /api/configs/jwt-customizer/access-token` 写入 `scripts/logto-access-token-claims.mjs` 的脚本（`getCustomJwtClaims` 返回可选的 `name` / `preferred_username`，`blockIssuanceOnError=true`）并回读校验。脚本使用管理控制台登录会话保存在浏览器 localStorage 中的 Management API 访问令牌完成调用，令牌只读入内存、不打印、不落盘。NOMI 的认证以签名访问令牌 `sub` 为准，不依赖 email claim。
 4. 单页应用 `NOMI Web (dev)`，回调 `http://localhost:3100/api/auth/callback`、登出回调 `http://localhost:3100/login`、CORS 来源 `http://localhost:3100`，并开启旋转刷新令牌。
 5. 默认角色 `nomi_user`（授予 API 权限 `access`），使新注册用户自动获得该权限。
 6. 不创建 Email connector；NOMI 注册登录不依赖邮件服务。
