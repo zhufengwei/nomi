@@ -99,6 +99,18 @@ Logto 托管的登录/注册页默认是 Logto 紫色主题。执行 `node scrip
 - `NOMI_OIDC_RESOURCE=http://127.0.0.1:8000/api/v1`
 - `NOMI_OIDC_SCOPE=openid profile access`
 
+## 现有账号切换注意事项
+
+生产租户不要直接把已有的 Email + Password 用户切成 Username-only。Logto 用户的 `username` 可能为空；Logto 文档说明新增必填标识会触发现有用户的 profile fulfillment。为避免旧账号被锁在门外，按以下顺序发布：
+
+1. 先盘点 Logto User management 中所有现有用户的 `username`，找出为空或重复的账号。
+2. 过渡阶段保留 **Email + Password** 和 **Username + Password** 两种登录方式，但关闭邮箱验证码、自助邮件找回；不需要 SMTP。
+3. 将注册标识设为 Username。让仍无用户名的旧用户通过 Logto 的 profile fulfillment 补齐，或由授权管理员在 Logto 用户管理中分配唯一用户名。
+4. 确认所有仍需使用的账号都有唯一用户名，且密码可用后，再关闭 Email 登录，只保留 Username + Password。
+5. 不要删除或重建旧 Logto 用户；保持原 Logto user ID / OIDC `sub`，NOMI 的 `identity_provider + subject_id` 映射不变。
+
+Logto 用户名区分大小写（默认策略），基线规则为字母、数字和下划线，不能以数字开头，最长 128 个字符。上线前应检查大小写冲突并明确用户名策略。
+
 ## 真实浏览器 E2E
 
 需要 Logto、后端、前端都已启动，且隔离开发租户已按上一节配置为用户名 + 密码：
