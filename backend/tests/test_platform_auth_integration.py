@@ -1261,7 +1261,8 @@ def test_enterprise_creation_allows_username_only_identity(monkeypatch) -> None:
                         text("SELECT count(*) FROM enterprise WHERE legal_name = ANY(:names)"),
                         {"names": names},
                     ).scalar_one()
-                    == len(names)                )
+                    == len(names)
+                )
                 assert (
                     connection.execute(
                         text(
@@ -1270,7 +1271,8 @@ def test_enterprise_creation_allows_username_only_identity(monkeypatch) -> None:
                         ),
                         {"ids": account_ids},
                     ).scalar_one()
-                    == len(account_ids)                )
+                    == len(account_ids)
+                )
                 assert (
                     connection.execute(
                         text(
