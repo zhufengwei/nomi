@@ -49,9 +49,9 @@
 - 只有 `email_verified === true` 时才保存邮箱；从不按邮箱合并账号；邮箱冲突返回 409，要求人工关联。
 - `account_status != active` 返回 403。
 - **邮箱声明的可信来源**：FastAPI 只接受 Logto 用租户私钥签名、`aud` 等于 API 资源标识的**访问令牌**里的 `email` / `email_verified` / `name` 声明；不信任浏览器上报的请求头，也不把 ID Token 当作 API 凭据。Logto 1.40.1 默认的 API 访问令牌不含这些用户声明，因此必须配置 **Logto Custom JWT（Access token）** 脚本（见第 4 节）。
-- Custom JWT 脚本（`scripts/logto-access-token-claims.mjs`）显式镜像 Logto 自己的 OIDC `email_verified` 语义：仅当 `context.user.primaryEmail` 存在时返回 `email` 与 `email_verified: true`，否则返回 `email_verified: false`；`name` 仅在存在时返回。不会在没有邮箱时伪造 `email_verified: true`，也不会签发短信/手机号声明。
+- Custom JWT 脚本（`scripts/logto-access-token-claims.mjs`）只输出可选的 `name` / `preferred_username` 展示声明；邮箱声明不是认证前置条件。
 - `/api/v1/auth/me` 返回的 `email_verified` 来自本次验签后的访问令牌（`email_verified === true && email 非空`），而不是数据库里的历史状态。
-- **企业创建边界**：`POST /api/v1/workbench/enterprises` 要求访问令牌声明 `email_verified=true` 且 `email` 非空。登录与只读工作台仍允许未验证邮箱身份；但缺少或为 false 的 `email_verified` 在开启任何数据库事务之前即返回 `403`，`detail.code="verified_email_required"`，不会创建企业、企业注册、成员关系、成员事件或成功审计记录。SMS/手机号验证明确不支持，错误信息会说明这一点。
+- **企业创建边界**：`POST /api/v1/workbench/enterprises` 只要求有效签名 OIDC 访问令牌，不要求 email 或 `email_verified`。企业创建者仍由内部 NOMI 账号确定，企业主体资料仍进入平台审核，加入/认领企业仍需平台审批。
 
 ## 4. Logto 租户前置条件
 
@@ -61,7 +61,7 @@
 2. API 权限 `access`（scope）。
 3. 默认角色 `nomi_user`，包含 `access` 权限。新注册用户自动获得，从而让访问令牌携带资源 audience。
 4. 单页应用 `NOMI Web (dev)`：PKCE 公共客户端、回调/登出回调/CORS、旋转刷新令牌。
-5. HTTP Email 连接器（端点 `host.docker.internal:4318/logto-email`）。
+5. 不配置 Email connector；NOMI 注册登录不依赖邮件服务。
 6. **API Access token Custom JWT claims**：通过 Logto Management API `PUT /api/configs/jwt-customizer/access-token` 幂等写入 `scripts/logto-access-token-claims.mjs` 导出的脚本并设置 `blockIssuanceOnError=true`，然后回读校验脚本一致。`provision-logto.mjs` 使用刚刚登录管理控制台的会话令牌完成写入（令牌只从浏览器 localStorage 读取到内存、不打印、不落盘）。每次运行创建的临时 Chrome profile（`logto-provision-*`）在成功或失败后都会先终止 Chrome 并等待**已确认的进程退出**（`exit` 或带 `exitCode`/`signalCode` 证据的 `close`；`error`、超时、`kill` 失败均不视为退出证明），确认后才递归删除（含 Windows 文件锁重试）；若终止未确认则保留 profile 并以安全方式报告错误码与剩余路径，不残留控制台会话 cookie/令牌。清理逻辑不打印 token、cookie 或 profile 内容，测试见 `frontend/tests/logto-provisioning-cleanup.test.mts`。开发栈的一次性租户也可用 `scripts/configure-logto-dev-experience.mjs` 直接把同样的脚本写入隔离容器的 `logto_configs`（key=`jwt.accessToken`）。
 
 **两个必须同时满足的条件**（排障时优先检查）：
