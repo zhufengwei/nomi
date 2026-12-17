@@ -58,7 +58,7 @@ For an existing database, do not run the initial bootstrap SQL manually or blind
 
 ## API areas
 
-- Identity: `GET /api/v1/auth/me` (requires a verified OIDC bearer token). The response includes `email_verified`, derived from the signed access-token claims (`email_verified=true` and non-empty `email`); login stays allowed when false. `POST /api/v1/workbench/enterprises` requires a verified email claim and returns `403` with `detail.code="verified_email_required"` (no enterprise/registration/membership rows) when the claim is missing or false. Logto must therefore have API Custom JWT claims configured (`scripts/provision-logto.mjs` or `scripts/configure-logto-dev-experience.mjs`); SMS/phone verification is not supported.
+- Identity: `GET /api/v1/auth/me` requires a valid signed OIDC bearer token. NOMI account identity is keyed by the provider + `sub`; email is optional profile data. `POST /api/v1/workbench/enterprises` does not require email or email verification; enterprise ownership and subsequent access remain bound to the internal NOMI account and the existing platform review / membership authorization rules. Logto uses username + password; API Custom JWT claims are used only for optional display metadata.
 - Supplier applications: create/list/read drafts, save six data steps, submit immutable revisions and read revision history.
 - Supplier attachments: create one-time upload intents, upload allowed PDF/JPEG/PNG files, list metadata and request authorized downloads.
 - Platform review: review queue, revision detail, attachment list/download and review transitions.
