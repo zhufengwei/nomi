@@ -220,7 +220,7 @@ services:
       NOMI_OIDC_ISSUER: ${NOMI_OIDC_ISSUER:?NOMI_OIDC_ISSUER must be set in .env}
       NOMI_OIDC_REDIRECT_URI: ${NOMI_OIDC_REDIRECT_URI:?NOMI_OIDC_REDIRECT_URI must be set in .env}
       NOMI_OIDC_POST_LOGOUT_REDIRECT_URI: ${NOMI_OIDC_POST_LOGOUT_REDIRECT_URI:?NOMI_OIDC_POST_LOGOUT_REDIRECT_URI must be set in .env}
-      NOMI_OIDC_SCOPE: ${NOMI_OIDC_SCOPE:-openid profile email access}
+      NOMI_OIDC_SCOPE: ${NOMI_OIDC_SCOPE:-openid profile access}
       NOMI_OIDC_RESOURCE: ${NOMI_OIDC_RESOURCE:?NOMI_OIDC_RESOURCE must be set in .env}
       # BFF 服务端内网访问 Logto（token 交换与 JWKS），避免自签证书信任问题。
       NOMI_OIDC_TOKEN_ENDPOINT: ${NOMI_OIDC_TOKEN_ENDPOINT:-http://logto:3001/oidc/token}
