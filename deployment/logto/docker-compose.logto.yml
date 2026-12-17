@@ -44,19 +44,5 @@ services:
       - "${LOGTO_PORT:-3301}:3001"
       - "${LOGTO_ADMIN_PORT:-3302}:3002"
 
-  # Local mail receiver for development only: Logto's HTTP Email connector
-  # posts to scripts/logto-email-sink.mjs, which hands the message to Mailpit.
-  # Mailpit stores it in memory and exposes it on the web UI/API below.
-  mailpit:
-    image: axllent/mailpit:${MAILPIT_IMAGE_TAG:-v1.35.1}
-    container_name: nomi-mailpit
-    restart: unless-stopped
-    environment:
-      MP_MAX_MESSAGES: "500"
-      MP_DISABLE_VERSION_CHECK: "true"
-    ports:
-      - "127.0.0.1:${MAILPIT_HTTP_PORT:-8025}:8025"
-      - "127.0.0.1:${MAILPIT_SMTP_PORT:-1025}:1025"
-
 volumes:
   nomi_logto_postgres_data:
