@@ -12,16 +12,6 @@ from app.db.session import get_db_session
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
-VERIFIED_EMAIL_REQUIRED_DETAIL = {
-    "code": "verified_email_required",
-    "message": (
-        "A verified email address is required to create an enterprise. "
-        "Verify your email with the identity provider and sign in again. "
-        "SMS/phone verification is not supported."
-    ),
-}
-
-
 async def get_verified_identity(
     credentials: Annotated[
         HTTPAuthorizationCredentials | None,
@@ -50,10 +40,8 @@ async def get_current_account(
         async with session.begin():
             # Requests for the same external identity can arrive concurrently
             # (for example, the session bootstrap and initial workbench probes).
-            # Serialize that identity's first-account insert so the second
-            # request observes the first commit instead of racing the unique
-            # verified-email index. Different identities remain independent;
-            # a genuine email collision still raises the existing 409 below.
+            # Serialize first-account creation for the same external identity.
+            # Email is optional profile data and is never used as the login key.
             await session.execute(
                 text(
                     "SELECT pg_advisory_xact_lock(hashtextextended(:identity_key, 0))"
@@ -112,26 +100,6 @@ async def get_current_account(
 
 
 def has_verified_email(identity: VerifiedIdentity) -> bool:
-    """A signed identity token must assert a verified non-empty email."""
+    """Compatibility metadata only; email verification is not an access gate."""
 
     return identity.email_verified is True and bool(identity.email)
-
-
-async def get_account_with_verified_email(
-    account: Annotated[dict[str, Any], Depends(get_current_account)],
-    identity: Annotated[VerifiedIdentity, Depends(get_verified_identity)],
-) -> dict[str, Any]:
-    """Require a verified email claim for boundaries such as enterprise creation.
-
-    Login and read-only workbench access remain allowed for accounts without a
-    verified email; only operations that rely on a verified identity claim are
-    blocked. The rejection happens before any database transaction, so no
-    enterprise, membership or registration rows are created.
-    """
-
-    if not has_verified_email(identity):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=VERIFIED_EMAIL_REQUIRED_DETAIL,
-        )
-    return account
