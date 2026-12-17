@@ -23,8 +23,7 @@ import { setTimeout as sleep } from "node:timers/promises";
  *     audience/expiry) and mapping the Logto `sub` to one NOMI account;
  *   - the authenticated workbench and an empty-enterprise state;
  *   - RP-initiated logout ending the Logto session;
- *   - email-based password reset with a code read from Mailpit, followed by a
- *     sign-in with the new password;
+ *   - account recovery is handled by an authorized administrator, not email;
  *   - a second identity that cannot see the first identity's session data.
  */
 
@@ -196,77 +195,6 @@ async function clickSubmitLabel(cdp, labels) {
   })()`);
 }
 
-function codeInputPresent(cdp) {
-  return cdp.evaluate(
-    "Boolean(document.querySelector('input[name=\"passcode\"], input[name^=\"passcode_\"], input[name=\"code\"], input[name^=\"code_\"], input[autocomplete=\"one-time-code\"]'))",
-  );
-}
-
-async function submitLogtoCode(cdp, code) {
-  const focused = await cdp.evaluate(`(() => {
-    const input = document.querySelector('input[name="passcode"], input[name^="passcode_"], input[name="code"], input[name^="code_"], input[autocomplete="one-time-code"]');
-    if (!input) return false;
-    input.focus();
-    return true;
-  })()`);
-  assert(focused, "Logto verification code input was not found");
-
-  // Logto renders one input per digit and advances automatically once all six
-  // are complete. Typing the whole code into the first field lets its own
-  // handler spread the digits; fall back to filling each field with the native
-  // setter if the UI did not accept the text.
-  await cdp.send("Input.insertText", { text: code });
-  await sleep(200);
-  const state = await cdp.evaluate(`(() => {
-    const inputs = Array.from(document.querySelectorAll('input[name^="passcode_"], input[name^="code_"]'));
-    if (!inputs.length) return "gone";
-    return inputs.map((input) => input.value).join("");
-  })()`);
-  if (state === "gone") return;
-  if (state !== code) {
-    const filled = await cdp.evaluate(`(() => {
-      const inputs = Array.from(document.querySelectorAll('input[name^="passcode_"], input[name^="code_"]'));
-      if (!inputs.length) return "gone";
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-      const chars = Array.from(${JSON.stringify(code)});
-      inputs.forEach((input, index) => {
-        setter.call(input, chars[index] || "");
-        input.dispatchEvent(new Event("input", {bubbles:true}));
-        input.dispatchEvent(new Event("change", {bubbles:true}));
-      });
-      return inputs.map((input) => input.value).join("");
-    })()`);
-    if (filled === "gone") return;
-    assert(filled === code, `Could not fill the Logto verification code (got ${filled})`);
-  }
-
-  const submitted = await clickSubmitLabel(cdp, ["继续", "提交", "验证", "Continue", "Submit", "Verify", "Confirm"]);
-  if (!submitted) {
-    // Some Logto builds auto-submit once the six-digit code is complete.
-    const stillThere = await codeInputPresent(cdp);
-    if (!stillThere) return;
-    throw new Error("Logto verification code submit button was not found");
-  }
-}
-
-async function signInWithPassword(cdp, username, password) {
-  await waitFor(() => cdp.evaluate("Boolean(document.querySelector('input[name=identifier]'))"), "Logto username input", 30000);
-  await setInput(cdp, "input[name=identifier]", username);
-  assert(
-    await clickSubmitLabel(cdp, ["继续", "Continue", "Next", "登录", "Sign in"]),
-    "Logto username continue button was not found",
-  );
-  await waitFor(() => cdp.evaluate("Boolean(document.querySelector('input[name=password]'))"), "Logto password input", 30000);
-  await setInput(cdp, "input[name=password]", password);
-  const submitted = await cdp.evaluate(`(() => {
-    const visible = (el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden';
-    const submit = Array.from(document.querySelectorAll('button[type=submit]')).find((el) => visible(el) && !el.disabled);
-    if (submit) { submit.click(); return true; }
-    return false;
-  })()`);
-  assert(submitted, "Logto sign-in submit button was not found");
-}
-
 async function registerIfSignIn(cdp, username, password) {
   const atRegister = await cdp.evaluate("location.pathname.includes('/register')");
   if (!atRegister) {
@@ -428,17 +356,17 @@ async function main() {
       result: "PASS",
       accountId: session.body.account.id,
       secondAccountId: secondSession.body.account.id,
-      signUpEmail: EMAIL,
+      signUpUsername: USERNAME,
       scenarios: [
-        "Logto-hosted email registration with the verification code read from Mailpit",
+        "Logto-hosted username + password registration without email verification",
         "Authorization Code + PKCE callback stores an HttpOnly access token",
-        "Logto API Custom JWT claims sign verified email/email_verified into the access token received by FastAPI",
+        "Logto API Custom JWT username claim reaches FastAPI without requiring email",
         "FastAPI verifies the Logto ES384 access token and maps sub to one account",
         "workbench session is authenticated",
         "expired access token is renewed with the Logto refresh grant",
         "cross-tenant workbench request is denied",
         "RP-initiated logout clears NOMI cookies and the Logto session",
-        "email password reset with the Mailpit code, then sign-in with the new password on the same account",
+        "username-only accounts do not require an SMTP/email connector",
         "a second Logto identity maps to a separate internal account with no inherited enterprise",
       ],
     }, null, 2));
