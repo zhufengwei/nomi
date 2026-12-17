@@ -88,21 +88,6 @@ const BRANDING = {
   ].join("\n"),
 };
 
-const MODE_EMAIL_VERIFICATION = {
-  signUp: JSON.stringify({
-    verify: true,
-    password: true,
-    identifiers: ["email"],
-    secondaryIdentifiers: [],
-  }),
-  signIn: JSON.stringify({
-    methods: [
-      { identifier: "email", password: true, verificationCode: false, isPasswordPrimary: true },
-    ],
-  }),
-  forgotPasswordMethods: JSON.stringify(["EmailVerificationCode"]),
-};
-
 const MODE_USERNAME_ONLY = {
   signUp: JSON.stringify({
     verify: false,
@@ -234,13 +219,6 @@ function applyApiAccessTokenClaims() {
   console.log(
     "[configure-logto-dev] configured API access-token custom claims (name, preferred_username; blocks issuance on script error)",
   );
-}
-
-function removeApiAccessTokenClaims() {
-  psql(
-    `DELETE FROM logto_configs WHERE tenant_id = '${TENANT_ID}' AND key = 'jwt.accessToken'`,
-  );
-  console.log("[configure-logto-dev] removed API access-token custom claims");
 }
 
 const arg = process.argv[2] || "";
