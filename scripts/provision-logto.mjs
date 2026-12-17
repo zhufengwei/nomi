@@ -489,7 +489,7 @@ async function ensureApiAccessTokenClaims(cdp) {
     throw new Error("API access-token custom claims did not persist");
   }
   console.log(
-    "Configured API access-token Custom JWT claims: email, email_verified, name (block issuance on error)",
+    "Configured API access-token Custom JWT claims: name, preferred_username (block issuance on error)",
   );
 }
 
