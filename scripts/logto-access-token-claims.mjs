@@ -1,8 +1,8 @@
 /**
  * NOMI API access-token custom JWT claims for Logto 1.40.1.
  *
- * Logto's default API access token does NOT include user profile claims such as
- * optional profile claims. NOMI's FastAPI authenticates by the signed `sub`
+ * Logto's default API access token does NOT include user profile claims.
+ * NOMI adds only optional display metadata for the workbench. NOMI's FastAPI authenticates by the signed `sub`
  * and never requires email claims. This script is installed as the Logto
  * `jwt.accessToken` customizer so the claims are cryptographically bound to
  * the access token Logto issues for the NOMI API resource.
