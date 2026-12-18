@@ -194,18 +194,27 @@ def validate_feed(payload: Any, site_url: str) -> ValidatedFeed:
     address = _localized(site.get("address"), limit=500)
     categories = []
     raw_categories = payload.get("categories")
-    if isinstance(raw_categories, list):
-        for item in raw_categories[:200]:
-            if not isinstance(item, dict):
-                continue
-            name = _localized(item.get("name"), limit=200)
-            if name:
-                categories.append({
-                    "code": str(item.get("code", ""))[:80],
-                    "name": name,
-                })
+    if not isinstance(raw_categories, list):
+        raise FeedError("invalid_categories", "Feed categories 必须是数组")
+    if len(raw_categories) > 200:
+        raise FeedError("too_many_categories", "Feed categories 超过 200 项限制")
+    for item in raw_categories:
+        if not isinstance(item, dict):
+            raise FeedError("invalid_category", "Feed category 必须是 JSON 对象")
+        name = _localized(item.get("name"), limit=200)
+        code = item.get("code")
+        if not name or not isinstance(code, str) or not code.strip():
+            raise FeedError("invalid_category", "Feed category 缺少有效名称或编码")
+        categories.append({"code": code.strip()[:80], "name": name})
+
     products = payload.get("products")
-    product_count = len(products) if isinstance(products, list) else 0
+    if not isinstance(products, list):
+        raise FeedError("invalid_products", "Feed products 必须是数组")
+    if len(products) > 500:
+        raise FeedError("too_many_products", "Feed products 超过 500 项限制")
+    if any(not isinstance(product, dict) for product in products):
+        raise FeedError("invalid_product", "Feed product 必须是 JSON 对象")
+    product_count = len(products)
     logo_url = _safe_public_url(site.get("logoUrl"), _origin(site_url))
 
     projection = {
