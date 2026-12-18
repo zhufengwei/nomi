@@ -44,19 +44,25 @@ def normalize_site_url(value: str) -> str:
     if len(value) > 2048:
         raise FeedError("invalid_url", "站点网址过长")
     parsed = urlsplit(value.strip())
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
         raise FeedError("invalid_url", "站点网址必须是有效的 HTTP 或 HTTPS 地址")
     if parsed.username or parsed.password:
         raise FeedError("invalid_url", "站点网址不能包含用户名或密码")
-    if parsed.fragment:
-        raise FeedError("invalid_url", "站点网址不能包含 fragment")
+    if parsed.fragment or parsed.query or parsed.path not in {"", "/"}:
+        raise FeedError("invalid_url", "请填写官网根网址，不要附加路径、查询参数或 fragment")
     try:
-        _ = parsed.port
-    except ValueError as exc:
-        raise FeedError("invalid_url", "站点端口无效") from exc
-    if parsed.hostname.lower() in {"localhost", "localhost.localdomain"}:
+        port = parsed.port
+        host = parsed.hostname.encode("idna").decode("ascii").lower().rstrip(".")
+    except (ValueError, UnicodeError) as exc:
+        raise FeedError("invalid_url", "站点主机名或端口无效") from exc
+    if host in {"localhost", "localhost.localdomain"}:
         raise FeedError("unsafe_url", "不允许使用本机地址")
-    return value.strip().rstrip("/")
+    if ":" in host:
+        host = f"[{host}]"
+    default_port = 443 if scheme == "https" else 80
+    netloc = host if port is None or port == default_port else f"{host}:{port}"
+    return f"{scheme}://{netloc}"
 
 
 def default_feed_url(site_url: str) -> str:
