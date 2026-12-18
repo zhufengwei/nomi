@@ -15,7 +15,6 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.platform_admin import require_platform_admin_permission, _audit
-from app.core.auth import get_current_account
 from app.db.session import get_db_session
 from app.services.nomi_site_feed import (
     FeedError, default_feed_url, fetch_public_feed, normalize_site_url,
@@ -314,12 +313,15 @@ async def site_stats(
 
 @public_router.get("")
 async def public_sites(
+    response: Response,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     q: str | None = Query(default=None, min_length=1, max_length=120),
     category: str | None = Query(default=None, max_length=100),
     limit: int = Query(default=20, ge=1, le=50),
     offset: int = Query(default=0, ge=0, le=10000),
 ) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
     pattern = f"%{_escape_like(q.strip())}%" if q and q.strip() else None
     category_pattern = f"%{_escape_like(category.strip())}%" if category and category.strip() else None
     where = """
