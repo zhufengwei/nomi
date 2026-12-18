@@ -161,6 +161,8 @@ def validate_feed(payload: Any, site_url: str) -> ValidatedFeed:
         "name_zh": site.get("nameZh") if isinstance(site.get("nameZh"), str) else None,
         "name_en": site.get("nameEn") if isinstance(site.get("nameEn"), str) else None,
     }
+    if not any(isinstance(value, str) and value.strip() for value in names.values()):
+        raise FeedError("invalid_site_name", "Feed 至少需要提供中文或英文企业名称")
     summary = _localized(site.get("summary"), limit=4000)
     address = _localized(site.get("address"), limit=500)
     categories = []
