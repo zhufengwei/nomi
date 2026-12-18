@@ -1,4 +1,5 @@
 import asyncio
+from datetime import UTC, datetime
 
 import pytest
 
@@ -12,10 +13,11 @@ from app.services.nomi_site_feed import (
 
 
 def valid_payload():
+    now = datetime.now(UTC)
     return {
         "schemaVersion": "1.0",
         "kind": "nomi-site-listing",
-        "generatedAt": "2026-12-19T00:00:00Z",
+        "generatedAt": now.isoformat(),
         "site": {
             "url": "https://example.com",
             "nameZh": "示例工厂",
@@ -28,7 +30,7 @@ def valid_payload():
             {"code": "GLASS", "name": {"zh": "玻璃制品"}}
         ],
         "products": [{"id": "1"}, {"id": "2"}],
-        "consent": {"version": "NOMI-LISTING-v1", "acceptedAt": "2026-12-19"},
+        "consent": {"version": "NOMI-LISTING-v1", "acceptedAt": now.date().isoformat()},
     }
 
 
@@ -135,9 +137,10 @@ def test_feed_rejects_unparseable_or_future_timestamps():
 
 def test_feed_accepts_date_only_consent_timestamp():
     payload = valid_payload()
-    payload["consent"]["acceptedAt"] = "2026-12-19"
+    accepted_at = datetime.now(UTC).date().isoformat()
+    payload["consent"]["acceptedAt"] = accepted_at
     feed = validate_feed(payload, "https://example.com")
-    assert feed.projection["consent_accepted_at"] == "2026-12-19"
+    assert feed.projection["consent_accepted_at"] == accepted_at
 
 
 
