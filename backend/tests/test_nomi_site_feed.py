@@ -107,3 +107,12 @@ def test_resolver_rejects_private_dns_answer(monkeypatch):
     monkeypatch.setattr(asyncio, "get_running_loop", lambda: FakeLoop())
     with pytest.raises(OSError):
         asyncio.run(PublicOnlyResolver().resolve("mixed.example", 443))
+
+
+def test_site_url_normalization_preserves_existing_query():
+    assert normalize_site_url("HTTPS://Example.COM/?campaign=legacy") == (
+        "https://example.com?campaign=legacy"
+    )
+    assert default_feed_url("https://example.com?campaign=legacy") == (
+        "https://example.com/.well-known/nomi-site.json"
+    )
