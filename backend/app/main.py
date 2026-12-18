@@ -3,11 +3,11 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.nomi_sites import router as nomi_sites_router
 from app.api.platform_access import router as platform_access_router
 from app.api.platform_admin import router as platform_admin_router
 from app.api.platform_supplier_applications import router as platform_supplier_applications_router
 from app.api.platform_supplier_attachments import router as platform_supplier_attachments_router
-from app.api.nomi_sites import router as nomi_sites_router
 from app.api.routes import router
 from app.api.scanner_callbacks import router as scanner_callbacks_router
 from app.api.supplier_applications import router as supplier_applications_router
