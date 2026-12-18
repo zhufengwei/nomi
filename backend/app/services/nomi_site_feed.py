@@ -49,8 +49,8 @@ def normalize_site_url(value: str) -> str:
         raise FeedError("invalid_url", "站点网址必须是有效的 HTTP 或 HTTPS 地址")
     if parsed.username or parsed.password:
         raise FeedError("invalid_url", "站点网址不能包含用户名或密码")
-    if parsed.fragment or parsed.query or parsed.path not in {"", "/"}:
-        raise FeedError("invalid_url", "请填写官网根网址，不要附加路径、查询参数或 fragment")
+    if parsed.fragment or parsed.path not in {"", "/"}:
+        raise FeedError("invalid_url", "请填写官网根网址，不要附加路径或 fragment")
     try:
         port = parsed.port
         host = parsed.hostname.encode("idna").decode("ascii").lower().rstrip(".")
@@ -62,7 +62,8 @@ def normalize_site_url(value: str) -> str:
         host = f"[{host}]"
     default_port = 443 if scheme == "https" else 80
     netloc = host if port is None or port == default_port else f"{host}:{port}"
-    return f"{scheme}://{netloc}"
+    query = f"?{parsed.query}" if parsed.query else ""
+    return f"{scheme}://{netloc}{query}"
 
 
 def default_feed_url(site_url: str) -> str:
