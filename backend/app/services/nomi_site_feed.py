@@ -12,7 +12,6 @@ from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 
-
 MAX_FEED_BYTES = 1024 * 1024
 MAX_REDIRECTS = 2
 FETCH_TIMEOUT_SECONDS = 10
@@ -264,7 +263,7 @@ async def fetch_public_feed(feed_url: str, site_url: str) -> ValidatedFeed:
                         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
                             raise FeedError("invalid_json", "Feed JSON 无法解析") from exc
                         return validate_feed(payload, site_url)
-                except asyncio.TimeoutError as exc:
+                except TimeoutError as exc:
                     raise FeedError("timeout", "读取独立站 Feed 超时") from exc
                 except aiohttp.ClientError as exc:
                     raise FeedError("network_error", "读取独立站 Feed 失败") from exc
