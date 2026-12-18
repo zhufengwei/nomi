@@ -128,6 +128,8 @@ async def list_sites(
         SELECT s.id::text AS id, s.slug, s.site_url, s.feed_url, s.status,
                s.name_zh, s.name_en, s.last_fetch_at, s.last_fetch_status,
                s.last_fetch_error, s.reviewed_at, s.created_at,
+               (SELECT ss.review_status FROM nomi_site_snapshot ss
+                WHERE ss.id=s.latest_snapshot_id) AS latest_snapshot_review_status,
                (SELECT count(*) FROM nomi_site_click c WHERE c.site_id=s.id) AS click_total
         {where}
         ORDER BY s.updated_at DESC, s.id
