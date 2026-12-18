@@ -22,7 +22,7 @@ from app.services.nomi_site_feed import (
 )
 
 router = APIRouter(tags=["nomi-site-directory"])
-admin_router = APIRouter(prefix="/platform/admin/nomi-sites")
+admin_router = APIRouter(prefix="/nomi-sites")
 public_router = APIRouter(prefix="/public/nomi-sites")
 
 
@@ -274,11 +274,14 @@ async def review_site(
         if new_status is None:
             raise HTTPException(422, "Unsupported review decision")
         await session.execute(text("""
-            UPDATE nomi_site SET status=:status, review_note=:note,
-                reviewed_by=CAST(:actor AS uuid), reviewed_at=:now, updated_at=:now
+            UPDATE nomi_site SET
+                status=CASE WHEN :decision='reject' AND status='published'
+                            THEN 'published' ELSE :status END,
+                review_note=:note, reviewed_by=CAST(:actor AS uuid),
+                reviewed_at=:now, updated_at=:now
             WHERE id=:id
-        """), {"status": new_status, "note": body.reason,
-               "actor": actor["id"], "now": now, "id": site_id})
+        """), {"status": new_status, "decision": body.decision,
+               "note": body.reason, "actor": actor["id"], "now": now, "id": site_id})
         if body.decision == "reject" and site["latest_snapshot_id"]:
             await session.execute(text("""
                 UPDATE nomi_site_snapshot SET review_status='rejected'
@@ -289,7 +292,8 @@ async def review_site(
                  request_id=request.headers.get("x-request-id"),
                  metadata={"reason": body.reason})
     await session.commit()
-    return {"id": str(site_id), "status": "published" if body.decision == "approve" else new_status}
+    final_status = "published" if body.decision == "approve" else ("published" if body.decision == "reject" and site["status"] == "published" else new_status)
+    return {"id": str(site_id), "status": final_status}
 
 
 @admin_router.get("/{site_id}/stats")
