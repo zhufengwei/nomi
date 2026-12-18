@@ -179,7 +179,10 @@ def validate_feed(payload: Any, site_url: str) -> ValidatedFeed:
         raise FeedError("invalid_payload", "Feed 缺少 site 或 consent")
     if not isinstance(consent.get("version"), str) or not consent["version"].strip():
         raise FeedError("invalid_consent", "Feed 缺少授权版本")
-    _validate_feed_timestamp(consent.get("acceptedAt"), "consent.acceptedAt", date_only=True)
+    accepted_at = consent.get("acceptedAt")
+    if not isinstance(accepted_at, str) or not accepted_at.strip():
+        raise FeedError("invalid_consent", "Feed 缺少授权接受时间")
+    _validate_feed_timestamp(accepted_at, "consent.acceptedAt", date_only=True)
     _validate_feed_timestamp(payload.get("generatedAt"), "generatedAt")
     if _safe_public_url(site.get("url"), _origin(site_url)) is None:
         raise FeedError("site_origin_mismatch", "Feed site.url 与运营登记网址的 origin 不一致")
