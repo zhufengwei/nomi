@@ -51,6 +51,7 @@ def upgrade() -> None:
                   server_default=sa.func.now()),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False,
                   server_default=sa.func.now()),
+        sa.UniqueConstraint("site_url", name="uq_nomi_site_canonical_url"),
         sa.CheckConstraint(
             "status IN ('draft','pending_review','published','rejected','withdrawn','archived')",
             name="ck_nomi_site_status",
@@ -89,7 +90,7 @@ def upgrade() -> None:
     )
     op.create_index(
         "ix_nomi_site_snapshot_site_received",
-        "nomi_site_snapshot", ["site_id", sa.text("received_at DESC")],
+        "nomi_site_snapshot", ["site_id", "received_at"],
     )
     op.create_index(
         "ix_nomi_site_snapshot_review",
@@ -142,7 +143,7 @@ def upgrade() -> None:
     )
     op.create_index(
         "ix_nomi_site_click_site_occurred",
-        "nomi_site_click", ["site_id", sa.text("occurred_at DESC")],
+        "nomi_site_click", ["site_id", "occurred_at"],
     )
 
 
