@@ -43,7 +43,10 @@ def _origin(url: str) -> tuple[str, str, int]:
 def normalize_site_url(value: str) -> str:
     if len(value) > 2048:
         raise FeedError("invalid_url", "站点网址过长")
-    parsed = urlsplit(value.strip())
+    try:
+        parsed = urlsplit(value.strip())
+    except ValueError as exc:
+        raise FeedError("invalid_url", "站点网址格式无效") from exc
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"} or not parsed.hostname:
         raise FeedError("invalid_url", "站点网址必须是有效的 HTTP 或 HTTPS 地址")
@@ -226,7 +229,10 @@ async def fetch_public_feed(feed_url: str, site_url: str) -> ValidatedFeed:
             auto_decompress=False, headers={"Accept": "application/json", "Accept-Encoding": "identity"},
         ) as client:
             for hop in range(MAX_REDIRECTS + 1):
-                parsed = urlsplit(current)
+                try:
+                    parsed = urlsplit(current)
+                except ValueError as exc:
+                    raise FeedError("unsafe_redirect", "Feed 重定向地址格式无效") from exc
                 if parsed.scheme not in {"http", "https"} or not parsed.hostname:
                     raise FeedError("unsafe_redirect", "Feed URL 或重定向地址不安全")
                 if parsed.username or parsed.password:
