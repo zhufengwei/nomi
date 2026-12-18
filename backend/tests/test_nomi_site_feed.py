@@ -138,3 +138,24 @@ def test_feed_accepts_date_only_consent_timestamp():
     payload["consent"]["acceptedAt"] = "2026-12-19"
     feed = validate_feed(payload, "https://example.com")
     assert feed.projection["consent_accepted_at"] == "2026-12-19"
+
+
+
+def test_feed_rejects_unbounded_or_malformed_collections():
+    payload = valid_payload()
+    payload["products"] = [{}] * 501
+    with pytest.raises(FeedError) as error:
+        validate_feed(payload, "https://example.com")
+    assert error.value.code == "too_many_products"
+
+    payload = valid_payload()
+    payload["products"] = ["not-an-object"]
+    with pytest.raises(FeedError) as error:
+        validate_feed(payload, "https://example.com")
+    assert error.value.code == "invalid_product"
+
+    payload = valid_payload()
+    payload["categories"] = "not-an-array"
+    with pytest.raises(FeedError) as error:
+        validate_feed(payload, "https://example.com")
+    assert error.value.code == "invalid_categories"
