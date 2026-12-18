@@ -144,7 +144,10 @@ async def create_site(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     actor: Annotated[dict[str, Any], Depends(require_platform_admin_permission("platform_admin.manage"))],
 ) -> dict[str, Any]:
-    site_url = normalize_site_url(body.site_url)
+    try:
+        site_url = normalize_site_url(body.site_url)
+    except FeedError as exc:
+        raise HTTPException(422, str(exc)) from exc
     feed_url = default_feed_url(site_url)
     site_id = uuid4()
     slug = _slug(site_url)
