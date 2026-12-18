@@ -115,16 +115,20 @@ def upgrade() -> None:
                 RAISE EXCEPTION 'NOMI site snapshots are immutable';
             END IF;
             IF ROW(OLD.site_id, OLD.ingest_method, OLD.schema_version, OLD.generated_at,
-                   OLD.received_at, OLD.payload, OLD.payload_sha256, OLD.validation_status)
+                   OLD.received_at, OLD.payload, OLD.payload_sha256, OLD.validation_status,
+                   OLD.validation_report)
                IS DISTINCT FROM
                ROW(NEW.site_id, NEW.ingest_method, NEW.schema_version, NEW.generated_at,
-                   NEW.received_at, NEW.payload, NEW.payload_sha256, NEW.validation_status)
+                   NEW.received_at, NEW.payload, NEW.payload_sha256, NEW.validation_status,
+                   NEW.validation_report)
             THEN
                 RAISE EXCEPTION 'NOMI site snapshot evidence is immutable';
             END IF;
             RETURN NEW;
         END;
         $;
+    """)
+    op.execute("""
         CREATE TRIGGER trg_nomi_site_snapshot_immutable
         BEFORE UPDATE OR DELETE ON public.nomi_site_snapshot
         FOR EACH ROW EXECUTE FUNCTION public.nomi_site_snapshot_protect_evidence();
