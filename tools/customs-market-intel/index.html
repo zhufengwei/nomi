@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NOMI｜全球海关贸易查询</title>
+<style>
+:root{color-scheme:light;--ink:#17243a;--muted:#6b7890;--line:#e4e9f1;--blue:#2459a6;--bg:#f4f6fa;--card:#fff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.wrap{max-width:1120px;margin:0 auto;padding:26px 20px 48px}.top{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:26px}.logo{font-size:13px;font-weight:800;letter-spacing:.14em;color:var(--blue)}.source{font-size:12px;color:#28734b;background:#e8f5ed;border-radius:20px;padding:7px 11px}
+h1{font-size:28px;letter-spacing:-.03em;margin:0 0 7px}.intro{margin:0 0 23px;color:var(--muted);font-size:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px;margin-bottom:16px;box-shadow:0 6px 22px rgba(30,48,78,.035)}
+.card h2{font-size:16px;margin:0 0 16px}.formgrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+label{display:block;color:#59677e;font-size:12px;font-weight:700;margin-bottom:7px}
+input,select{width:100%;height:43px;border:1px solid #d6deea;border-radius:9px;padding:0 11px;background:white;color:var(--ink);font:inherit;font-size:14px;min-width:0}
+input:focus,select:focus{outline:2px solid #c9dafa;border-color:#7ba3dc}
+.help{font-size:11px;color:#8792a4;margin-top:6px;min-height:16px}
+.actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:17px}
+button{border:0;border-radius:9px;padding:11px 17px;font-weight:700;font-size:14px;cursor:pointer}
+.primary{background:var(--blue);color:#fff}.secondary{background:#edf1f7;color:#344968}.primary:disabled{opacity:.55;cursor:wait}
+#status{font-size:12px;color:var(--muted);margin-left:auto}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.metric{background:#f7f9fc;border-radius:11px;padding:14px}.metric span{display:block;color:var(--muted);font-size:12px}.metric strong{display:block;font-size:21px;margin-top:4px;overflow-wrap:anywhere}
+.resulthead{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}.resulthead h2{margin:0}.tablewrap{overflow:auto}table{width:100%;border-collapse:collapse;min-width:760px;font-size:13px}th,td{text-align:left;padding:12px 10px;border-bottom:1px solid #edf0f4;white-space:nowrap}th{font-size:12px;color:#68758a;background:#fafbfd}
+.empty{text-align:center;color:#8a95a7;padding:32px 12px}.footnote{font-size:12px;color:#7a869a;line-height:1.75;margin:12px 0 0}.warn{background:#fff8e9;border:1px solid #f1dfb8;border-radius:10px;padding:12px 14px;color:#775b20;font-size:12px;line-height:1.7;margin-top:15px}
+a{color:var(--blue)}footer{font-size:12px;color:#8791a2;line-height:1.8;padding:8px 2px}
+@media(max-width:760px){.wrap{padding:18px 13px 36px}.formgrid{grid-template-columns:repeat(2,minmax(0,1fr))}h1{font-size:23px}.card{padding:15px}.metrics{grid-template-columns:1fr}#status{width:100%;margin-left:0}}
+@media(max-width:430px){.formgrid{grid-template-columns:1fr}.top{align-items:flex-start;flex-direction:column}}
+</style>
+</head>
+<body><main class="wrap">
+<header class="top"><div class="logo">NOMI · MARKET INTELLIGENCE</div><div class="source">UN Comtrade 官方公开预览数据</div></header>
+<h1>全球海关贸易查询</h1>
+<p class="intro">按国家、年份和 HS 商品编码查询贸易统计，辅助识别进口市场。第一版默认查询中国与目标国家之间的贸易。</p>
+<p class="intro"><a href="/buyers.html">进入海外采购方挖掘 →</a>　从公开进口记录、矿业目录和采购公告寻找企业线索。</p>
+
+<section class="card">
+<h2>查询条件</h2>
+<div class="formgrid">
+<div><label for="reporter">报告国家（进口市场）</label><select id="reporter">
+<option value="36">澳大利亚</option><option value="710">南非</option><option value="152">智利</option><option value="604">秘鲁</option><option value="842">美国</option><option value="124">加拿大</option><option value="356">印度</option><option value="360">印度尼西亚</option><option value="076">巴西</option><option value="484">墨西哥</option><option value="826">英国</option><option value="276">德国</option><option value="392">日本</option><option value="410">韩国</option><option value="458">马来西亚</option><option value="764">泰国</option><option value="554">新西兰</option><option value="578">挪威</option></select></div>
+<div><label for="period">统计年份</label><select id="period"><option>2025</option><option selected>2024</option><option>2023</option><option>2022</option><option>2021</option><option>2020</option></select></div>
+<div><label for="cmd">HS 商品编码</label><input id="cmd" value="TOTAL" maxlength="6" placeholder="TOTAL 或 6位编码" inputmode="numeric"><div class="help">TOTAL = 全部商品；具体商品请填写核实后的编码</div></div>
+<div><label for="flow">贸易方向</label><select id="flow"><option value="M">进口（目标国从中国进口）</option><option value="X">出口（目标国向中国出口）</option></select></div>
+</div>
+<div class="actions"><button class="primary" id="search">查询贸易数据</button><button class="secondary" id="reset">重置</button><span id="status">等待查询</span></div>
+<div class="warn"><b>重要说明：</b>UN Comtrade 提供国家级贸易统计，不提供逐票报关单、进口商企业名称或采购联系人。查询结果可以判断市场规模，不能直接当作进口商名单。HS 编码必须按产品材质、用途及当地归类规则核实。</div>
+</section>
+
+<section class="card"><h2>统计摘要</h2><div class="metrics">
+<div class="metric"><span>返回记录数</span><strong id="count">—</strong></div>
+<div class="metric"><span>贸易金额（美元）</span><strong id="value">—</strong></div>
+<div class="metric"><span>净重（公斤）</span><strong id="weight">—</strong></div>
+</div></section>
+
+<section class="card"><div class="resulthead"><h2>贸易记录</h2><button class="secondary" id="csv" disabled>导出 CSV</button></div>
+<div class="tablewrap"><table><thead><tr><th>期间</th><th>报告国</th><th>贸易伙伴</th><th>商品</th><th>方向</th><th>金额 USD</th><th>净重 KG</th><th>数量</th></tr></thead><tbody id="rows"><tr><td class="empty" colspan="8">尚无查询结果</td></tr></tbody></table></div>
+<p class="footnote" id="meta">数据源：UN Comtrade Public Preview API。公开预览有数据量、频率及可用年份限制；无返回记录不等于该国没有进口。</p>
+</section>
+<footer>本地运行，不需要 API Key。服务端仅代理查询请求，不保存用户查询或贸易数据。<br>官方文档：<a href="https://comtradeapi.un.org/" target="_blank" rel="noopener">UN Comtrade API</a> · <a href="https://comtrade.un.org/" target="_blank" rel="noopener">UN Comtrade 数据门户</a></footer>
+</main>
+<script>
+const el=id=>document.getElementById(id);let records=[];
+const fmt=v=>v===null||v===undefined||v===""?"—":Number(v).toLocaleString("en-US",{maximumFractionDigits:2});
+const money=v=>v===null||v===undefined||v===""?"—":"$"+Number(v).toLocaleString("en-US",{maximumFractionDigits:0});
+function cell(row,value){const td=row.insertCell();td.textContent=value??"—";return td}
+function showRows(data){
+ const body=el("rows");body.replaceChildren();
+ if(!data.length){const tr=body.insertRow(),td=tr.insertCell();td.colSpan=8;td.className="empty";td.textContent="接口没有返回记录。可尝试其他年份或商品编码。";return}
+ for(const r of data){const tr=body.insertRow();cell(tr,r.period);cell(tr,r.reporterDesc);cell(tr,r.partnerDesc);cell(tr,r.cmdDesc||r.cmdCode);cell(tr,r.flowDesc);cell(tr,money(r.primaryValue));cell(tr,fmt(r.netWgt));cell(tr,fmt(r.qty))}
+}
+async function query(){
+ const cmd=el("cmd").value.trim().toUpperCase();
+ if(cmd!=="TOTAL"&&!/^\d{2,6}$/.test(cmd)){el("status").textContent="HS 编码应为 TOTAL 或 2–6 位数字";return}
+ const p=new URLSearchParams({reporterCode:el("reporter").value,period:el("period").value,cmdCode:cmd,flowCode:el("flow").value,partnerCode:"156"});
+ el("search").disabled=true;el("search").textContent="查询中…";el("status").textContent="正在连接 UN Comtrade…";
+ try{
+  const res=await fetch("/api/trade?"+p.toString());const json=await res.json();
+  if(!res.ok||json.error)throw new Error(json.error||("HTTP "+res.status));
+  records=Array.isArray(json.data)?json.data:[];
+  el("count").textContent=fmt(records.length);
+  el("value").textContent=money(records.reduce((s,r)=>s+Number(r.primaryValue||0),0));
+  el("weight").textContent=fmt(records.reduce((s,r)=>s+Number(r.netWgt||0),0));
+  showRows(records);el("csv").disabled=!records.length;
+  el("status").textContent=records.length?"查询完成":"没有返回记录";
+  el("meta").textContent="数据源：UN Comtrade 官方预览接口。接口耗时："+(json.elapsedTime??"—")+"；公开预览最多返回500条记录。";
+ }catch(err){records=[];el("csv").disabled=true;showRows([]);el("status").textContent="查询失败："+err.message}
+ finally{el("search").disabled=false;el("search").textContent="查询贸易数据"}
+}
+function exportCsv(){
+ if(!records.length)return;
+ const keys=["period","reporterDesc","partnerDesc","cmdCode","cmdDesc","flowDesc","primaryValue","netWgt","qty"];
+ const lines=[keys.join(","),...records.map(r=>keys.map(k=>'"'+String(r[k]??"").replaceAll('"','""')+'"').join(","))];
+ const blob=new Blob(["\ufeff"+lines.join("\r\n")],{type:"text/csv;charset=utf-8"});
+ const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download="nomi-un-comtrade.csv";a.click();URL.revokeObjectURL(url);
+}
+el("search").addEventListener("click",query);el("csv").addEventListener("click",exportCsv);
+el("reset").addEventListener("click",()=>{el("reporter").value="36";el("period").value="2024";el("cmd").value="TOTAL";el("flow").value="M";records=[];["count","value","weight"].forEach(id=>el(id).textContent="—");showRows([]);el("csv").disabled=true;el("status").textContent="已重置"});
+</script></body></html>
