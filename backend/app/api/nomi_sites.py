@@ -364,10 +364,8 @@ async def redirect_to_site(
         raise HTTPException(404, "Site not found")
     await session.execute(text("""
         INSERT INTO nomi_site_click(site_id, source_page, placement)
-        VALUES (:site_id, :source_page, :placement)
-    """), {"site_id": site["id"],
-           "source_page": request.query_params.get("source_page", "directory")[:80],
-           "placement": request.query_params.get("placement", "site_card")[:40]})
+        VALUES (:site_id, 'directory', 'site_card')
+    """), {"site_id": site["id"]})
     await session.commit()
     parts = urlsplit(site["site_url"])
     query = parse_qsl(parts.query, keep_blank_values=True)
