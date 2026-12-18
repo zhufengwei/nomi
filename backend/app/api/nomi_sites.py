@@ -150,19 +150,20 @@ async def create_site(
         site_url = normalize_site_url(body.site_url)
     except FeedError as exc:
         raise HTTPException(422, str(exc)) from exc
-    existing = await session.execute(text("SELECT 1 FROM nomi_site WHERE site_url=:site_url"), {"site_url": site_url})
-    if existing.scalar_one_or_none() is not None:
-        raise HTTPException(409, "This canonical site URL is already registered")
     feed_url = default_feed_url(site_url)
     site_id = uuid4()
     slug = _slug(site_url)
-    await session.execute(text("""
+    inserted = await session.execute(text("""
         INSERT INTO nomi_site (id, slug, site_url, feed_url, status,
                                review_note, created_by_account_id)
         VALUES (:id, :slug, :site_url, :feed_url, 'draft', :note,
                 CAST(:actor AS uuid))
+        ON CONFLICT (site_url) DO NOTHING
+        RETURNING id
     """), {"id": site_id, "slug": slug, "site_url": site_url,
            "feed_url": feed_url, "note": body.note, "actor": actor["id"]})
+    if inserted.scalar_one_or_none() is None:
+        raise HTTPException(409, "This canonical site URL is already registered")
     success, fetch_status = await _record_fetch(session, site_id, site_url, feed_url)
     if fetch_status == "not_listed":
         await _audit(session, actor_id=actor["id"], action="nomi_site.withdrawn_by_source",
