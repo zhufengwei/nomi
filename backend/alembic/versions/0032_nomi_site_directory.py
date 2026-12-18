@@ -21,6 +21,7 @@ def upgrade() -> None:
                   server_default=sa.text("gen_random_uuid()")),
         sa.Column("slug", sa.String(96), nullable=False, unique=True),
         sa.Column("site_url", sa.Text(), nullable=False),
+        sa.Column("site_origin", sa.Text(), nullable=False),
         sa.Column("feed_url", sa.Text(), nullable=False),
         sa.Column("status", sa.String(24), nullable=False, server_default="draft"),
         sa.Column("name_zh", sa.String(300)),
@@ -51,7 +52,7 @@ def upgrade() -> None:
                   server_default=sa.func.now()),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False,
                   server_default=sa.func.now()),
-        sa.UniqueConstraint("site_url", name="uq_nomi_site_canonical_url"),
+        sa.UniqueConstraint("site_origin", name="uq_nomi_site_canonical_origin"),
         sa.CheckConstraint(
             "status IN ('draft','pending_review','published','rejected','withdrawn','archived')",
             name="ck_nomi_site_status",
