@@ -1,11 +1,11 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 type Context = { params: Promise<{ slug: string }> };
 
-export async function GET(request: NextRequest, context: Context) {
+export async function GET(_request: Request, context: Context) {
   const { slug } = await context.params;
   if (!/^[a-z0-9-]{1,96}$/.test(slug)) {
     return NextResponse.json({ detail: "Not found" }, { status: 404 });
