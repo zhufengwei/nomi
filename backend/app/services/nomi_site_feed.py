@@ -7,6 +7,7 @@ import ipaddress
 import json
 import socket
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
@@ -149,6 +150,23 @@ def _safe_public_url(value: Any, expected_origin: tuple[str, str, int]) -> str |
         return None
 
 
+def _validate_feed_timestamp(value: Any, field: str, *, date_only: bool = False) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 80:
+        raise FeedError("invalid_timestamp", f"Feed {field} 时间格式无效")
+    raw = value.strip()
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise FeedError("invalid_timestamp", f"Feed {field} 时间格式无效") from exc
+    if not date_only and ("T" not in raw and " " not in raw):
+        raise FeedError("invalid_timestamp", f"Feed {field} 必须包含日期和时间")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    if parsed > datetime.now(UTC) + timedelta(minutes=5):
+        raise FeedError("future_timestamp", f"Feed {field} 时间不能明显晚于当前时间")
+    return raw
+
+
 def validate_feed(payload: Any, site_url: str) -> ValidatedFeed:
     if not isinstance(payload, dict):
         raise FeedError("invalid_json", "Feed 根节点必须是 JSON 对象")
@@ -161,8 +179,8 @@ def validate_feed(payload: Any, site_url: str) -> ValidatedFeed:
         raise FeedError("invalid_payload", "Feed 缺少 site 或 consent")
     if not isinstance(consent.get("version"), str) or not consent["version"].strip():
         raise FeedError("invalid_consent", "Feed 缺少授权版本")
-    if not isinstance(consent.get("acceptedAt"), str) or not consent["acceptedAt"].strip():
-        raise FeedError("invalid_consent", "Feed 缺少授权时间")
+    _validate_feed_timestamp(consent.get("acceptedAt"), "consent.acceptedAt", date_only=True)
+    _validate_feed_timestamp(payload.get("generatedAt"), "generatedAt")
     if _safe_public_url(site.get("url"), _origin(site_url)) is None:
         raise FeedError("site_origin_mismatch", "Feed site.url 与运营登记网址的 origin 不一致")
 
