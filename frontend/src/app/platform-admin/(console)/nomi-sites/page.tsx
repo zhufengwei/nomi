@@ -44,6 +44,8 @@ export default function NomiSitesPage() {
   const [open, setOpen] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [detail, setDetail] = useState<SiteDetail | null>(null);
+  const [reviewTarget, setReviewTarget] = useState<{ row: SiteRow; decision: "approve" | "reject" | "withdraw" } | null>(null);
+  const [reviewReason, setReviewReason] = useState("");
   const [form] = Form.useForm<{ site_url: string; note?: string }>();
   const { data, loading, error, reload } = usePlatformGet<{ items: SiteRow[] }>(
     "platform/admin/nomi-sites?limit=100&offset=0",
@@ -71,7 +73,7 @@ export default function NomiSitesPage() {
     }
   };
 
-  const action = async (row: SiteRow, path: string, body?: unknown) => {
+  const action = async (row: SiteRow, path: string, body?: unknown): Promise<boolean> => {
     setBusyId(row.id);
     try {
       await platformFetch(path, {
@@ -80,8 +82,10 @@ export default function NomiSitesPage() {
       });
       message.success("操作已完成");
       reload();
+      return true;
     } catch (caught) {
       message.error(caught instanceof Error ? caught.message : "操作失败");
+      return false;
     } finally {
       setBusyId(null);
     }
@@ -100,19 +104,8 @@ export default function NomiSitesPage() {
   };
 
   const review = (row: SiteRow, decision: "approve" | "reject" | "withdraw") => {
-    Modal.confirm({
-      title: decision === "approve" ? "确认发布该站点？" :
-        decision === "reject" ? "拒绝当前快照？" : "确认撤回公开名录？",
-      content: "请填写审核原因；发布仅代表允许公开展示，不代表工厂核验或认证。",
-      okText: "确认",
-      cancelText: "取消",
-      onOk: async () => {
-        await action(row, `platform/admin/nomi-sites/${row.id}/review`, {
-          decision, reason: decision === "approve" ? "运营审核通过" :
-            decision === "reject" ? "运营审核拒绝" : "运营人工撤回",
-        });
-      },
-    });
+    setReviewReason("");
+    setReviewTarget({ row, decision });
   };
 
   return (
@@ -208,6 +201,46 @@ export default function NomiSitesPage() {
             <Input.TextArea rows={3} maxLength={2000} />
           </Form.Item>
         </Form>
+      </Modal>
+      <Modal
+        title={reviewTarget?.decision === "approve" ? "审核并发布站点" :
+          reviewTarget?.decision === "reject" ? "拒绝当前快照" : "撤回公开名录"}
+        open={reviewTarget !== null}
+        onCancel={() => setReviewTarget(null)}
+        onOk={async () => {
+          if (!reviewTarget || reviewReason.trim().length < 3) {
+            message.error("请填写至少 3 个字符的审核原因");
+            return;
+          }
+          const succeeded = await action(
+            reviewTarget.row,
+            `platform/admin/nomi-sites/${reviewTarget.row.id}/review`,
+            { decision: reviewTarget.decision, reason: reviewReason.trim() },
+          );
+          if (succeeded) setReviewTarget(null);
+        }}
+        confirmLoading={busyId === reviewTarget?.row.id}
+        okText="确认提交"
+        cancelText="取消"
+        destroyOnClose
+      >
+        <Space direction="vertical" style={{ width: "100%" }}>
+          <Typography.Text>
+            {reviewTarget?.decision === "approve"
+              ? "发布仅代表允许公开展示，不代表 NOMI 对工厂进行核验或认证。"
+              : reviewTarget?.decision === "reject"
+                ? "拒绝本次待审核快照；已有的已批准公开版本不会因此被覆盖。"
+                : "撤回后该站点将从公开名录隐藏。"}
+          </Typography.Text>
+          <Input.TextArea
+            value={reviewReason}
+            onChange={(event) => setReviewReason(event.target.value)}
+            rows={4}
+            maxLength={2000}
+            showCount
+            placeholder="填写审核原因（至少 3 个字符）"
+          />
+        </Space>
       </Modal>
       <Modal title="独立站收录详情 / Feed 快照" open={detail !== null} onCancel={() => setDetail(null)} footer={null} width={820} destroyOnClose>
         {detail ? (
