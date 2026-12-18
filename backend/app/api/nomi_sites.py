@@ -14,10 +14,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.platform_admin import require_platform_admin_permission, _audit
+from app.api.platform_admin import _audit, require_platform_admin_permission
 from app.db.session import get_db_session
 from app.services.nomi_site_feed import (
-    FeedError, default_feed_url, fetch_public_feed, normalize_site_url,
+    FeedError,
+    default_feed_url,
+    fetch_public_feed,
+    normalize_site_url,
 )
 
 router = APIRouter(tags=["nomi-site-directory"])
