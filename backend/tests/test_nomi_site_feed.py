@@ -116,3 +116,24 @@ def test_site_url_normalization_preserves_existing_query():
     assert default_feed_url("https://example.com?campaign=legacy") == (
         "https://example.com/.well-known/nomi-site.json"
     )
+
+
+
+def test_feed_rejects_unparseable_or_future_timestamps():
+    payload = valid_payload()
+    payload["generatedAt"] = "not-a-timestamp"
+    with pytest.raises(FeedError) as error:
+        validate_feed(payload, "https://example.com")
+    assert error.value.code == "invalid_timestamp"
+
+    payload = valid_payload()
+    payload["consent"]["acceptedAt"] = "2999-01-01T00:00:00Z"
+    with pytest.raises(FeedError) as error:
+        validate_feed(payload, "https://example.com")
+    assert error.value.code == "future_timestamp"
+
+
+def test_feed_accepts_date_only_consent_timestamp():
+    payload = valid_payload()
+    payload["consent"]["acceptedAt"] = "2026-12-19"
+    assert validate_feed(payload, "https://example.com").projection["consent_accepted_at"] == "2026-12-19"
