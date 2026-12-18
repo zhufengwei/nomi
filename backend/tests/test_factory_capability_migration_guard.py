@@ -132,7 +132,7 @@ def test_factory_capability_downgrade_is_blocked_by_rows(admin_database_url) -> 
         # The guarded downgrade fails inside the migration transaction, so
         # PostgreSQL rolls the whole downgrade back and the head revision
         # stays applied with the factory capability table intact.
-        assert set(version_rows) == {"0031_enterprise_upload_lifecycle"}
+        assert set(version_rows) == {"0032_nomi_site_directory"}
         assert table is not None
     finally:
         with admin_engine.connect() as connection:
