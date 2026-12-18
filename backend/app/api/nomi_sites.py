@@ -156,6 +156,11 @@ async def create_site(
     """), {"id": site_id, "slug": slug, "site_url": site_url,
            "feed_url": feed_url, "note": body.note, "actor": actor["id"]})
     success, fetch_status = await _record_fetch(session, site_id, site_url, feed_url)
+    if fetch_status == "not_listed":
+        await _audit(session, actor_id=actor["id"], action="nomi_site.withdrawn_by_source",
+                     resource_type="nomi_site", resource_id=site_id,
+                     request_id=request.headers.get("x-request-id"),
+                     metadata={"reason": "source returned not_listed"})
     await _audit(session, actor_id=actor["id"], action="nomi_site.created",
                  resource_type="nomi_site", resource_id=site_id,
                  request_id=request.headers.get("x-request-id"),
@@ -209,6 +214,11 @@ async def refresh_site(
     success, status_value = await _record_fetch(
         session, site_id, site["site_url"], site["feed_url"]
     )
+    if status_value == "not_listed":
+        await _audit(session, actor_id=actor["id"], action="nomi_site.withdrawn_by_source",
+                     resource_type="nomi_site", resource_id=site_id,
+                     request_id=request.headers.get("x-request-id"),
+                     metadata={"reason": "source returned not_listed"})
     await _audit(session, actor_id=actor["id"], action="nomi_site.refreshed",
                  resource_type="nomi_site", resource_id=site_id,
                  request_id=request.headers.get("x-request-id"),
@@ -334,7 +344,14 @@ async def public_sites(
                COALESCE(s.summary_en,'') ILIKE :pattern ESCAPE '\\' OR
                COALESCE(s.location_zh,'') ILIKE :pattern ESCAPE '\\' OR
                COALESCE(s.location_en,'') ILIKE :pattern ESCAPE '\\' OR
-               s.categories::text ILIKE :pattern ESCAPE '\\')
+               s.categories::text ILIKE :pattern ESCAPE '\\' OR
+               EXISTS (
+                   SELECT 1
+                   FROM nomi_site_snapshot ss,
+                        jsonb_array_elements(COALESCE(ss.payload->'products','[]'::jsonb)) AS product
+                   WHERE ss.id=s.approved_snapshot_id
+                     AND product::text ILIKE :pattern ESCAPE '\\'
+               ))
           AND (CAST(:category_pattern AS text) IS NULL OR
                s.categories::text ILIKE :category_pattern ESCAPE '\\')
     """
@@ -355,7 +372,6 @@ async def public_sites(
 @router.get("/go/{slug}")
 async def redirect_to_site(
     slug: str,
-    request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> Response:
     site = (await session.execute(text("""
