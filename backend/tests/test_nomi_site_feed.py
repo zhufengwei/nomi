@@ -136,4 +136,5 @@ def test_feed_rejects_unparseable_or_future_timestamps():
 def test_feed_accepts_date_only_consent_timestamp():
     payload = valid_payload()
     payload["consent"]["acceptedAt"] = "2026-12-19"
-    assert validate_feed(payload, "https://example.com").projection["consent_accepted_at"] == "2026-12-19"
+    feed = validate_feed(payload, "https://example.com")
+    assert feed.projection["consent_accepted_at"] == "2026-12-19"
