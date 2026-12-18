@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * Configure the isolated Logto development tenant for email-based sign-up with
- * email verification, plus email + password sign-in.
+ * Configure the isolated Logto development tenant for username + password
+ * sign-up and sign-in, without an email connector or verification.
  *
  * Why this exists: Logto's console has no CLI/API bootstrap, and the settings
  * below are normally changed in the admin console (Sign-in experience ->
@@ -15,7 +15,7 @@
  *   - only runs against the local container named by LOGTO_PG_CONTAINER;
  *   - refuses to run when NODE_ENV is production;
  *   - `--show` prints the current settings, `--revert` restores the
- *     username-only defaults.
+ *     username-only settings.
  *
  * This targets Logto 1.40.1 (the version pinned in docker-compose.logto.yml).
  * Prefer the admin console for any non-disposable environment.
@@ -86,21 +86,6 @@ const BRANDING = {
     "#app * { border-radius: 2px !important; }",
     "#app input, #app button { border-radius: 2px !important; }",
   ].join("\n"),
-};
-
-const MODE_EMAIL_VERIFICATION = {
-  signUp: JSON.stringify({
-    verify: true,
-    password: true,
-    identifiers: ["email"],
-    secondaryIdentifiers: [],
-  }),
-  signIn: JSON.stringify({
-    methods: [
-      { identifier: "email", password: true, verificationCode: false, isPasswordPrimary: true },
-    ],
-  }),
-  forgotPasswordMethods: JSON.stringify(["EmailVerificationCode"]),
 };
 
 const MODE_USERNAME_ONLY = {
@@ -232,15 +217,8 @@ function applyApiAccessTokenClaims() {
     throw new Error("failed to persist Logto API access-token custom claims");
   }
   console.log(
-    "[configure-logto-dev] configured API access-token custom claims (email, email_verified, name; blocks issuance on script error)",
+    "[configure-logto-dev] configured API access-token custom claims (name, preferred_username; blocks issuance on script error)",
   );
-}
-
-function removeApiAccessTokenClaims() {
-  psql(
-    `DELETE FROM logto_configs WHERE tenant_id = '${TENANT_ID}' AND key = 'jwt.accessToken'`,
-  );
-  console.log("[configure-logto-dev] removed API access-token custom claims");
 }
 
 const arg = process.argv[2] || "";
@@ -254,13 +232,14 @@ try {
     show();
   } else if (arg === "--revert") {
     update(MODE_USERNAME_ONLY);
-    removeApiAccessTokenClaims();
+    applyBranding();
+    applyApiAccessTokenClaims();
     show();
   } else if (arg === "--branding") {
     applyBranding();
     show();
-  } else if (arg === "" || arg === "--email-verification" || arg.startsWith("--frontend-origin=")) {
-    update(MODE_EMAIL_VERIFICATION);
+  } else if (arg === "" || arg === "--username-password" || arg.startsWith("--frontend-origin=")) {
+    update(MODE_USERNAME_ONLY);
     ensureFrontendOrigin();
     applyBranding();
     applyApiAccessTokenClaims();

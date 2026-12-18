@@ -56,8 +56,8 @@ BFF 重定向与写请求来源校验**不再**盲目信任 `Host`、`request.ur
 
 ## 6. 自助创建企业与受控认领（ADDENDUM）
 
-- **账号与审核解耦**：新用户通过 OIDC 提供方注册/邮箱验证/登录后，FastAPI 首次 `/auth/me` 自动建立 `user_account`；企业入驻审核状态与登录互不阻塞。新账号没有企业时工作台显示「创建企业」入口与邀请列表，同时提供「申请加入 / 认领已有企业」受控入口。
-- **邮箱验证门禁（P1 修复）**：FastAPI 只信任经 JWKS 验签的访问令牌中的身份声明；Logto 默认 API 访问令牌不含 `email`/`email_verified`，由 `scripts/provision-logto.mjs` 幂等配置 API Access token Custom JWT claims（开发租户脚本 `scripts/configure-logto-dev-experience.mjs` 同样写入），脚本仅在 `primaryEmail` 存在时返回 `email_verified: true`。`/auth/me` 返回 `email_verified`；未验证身份仍可登录并显示工作台提示，但 `POST /workbench/enterprises` 在开启事务前返回 403 `verified_email_required`，不会创建企业、注册、成员、成员事件或成功审计行；不支持短信/手机号验证。一次性 IdP E2E 覆盖 `email_verified=false` 与缺失声明两种身份，真实 Logto E2E 断言签名访问令牌中的已验证邮箱声明到达 FastAPI。
+- **账号与审核解耦**：新用户通过 OIDC 提供方以用户名 + 密码注册/登录后，FastAPI 首次 `/auth/me` 自动建立 `user_account`；企业入驻审核状态与登录互不阻塞。新账号没有企业时工作台显示「创建企业」入口与邀请列表，同时提供「申请加入 / 认领已有企业」受控入口。
+- **用户名登录与企业准入**：NOMI 以经过 JWKS 验签的 OIDC 访问令牌 `sub` 映射内部账号；邮箱为可选资料，不作为注册、登录或创建企业的前置条件。`POST /workbench/enterprises` 只要求有效登录身份；企业资料审核、法人授权、平台权限与企业成员关系仍由独立流程控制。
 - **创建企业 API**：`POST /api/v1/workbench/enterprises`（201；幂等重放 200）。
   - 支持 `Idempotency-Key`（按账号+key 唯一，指纹不同返回 409 `idempotency_key_conflict`；同指纹重放返回原结果 `idempotent_replay=true`）。
   - 事务内按账号、规范化企业名称、规范化注册号顺序获取 PostgreSQL advisory lock，配合唯一索引防止并发重复创建。
@@ -103,7 +103,7 @@ BFF 重定向与写请求来源校验**不再**盲目信任 `Host`、`request.ur
 
 - 后端：`pytest -q`、`ruff check app tests`；新增 `backend/tests/test_platform_auth_integration.py` 覆盖 B3/B5/D、并发创建与单 head/权限断言；迁移守卫测试更新以反映 merge/rollback 语义。
 - 前端：`npm test`（含 jose ID Token 负向用例、public-origin/Host/X-Forwarded/Origin/returnTo 负向用例）、`npm run lint`、`npm run typecheck`、`npm run build`。
-- Chromium E2E：`.github/workflows/platform-auth-integration-e2e.yml`（隔离 PostgreSQL 16 + 一次性 OIDC 提供方 + 真实 FastAPI + 生产 Next.js + Chromium）运行 `frontend/e2e/platform-auth-e2e.mjs`，覆盖注册→邮箱验证→登录→创建企业→Owner→刷新保持、未验证邮箱（false/缺失声明）登录允许但 UI/API 创建企业 403 且数据库无企业/注册/成员/成员事件行、重复创建/认领/未授权加入拒绝与审计、平台登录与审核+审计、Owner/Admin 拒绝、归档企业 API 拒绝且不撤销成员、离岗撤销+停用与自撤销 409、Host/X-Forwarded/跨源写拒绝、移动端 390×844 无横向溢出。
+- Chromium E2E：`.github/workflows/platform-auth-integration-e2e.yml`（隔离 PostgreSQL 16 + 一次性 OIDC 提供方 + 真实 FastAPI + 生产 Next.js + Chromium）运行 `frontend/e2e/platform-auth-e2e.mjs`，覆盖用户名 + 密码注册/登录、无邮箱身份创建企业→Owner→刷新保持、企业审核和权限边界、重复创建/认领/未授权加入拒绝与审计、平台登录与审核+审计、Owner/Admin 拒绝、归档企业 API 拒绝且不撤销成员、离岗撤销+停用与自撤销 409、Host/X-Forwarded/跨源写拒绝、移动端 390×844 无横向溢出。
 - 现有 OIDC Browser Integration 工作流保持运行并已为 Next.js 生产服务注入 `NOMI_PUBLIC_ORIGINS`、`NOMI_OIDC_JWKS_URL` 与 `NOMI_TRUST_PROXY_HEADERS=false`。
 
 ## 10. 文件中心与受控全局搜索集成（PR #46）

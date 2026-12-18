@@ -1193,8 +1193,8 @@ def test_self_service_enterprise_creation_review_and_isolation(monkeypatch) -> N
         engine.dispose()
 
 
-def test_enterprise_creation_requires_verified_email_claim(monkeypatch) -> None:
-    """Missing/false email_verified blocks enterprise creation but not login."""
+def test_enterprise_creation_allows_username_only_identity(monkeypatch) -> None:
+    """Missing/false email claims do not block enterprise creation or login."""
 
     suffix = uuid4().hex
     identities = {
@@ -1248,15 +1248,12 @@ def test_enterprise_creation_requires_verified_email_claim(monkeypatch) -> None:
                     headers={**headers, "Idempotency-Key": f"unverified-{suffix}-{index}"},
                     json=_create_payload(enterprise_name, f"9133UNV{suffix.upper()}{index}"),
                 )
-                assert attempt.status_code == 403, attempt.text
-                detail = attempt.json()["detail"]
-                assert detail["code"] == "verified_email_required", detail
-                assert "verified email" in detail["message"].lower(), detail
-                assert "sms/phone verification is not supported" in detail["message"].lower(), detail
+                assert attempt.status_code == 201, attempt.text
+                enterprise_ids.append(attempt.json()["enterprise_id"])
 
                 organizations = client.get("/api/v1/workbench/organizations", headers=headers)
                 assert organizations.status_code == 200, organizations.text
-                assert organizations.json()["items"] == []
+                assert len(organizations.json()["items"]) == 1
 
             with engine.connect() as connection:
                 assert (
@@ -1264,7 +1261,7 @@ def test_enterprise_creation_requires_verified_email_claim(monkeypatch) -> None:
                         text("SELECT count(*) FROM enterprise WHERE legal_name = ANY(:names)"),
                         {"names": names},
                     ).scalar_one()
-                    == 0
+                    == len(names)
                 )
                 assert (
                     connection.execute(
@@ -1274,7 +1271,7 @@ def test_enterprise_creation_requires_verified_email_claim(monkeypatch) -> None:
                         ),
                         {"ids": account_ids},
                     ).scalar_one()
-                    == 0
+                    == len(account_ids)
                 )
                 assert (
                     connection.execute(
@@ -1284,7 +1281,7 @@ def test_enterprise_creation_requires_verified_email_claim(monkeypatch) -> None:
                         ),
                         {"ids": account_ids},
                     ).scalar_one()
-                    == 0
+                    == len(account_ids)
                 )
                 assert (
                     connection.execute(
@@ -1295,7 +1292,7 @@ def test_enterprise_creation_requires_verified_email_claim(monkeypatch) -> None:
                         ),
                         {"ids": account_ids},
                     ).scalar_one()
-                    == 0
+                    == len(account_ids)
                 )
                 assert (
                     connection.execute(
@@ -1306,7 +1303,7 @@ def test_enterprise_creation_requires_verified_email_claim(monkeypatch) -> None:
                         ),
                         {"ids": account_ids},
                     ).scalar_one()
-                    == 0
+                    == len(account_ids)
                 )
     finally:
         with engine.begin() as connection:
