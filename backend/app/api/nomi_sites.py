@@ -383,11 +383,20 @@ async def public_sites(
                s.categories::text ILIKE :pattern ESCAPE '\\' OR
                EXISTS (
                    SELECT 1
-                   FROM nomi_site_snapshot ss,
-                        jsonb_array_elements(CASE WHEN jsonb_typeof(ss.payload->'products')='array'
-                                            THEN ss.payload->'products' ELSE '[]'::jsonb END) AS items(product)
+                   FROM nomi_site_snapshot ss
+                   CROSS JOIN LATERAL jsonb_array_elements(
+                       CASE WHEN jsonb_typeof(ss.payload->'products')='array'
+                            THEN ss.payload->'products' ELSE '[]'::jsonb END
+                   ) AS items(product)
                    WHERE ss.id=s.approved_snapshot_id
-                     AND product::text ILIKE :pattern ESCAPE '\\'
+                     AND (
+                       COALESCE(items.product #>> '{name,zh}', '') ILIKE :pattern ESCAPE '\\'
+                       OR COALESCE(items.product #>> '{name,en}', '') ILIKE :pattern ESCAPE '\\'
+                       OR COALESCE(items.product #>> '{summary,zh}', '') ILIKE :pattern ESCAPE '\\'
+                       OR COALESCE(items.product #>> '{summary,en}', '') ILIKE :pattern ESCAPE '\\'
+                       OR COALESCE(items.product->>'slug', '') ILIKE :pattern ESCAPE '\\'
+                       OR COALESCE(items.product->>'categoryCode', '') ILIKE :pattern ESCAPE '\\'
+                     )
                ))
           AND (CAST(:category_pattern AS text) IS NULL OR
                s.categories::text ILIKE :category_pattern ESCAPE '\\')
