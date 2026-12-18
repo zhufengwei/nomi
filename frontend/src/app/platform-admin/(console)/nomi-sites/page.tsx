@@ -1,12 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import {
   Alert, Button, Card, Form, Input, Modal, Space, Table, Tag, Typography, message,
 } from "antd";
 
 import { PageHeader } from "@/components/platform-page-header";
 import { platformFetch } from "@/lib/platform-admin-client";
+import { usePlatformGet } from "@/hooks/use-platform";
 
 type SiteRow = {
   id: string;
@@ -40,30 +41,14 @@ const STATUS_LABEL: Record<string, string> = {
 };
 
 export default function NomiSitesPage() {
-  const [rows, setRows] = useState<SiteRow[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [detail, setDetail] = useState<SiteDetail | null>(null);
   const [form] = Form.useForm<{ site_url: string; note?: string }>();
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const result = await platformFetch<{ items: SiteRow[] }>(
-        "platform/admin/nomi-sites?limit=100&offset=0",
-      );
-      setRows(result.items);
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "加载失败");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => { void load(); }, [load]);
+  const { data, loading, error, reload } = usePlatformGet<{ items: SiteRow[] }>(
+    "platform/admin/nomi-sites?limit=100&offset=0",
+  );
+  const rows = data?.items ?? [];
 
   const createSite = async () => {
     const values = await form.validateFields();
@@ -78,7 +63,7 @@ export default function NomiSitesPage() {
         : `站点已登记，首次拉取状态：${result.fetch_status}`);
       setOpen(false);
       form.resetFields();
-      await load();
+      reload();
     } catch (caught) {
       message.error(caught instanceof Error ? caught.message : "登记失败");
     } finally {
@@ -94,7 +79,7 @@ export default function NomiSitesPage() {
         ...(body ? { body: JSON.stringify(body) } : {}),
       });
       message.success("操作已完成");
-      await load();
+      reload();
     } catch (caught) {
       message.error(caught instanceof Error ? caught.message : "操作失败");
     } finally {
@@ -146,7 +131,7 @@ export default function NomiSitesPage() {
       />
       <Space style={{ marginBottom: 16 }} wrap>
         <Button type="primary" onClick={() => setOpen(true)}>登记独立站</Button>
-        <Button onClick={() => void load()} loading={loading}>刷新列表</Button>
+        <Button onClick={reload} loading={loading}>刷新列表</Button>
       </Space>
       {error ? <Alert type="error" showIcon message="名录加载失败" description={error} /> : null}
       <Table<SiteRow>
