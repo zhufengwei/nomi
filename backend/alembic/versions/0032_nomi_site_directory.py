@@ -98,13 +98,36 @@ def upgrade() -> None:
     op.create_foreign_key(
         "fk_nomi_site_approved_snapshot",
         "nomi_site", "nomi_site_snapshot",
-        ["approved_snapshot_id"], ["id"], ondelete="RESTRICT",
+        ["approved_snapshot_id", "id"], ["id", "site_id"], ondelete="RESTRICT",
     )
     op.create_foreign_key(
         "fk_nomi_site_latest_snapshot",
         "nomi_site", "nomi_site_snapshot",
-        ["latest_snapshot_id"], ["id"], ondelete="RESTRICT",
+        ["latest_snapshot_id", "id"], ["id", "site_id"], ondelete="RESTRICT",
     )
+
+    op.execute("""
+        CREATE FUNCTION public.nomi_site_snapshot_protect_evidence()
+        RETURNS trigger LANGUAGE plpgsql AS $
+        BEGIN
+            IF TG_OP = 'DELETE' THEN
+                RAISE EXCEPTION 'NOMI site snapshots are immutable';
+            END IF;
+            IF ROW(OLD.site_id, OLD.ingest_method, OLD.schema_version, OLD.generated_at,
+                   OLD.received_at, OLD.payload, OLD.payload_sha256, OLD.validation_status)
+               IS DISTINCT FROM
+               ROW(NEW.site_id, NEW.ingest_method, NEW.schema_version, NEW.generated_at,
+                   NEW.received_at, NEW.payload, NEW.payload_sha256, NEW.validation_status)
+            THEN
+                RAISE EXCEPTION 'NOMI site snapshot evidence is immutable';
+            END IF;
+            RETURN NEW;
+        END;
+        $;
+        CREATE TRIGGER trg_nomi_site_snapshot_immutable
+        BEFORE UPDATE OR DELETE ON public.nomi_site_snapshot
+        FOR EACH ROW EXECUTE FUNCTION public.nomi_site_snapshot_protect_evidence();
+    """)
 
     op.create_table(
         "nomi_site_click",
@@ -130,6 +153,8 @@ def downgrade() -> None:
     op.drop_constraint("fk_nomi_site_approved_snapshot", "nomi_site", type_="foreignkey")
     op.drop_index("ix_nomi_site_snapshot_review", table_name="nomi_site_snapshot")
     op.drop_index("ix_nomi_site_snapshot_site_received", table_name="nomi_site_snapshot")
+    op.execute("DROP TRIGGER IF EXISTS trg_nomi_site_snapshot_immutable ON public.nomi_site_snapshot")
+    op.execute("DROP FUNCTION IF EXISTS public.nomi_site_snapshot_protect_evidence()")
     op.drop_table("nomi_site_snapshot")
     op.drop_index("ix_nomi_site_slug_status", table_name="nomi_site")
     op.drop_index("ix_nomi_site_status_updated", table_name="nomi_site")
