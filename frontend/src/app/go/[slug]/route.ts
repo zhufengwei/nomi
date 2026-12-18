@@ -21,7 +21,9 @@ export async function GET(_request: Request, context: Context) {
     if (upstream.status >= 300 && upstream.status < 400) {
       const location = upstream.headers.get("location");
       if (!location) return NextResponse.json({ detail: "Invalid redirect" }, { status: 502 });
-      return NextResponse.redirect(location, 302);
+      const response = NextResponse.redirect(location, 302);
+      response.headers.set("Cache-Control", "no-store");
+      return response;
     }
     if (upstream.status === 404) return NextResponse.json({ detail: "Not found" }, { status: 404 });
     return NextResponse.json({ detail: "Directory unavailable" }, { status: 502 });
