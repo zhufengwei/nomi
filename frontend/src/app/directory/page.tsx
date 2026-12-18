@@ -2,7 +2,7 @@ import Link from "next/link";
 
 export const dynamic = "force-dynamic";
 
-type SearchParams = Promise<{ q?: string; category?: string; page?: string }>;
+type SearchParams = Promise<{ q?: string | string[]; category?: string | string[]; page?: string | string[] }>;
 
 type Site = {
   slug: string;
@@ -37,9 +37,10 @@ async function getSites(params: { q?: string; category?: string; offset: number 
 
 export default async function PublicDirectoryPage({ searchParams }: { searchParams: SearchParams }) {
   const params = await searchParams;
-  const q = (params.q || "").slice(0, 120);
-  const category = (params.category || "").slice(0, 100);
-  const page = Math.max(1, Math.min(500, Number(params.page) || 1));
+  const q = (Array.isArray(params.q) ? params.q[0] : params.q || "").slice(0, 120);
+  const category = (Array.isArray(params.category) ? params.category[0] : params.category || "").slice(0, 100);
+  const rawPage = Array.isArray(params.page) ? params.page[0] : params.page;
+  const page = Math.max(1, Math.min(500, Number(rawPage) || 1));
   const result = await getSites({ q, category, offset: (page - 1) * 20 });
   const pages = Math.max(1, Math.ceil(result.total / 20));
 
