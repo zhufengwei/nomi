@@ -109,7 +109,7 @@ def upgrade() -> None:
 
     op.execute("""
         CREATE FUNCTION public.nomi_site_snapshot_protect_evidence()
-        RETURNS trigger LANGUAGE plpgsql AS $
+        RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
             IF TG_OP = 'DELETE' THEN
                 RAISE EXCEPTION 'NOMI site snapshots are immutable';
@@ -126,7 +126,7 @@ def upgrade() -> None:
             END IF;
             RETURN NEW;
         END;
-        $;
+        $$;
     """)
     op.execute("""
         CREATE TRIGGER trg_nomi_site_snapshot_immutable
