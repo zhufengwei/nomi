@@ -201,7 +201,26 @@ async def get_site(
             FROM nomi_site_snapshot WHERE id=CAST(:id AS uuid)
         """), {"id": site["latest_snapshot_id"]})).mappings().one_or_none()
         snapshot = dict(row) if row else None
-    return {**dict(site), "latest_snapshot": snapshot}
+    stats = (await session.execute(text("""
+        SELECT count(*) AS total,
+               count(*) FILTER (WHERE occurred_at >= now()-interval '7 days') AS last_7_days,
+               count(*) FILTER (WHERE occurred_at >= now()-interval '30 days') AS last_30_days,
+               max(occurred_at) AS last_click_at
+        FROM nomi_site_click WHERE site_id=:id
+    """), {"id": site_id})).mappings().one()
+    history = await session.execute(text("""
+        SELECT action, outcome, metadata, occurred_at, actor_account_id::text AS actor_account_id
+        FROM platform_audit_event
+        WHERE resource_type='nomi_site' AND resource_id=:id
+        ORDER BY occurred_at DESC, id DESC
+        LIMIT 20
+    """), {"id": site_id})
+    return {
+        **dict(site),
+        "latest_snapshot": snapshot,
+        "click_stats": dict(stats),
+        "review_history": [dict(row) for row in history.mappings().all()],
+    }
 
 
 @admin_router.post("/{site_id}/refresh")
@@ -316,6 +335,9 @@ async def site_stats(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     _: Annotated[dict[str, Any], Depends(require_platform_admin_permission("platform_admin.read"))],
 ) -> dict[str, Any]:
+    exists = await session.execute(text("SELECT 1 FROM nomi_site WHERE id=:id"), {"id": site_id})
+    if exists.scalar_one_or_none() is None:
+        raise HTTPException(404, "Site not found")
     row = (await session.execute(text("""
         SELECT count(*) AS total,
                count(*) FILTER (WHERE occurred_at >= now()-interval '7 days') AS last_7_days,
