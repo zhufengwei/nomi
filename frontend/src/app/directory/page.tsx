@@ -83,6 +83,7 @@ export default async function PublicDirectoryPage({ searchParams }: { searchPara
               <p style={{ color: "#475569", lineHeight: 1.7, minHeight: 52 }}>
                 {site.summary_zh || site.summary_en || "暂无企业简介"}
               </p>
+              {site.summary_zh && site.summary_en ? <p style={{ color: "#64748b", lineHeight: 1.6, fontSize: 13 }}>{site.summary_en}</p> : null}
               {site.location_zh || site.location_en ? <p style={{ color: "#64748b", fontSize: 13 }}>所在地：{site.location_zh || site.location_en}</p> : null}
               <div style={{ display: "flex", flexWrap: "wrap", gap: 6, margin: "12px 0" }}>
                 {site.categories.map((item, index) => (
@@ -93,7 +94,7 @@ export default async function PublicDirectoryPage({ searchParams }: { searchPara
               </div>
               <p style={{ color: "#64748b", fontSize: 12 }}>{site.product_count ?? "—"} 项公开产品</p>
               <Link href={`/go/${encodeURIComponent(site.slug)}`} style={{ display: "inline-block", marginTop: 8, color: "#1d4ed8", fontWeight: 600 }}>
-                访问官网 →
+                访问官网 / Visit website →
               </Link>
             </article>
           ))}
