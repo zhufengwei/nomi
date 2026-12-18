@@ -376,7 +376,7 @@ async def public_sites(
                    SELECT 1
                    FROM nomi_site_snapshot ss,
                         jsonb_array_elements(CASE WHEN jsonb_typeof(ss.payload->'products')='array'
-                                            THEN ss.payload->'products' ELSE '[]'::jsonb END) AS product
+                                            THEN ss.payload->'products' ELSE '[]'::jsonb END) AS items(product)
                    WHERE ss.id=s.approved_snapshot_id
                      AND product::text ILIKE :pattern ESCAPE '\\'
                ))
