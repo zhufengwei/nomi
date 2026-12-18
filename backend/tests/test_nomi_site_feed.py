@@ -95,3 +95,16 @@ def test_resolver_rejects_loopback_addresses():
     resolver = PublicOnlyResolver()
     with pytest.raises(OSError):
         asyncio.run(resolver.resolve("127.0.0.1", 80))
+
+
+def test_resolver_rejects_private_dns_answer(monkeypatch):
+    class FakeLoop:
+        async def getaddrinfo(self, host, port, family, type):
+            return [
+                (2, 1, 6, "", ("10.20.30.40", port)),
+                (2, 1, 6, "", ("93.184.216.34", port)),
+            ]
+
+    monkeypatch.setattr(asyncio, "get_running_loop", lambda: FakeLoop())
+    with pytest.raises(OSError):
+        asyncio.run(PublicOnlyResolver().resolve("mixed.example", 443))
