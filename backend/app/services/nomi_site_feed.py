@@ -216,7 +216,7 @@ async def fetch_public_feed(feed_url: str, site_url: str) -> ValidatedFeed:
     try:
         async with aiohttp.ClientSession(
             connector=connector, timeout=timeout, trust_env=False,
-            auto_decompress=False, headers={"Accept": "application/json"},
+            auto_decompress=False, headers={"Accept": "application/json", "Accept-Encoding": "identity"},
         ) as client:
             for hop in range(MAX_REDIRECTS + 1):
                 parsed = urlsplit(current)
@@ -248,7 +248,7 @@ async def fetch_public_feed(feed_url: str, site_url: str) -> ValidatedFeed:
                                 raise FeedError("feed_too_large", "Feed 超过 1 MiB 限制")
                         try:
                             payload = json.loads(body)
-                        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
                             raise FeedError("invalid_json", "Feed JSON 无法解析") from exc
                         return validate_feed(payload, site_url)
                 except asyncio.TimeoutError as exc:
