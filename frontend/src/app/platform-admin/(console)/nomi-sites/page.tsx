@@ -133,7 +133,7 @@ export default function NomiSitesPage() {
         <Button type="primary" onClick={() => setOpen(true)}>登记独立站</Button>
         <Button onClick={reload} loading={loading}>刷新列表</Button>
       </Space>
-      {error ? <Alert type="error" showIcon message="名录加载失败" description={error} /> : null}
+      {error ? <Alert type="error" showIcon message="名录加载失败" description={error.message} /> : null}
       <Table<SiteRow>
         rowKey="id"
         loading={loading}
