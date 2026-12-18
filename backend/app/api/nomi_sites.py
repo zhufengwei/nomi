@@ -57,8 +57,8 @@ async def _record_fetch(
         if exc.withdrawn:
             await session.execute(
                 text("""
-                    UPDATE nomi_site SET status='withdrawn', last_fetch_at=:now,
-                        last_fetch_status='not_listed', last_fetch_error=:error,
+                    UPDATE nomi_site SET status='withdrawn', latest_snapshot_id=NULL,
+                        last_fetch_at=:now, last_fetch_status='not_listed', last_fetch_error=:error,
                         updated_at=:now WHERE id=:id
                 """), {"id": site_id, "now": now, "error": str(exc)[:500]},
             )
@@ -150,6 +150,9 @@ async def create_site(
         site_url = normalize_site_url(body.site_url)
     except FeedError as exc:
         raise HTTPException(422, str(exc)) from exc
+    existing = await session.execute(text("SELECT 1 FROM nomi_site WHERE site_url=:site_url"), {"site_url": site_url})
+    if existing.scalar_one_or_none() is not None:
+        raise HTTPException(409, "This canonical site URL is already registered")
     feed_url = default_feed_url(site_url)
     site_id = uuid4()
     slug = _slug(site_url)
