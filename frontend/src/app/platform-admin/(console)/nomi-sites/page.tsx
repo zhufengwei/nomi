@@ -21,6 +21,15 @@ type SiteRow = {
   last_fetch_error: string | null;
   reviewed_at: string | null;
   click_total: number;
+  latest_snapshot_review_status: string | null;
+};
+
+type SiteDetail = SiteRow & {
+  consent_version: string | null;
+  consent_accepted_at: string | null;
+  review_note: string | null;
+  last_fetch_error: string | null;
+  latest_snapshot: { payload: Record<string, unknown>; review_status: string } | null;
 };
 
 const STATUS_LABEL: Record<string, string> = {
@@ -34,6 +43,7 @@ export default function NomiSitesPage() {
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<SiteDetail | null>(null);
   const [form] = Form.useForm<{ site_url: string; note?: string }>();
 
   const load = useCallback(async () => {
@@ -85,6 +95,18 @@ export default function NomiSitesPage() {
       await load();
     } catch (caught) {
       message.error(caught instanceof Error ? caught.message : "操作失败");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const viewDetail = async (row: SiteRow) => {
+    setBusyId(row.id);
+    try {
+      const result = await platformFetch<SiteDetail>(`platform/admin/nomi-sites/${row.id}`);
+      setDetail(result);
+    } catch (caught) {
+      message.error(caught instanceof Error ? caught.message : "详情加载失败");
     } finally {
       setBusyId(null);
     }
@@ -151,9 +173,10 @@ export default function NomiSitesPage() {
             title: "操作", key: "actions", fixed: "right", width: 300,
             render: (_: unknown, row) => (
               <Space wrap>
+                <Button size="small" loading={busyId === row.id} onClick={() => void viewDetail(row)}>查看快照</Button>
                 <Button size="small" loading={busyId === row.id}
                   onClick={() => void action(row, `platform/admin/nomi-sites/${row.id}/refresh`)}>刷新 Feed</Button>
-                <Button size="small" type="primary" disabled={!row.last_fetch_status || row.last_fetch_status !== "success"}
+                <Button size="small" type="primary" disabled={row.latest_snapshot_review_status !== "pending_review" || row.last_fetch_status !== "success"}
                   onClick={() => review(row, "approve")}>通过发布</Button>
                 <Button size="small" danger onClick={() => review(row, row.status === "published" ? "withdraw" : "reject")}>
                   {row.status === "published" ? "下架" : "拒绝"}
@@ -184,6 +207,21 @@ export default function NomiSitesPage() {
             <Input.TextArea rows={3} maxLength={2000} />
           </Form.Item>
         </Form>
+      </Modal>
+      <Modal title="独立站收录详情 / Feed 快照" open={detail !== null} onCancel={() => setDetail(null)} footer={null} width={820} destroyOnClose>
+        {detail ? (
+          <Space direction="vertical" size="middle" style={{ width: "100%" }}>
+            <Typography.Text strong>{detail.name_zh || detail.name_en || detail.site_url}</Typography.Text>
+            <Typography.Text type="secondary">Feed：{detail.feed_url}</Typography.Text>
+            <Typography.Text>授权版本：{detail.consent_version || "—"}；授权时间：{detail.consent_accepted_at || "—"}</Typography.Text>
+            <Typography.Text>最近审核备注：{detail.review_note || "—"}</Typography.Text>
+            {detail.last_fetch_error ? <Alert type="warning" message={detail.last_fetch_error} /> : null}
+            <Typography.Text strong>最新原始快照（仅平台运营可见）</Typography.Text>
+            <pre style={{ maxHeight: 420, overflow: "auto", padding: 16, background: "#f8fafc", borderRadius: 8, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+              {detail.latest_snapshot ? JSON.stringify(detail.latest_snapshot.payload, null, 2) : "尚无有效快照"}
+            </pre>
+          </Space>
+        ) : null}
       </Modal>
       <Card size="small" style={{ marginTop: 16 }}>
         <Typography.Text type="secondary">
