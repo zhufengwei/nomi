@@ -12,16 +12,18 @@ The first implementation is an **ingestion inbox**, not an automatic write into 
 
 ## 2. Identity model
 
-Every accepted record must be scoped server-side to:
+The canonical website identity is `nomi_site`, established by the lightweight directory flow in Issue #73. This PR must not introduce a second website registry.
 
-- `enterprise_id`: NOMI enterprise that owns the integration.
-- `site_id`: one registered website integration under that enterprise.
-- `source_id`: immutable integration/source identity used for provenance.
+Every accepted push record is scoped server-side to:
+
+- `site_id`: FK to the canonical `nomi_site` row.
+- `enterprise_id`: NOMI enterprise bound to the integration after explicit owner/admin authorization.
+- `source_id`: immutable source identity for provenance.
 - `entity_id`: identifier from the source system for an individual source entity, where present.
 
-The caller must never choose or override `enterprise_id` or `source_id` in the submitted payload. They are resolved from the authenticated site credential. A site cannot submit data for another enterprise.
+The caller must never choose or override `site_id`, `enterprise_id`, or `source_id` in the submitted payload. They are resolved from the credential-bound integration. A site cannot submit data for another enterprise.
 
-Store the source URL and source entity IDs as provenance, not as authorization inputs.
+Store source URLs and source entity IDs as provenance, not as authorization inputs. `nomi_site.site_url` remains the operator-confirmed canonical URL; push payloads cannot change it.
 
 ## 3. Proposed API
 
@@ -111,32 +113,36 @@ The feed currently carries only a consent version and acceptance timestamp. The 
 
 Proposed tables:
 
-### `external_site_integration`
+### `external_site_integration` — push authorization extension
 
-- `id` (site_id, UUID primary key)
-- `enterprise_id` (FK to enterprise, RESTRICT)
-- `source_id` (UUID, immutable source identity)
-- `site_url` (normalized HTTPS origin)
-- `site_name`
+- `id` UUID primary key (integration ID; not site ID)
+- `site_id` FK to canonical `nomi_site(id)`, unique for V1
+- `enterprise_id` FK to enterprise, RESTRICT
+- `source_id` UUID, immutable source identity
 - `credential_digest` (SHA-256 digest only)
 - `status` (`active`, `revoked`, `disabled`)
 - `consent_version`, `consent_accepted_at`, `consent_revoked_at`
 - `created_by_account_id`, timestamps, `last_received_at`
 
-Unique constraints: one active integration per (enterprise_id, normalized site_url); unique credential digest; unique source_id.
+Unique constraints: one push integration per site for V1; unique credential digest; unique source_id. The integration does not duplicate `site_url` or directory status; those remain on `nomi_site`.
 
-### `external_site_snapshot`
+### `nomi_site_snapshot` — shared immutable source evidence
+
+Issue #73 creates this canonical snapshot table for pull-based public feed captures. This PR extends it for authenticated push receipts rather than creating `external_site_snapshot`.
 
 - `id` UUID
-- `enterprise_id`, `site_id`, `source_id`
-- `idempotency_key`
+- `site_id` FK to `nomi_site`
+- `integration_id` nullable FK to `external_site_integration` (NULL for pull snapshots)
+- `enterprise_id`, `source_id` nullable where not yet linked/authorized
+- `ingest_method` (`pull`, `push`)
+- `idempotency_key` nullable for pull; required for push
 - `payload_sha256`
 - `schema_version`, `generated_at`, `received_at`
 - `payload` JSONB (immutable original snapshot)
 - `processing_status` (`received`, `rejected`, `review_required`, `processed`)
 - `validation_report` JSONB (safe structured errors only)
 
-Unique constraint: (site_id, idempotency_key). Add indexes for (enterprise_id, received_at DESC), (source_id, received_at DESC), and status.
+Unique constraint for push replay: `(site_id, idempotency_key)` where the key is not NULL. Add indexes for `(enterprise_id, received_at DESC)`, `(source_id, received_at DESC)`, and processing status.
 
 Every snapshot must be immutable. Corrections are new snapshots, not edits to prior evidence. Keep rejected-payload retention bounded and avoid storing credentials or secrets in payloads/logs.
 
@@ -183,3 +189,18 @@ Do not infer factory capacity, equipment, certifications, manufacturing ownershi
 6. Add an admin-visible ingestion receipt/status view and a manual review queue before any normalization into NOMI canonical records.
 
 No production migration, merge to `main`, credential provisioning, or deployment is part of this design/PR.
+
+
+## 10. Alignment with Issue #73 (canonical site registry)
+
+Issue #73 implements the first, lightweight pull-based directory capability. Its shared architecture decision is documented in `docs/integrations/NOMI_SITE_IDENTITY_V1.md` on the Issue #73 implementation branch.
+
+The relationship is deliberate:
+- `nomi_site` is the one canonical site identity and owns the operator-approved canonical URL, slug, and public directory state.
+- `nomi_site_snapshot` is the one immutable source-evidence store. Pull and push are separate ingestion methods recorded in the same table.
+- `nomi_site_click` stores referral analytics only; click events are not snapshots.
+- `external_site_integration` is only the optional credential/enterprise authorization extension for a future push path. It is not a second site registry.
+- The Issue #73 public directory does not require a NOMI enterprise account or push credential. A public site may be listed after operator review without being linked to a NOMI enterprise.
+- Push integration creation requires explicit owner/admin authorization and a confirmed relationship between the website and the enterprise. The feed's company name is never sufficient to establish enterprise ownership.
+
+This PR remains a design-only proposal for the later push capability. It does not change Issue #73's pull-only V1 scope. The push path must wait for the canonical registry/snapshot schema from Issue #73 and add only its authorization-specific extension.
