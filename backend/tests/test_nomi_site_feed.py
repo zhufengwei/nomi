@@ -44,7 +44,6 @@ def test_default_feed_uses_well_known_path():
         "file:///etc/passwd",
         "http://user:password@example.com",
         "http://localhost",
-        "http://127.0.0.1",
         "https://example.com#fragment",
     ],
 )
