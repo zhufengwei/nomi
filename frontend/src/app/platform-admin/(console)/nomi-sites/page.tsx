@@ -154,7 +154,21 @@ export default function NomiSitesPage() {
             title: "状态", dataIndex: "status",
             render: (value: string) => <Tag color={value === "published" ? "green" : value === "pending_review" ? "gold" : "default"}>{STATUS_LABEL[value] || value}</Tag>,
           },
-          { title: "最近拉取", dataIndex: "last_fetch_status", render: (value: string | null) => value || "未拉取" },
+          {
+            title: "最近拉取", dataIndex: "last_fetch_status",
+            render: (value: string | null, row) => (
+              <Space direction="vertical" size={0}>
+                <span>{value || "未拉取"}</span>
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  {row.last_fetch_at ? new Date(row.last_fetch_at).toLocaleString() : "—"}
+                </Typography.Text>
+              </Space>
+            ),
+          },
+          {
+            title: "最近审核", dataIndex: "reviewed_at",
+            render: (value: string | null) => value ? new Date(value).toLocaleString() : "—",
+          },
           { title: "来源点击", dataIndex: "click_total", width: 100 },
           {
             title: "操作", key: "actions", fixed: "right", width: 300,
