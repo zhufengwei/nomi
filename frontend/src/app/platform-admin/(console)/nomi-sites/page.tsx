@@ -30,6 +30,8 @@ type SiteDetail = SiteRow & {
   review_note: string | null;
   last_fetch_error: string | null;
   latest_snapshot: { payload: Record<string, unknown>; review_status: string } | null;
+  click_stats: { total: number; last_7_days: number; last_30_days: number; last_click_at: string | null };
+  review_history: Array<{ action: string; outcome: string; metadata: Record<string, unknown>; occurred_at: string; actor_account_id: string | null }>;
 };
 
 const STATUS_LABEL: Record<string, string> = {
@@ -215,6 +217,14 @@ export default function NomiSitesPage() {
             <Typography.Text type="secondary">Feed：{detail.feed_url}</Typography.Text>
             <Typography.Text>授权版本：{detail.consent_version || "—"}；授权时间：{detail.consent_accepted_at || "—"}</Typography.Text>
             <Typography.Text>最近审核备注：{detail.review_note || "—"}</Typography.Text>
+            <Typography.Text>来源点击：总计 {detail.click_stats.total} 次 / 近 7 天 {detail.click_stats.last_7_days} 次 / 近 30 天 {detail.click_stats.last_30_days} 次</Typography.Text>
+            <Typography.Text type="secondary">最近点击：{detail.click_stats.last_click_at || "—"}</Typography.Text>
+            <Typography.Text strong>最近运营审计记录</Typography.Text>
+            {detail.review_history.map((event, index) => (
+              <Typography.Text key={`${event.action}-${event.occurred_at}-${index}`}>
+                {event.action} · {event.outcome} · {new Date(event.occurred_at).toLocaleString()}
+              </Typography.Text>
+            ))}
             {detail.last_fetch_error ? <Alert type="warning" message={detail.last_fetch_error} /> : null}
             <Typography.Text strong>最新原始快照（仅平台运营可见）</Typography.Text>
             <pre style={{ maxHeight: 420, overflow: "auto", padding: 16, background: "#f8fafc", borderRadius: 8, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
